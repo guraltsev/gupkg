@@ -64,7 +64,7 @@ def test_a_failing_package_does_not_stop_the_batch_and_the_summary_and_log_name_
     # Assert: only the second failed, the others installed, and the summary and logs name it.
     assert [item.ok for item in batch.results] == [True, False, True] and batch.exit_code == 3
     assert (root / "three" / "current").is_dir() and not (root / "two" / "current").exists()
-    assert "two" in batch.summary() and "1 of 3 failed" in batch.summary()
+    assert batch.summary().splitlines()[:2] == ["Failed (1):", "  two    The unpacked artifact lacks the required path(s): missing.exe"]
     run_log = next((root / ".gupkg" / "logs").glob("2*.log")).read_text(encoding="utf-8")
     assert "two" in run_log and "missing.exe" in run_log
     assert "missing.exe" in next((root / "two" / ".gupkg" / "logs").glob("2*.log")).read_text(encoding="utf-8")
@@ -101,7 +101,7 @@ def test_cancel_while_package_one_runs_finishes_it_and_skips_the_rest(world: Wor
     assert [item.status for item in batch.results] == ["installed", "skipped", "skipped"]
     assert (world.user / "one" / "current" / "App" / "app.exe").is_file()
     assert not (world.user / "two" / "current").exists() and not (world.user / "three" / "current").exists()
-    assert not batch.ok and batch.exit_code == 5 and "Skipped after cancel: two, three" in batch.summary()
+    assert not batch.ok and batch.exit_code == 5 and batch.summary().splitlines()[:3] == ["Not done (2):", "  two    skipped (stopped)", "  three  skipped (stopped)"]
     assert not (world.user / "two" / ".gupkg").exists()
 
 

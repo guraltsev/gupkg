@@ -1,5 +1,9 @@
 """Cover what a person sees on the console for a run's events: terminal, redirected output and NO_COLOR.
 
+Behaviour covered here as the owner: a package's name is the least indented line of its block, and its phases are
+labels in a column under it, never a rule; a package with nothing to show is one line that its outcome joins; a run's
+verdict and summary come last.
+
 The renderer is real, driven with an event sequence like the one an install
 produces. A terminal is simulated with a recording Rich ``Console`` that
 claims to be a terminal; redirected output is an in-memory text stream; real
@@ -71,8 +75,8 @@ def terminal():
     return console, raw
 
 
-def test_terminal_shows_coloured_phase_rules_marks_a_live_bar_and_ends_with_the_summary(terminal, monkeypatch) -> None:
-    """On a terminal each phase has a bold coloured rule and a check or cross with its time, a live bar becomes one lasting line, and the summary is last."""
+def test_terminal_shows_a_package_with_labelled_phases_a_live_bar_and_ends_with_the_summary(terminal, monkeypatch) -> None:
+    """On a terminal a package's lines hang under its name with phase labels, a live bar becomes one lasting line, and the summary is last."""
     # Arrange: a terminal that may use colour.
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("TERM", raising=False)
@@ -81,30 +85,30 @@ def test_terminal_shows_coloured_phase_rules_marks_a_live_bar_and_ends_with_the_
     # Act: report the events of a failed install.
     _feed(ConsoleReporter(console=console), _install_events())
 
-    # Assert: phases, marks, warnings and the hint are on screen.
+    # Assert: the package, its labelled steps, the warning, the error with its hint and the outcome are on screen.
     text = console.export_text()
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
-    assert any(line.startswith("Fetch ") and "━━━" in line for line in lines)
-    assert "  ✓ Fetch  1.2s" in lines
-    assert "  ✗ Verify failed  0.3s" in lines
-    assert "WARNING: checksum came from the vendor page" in lines
-    assert "ERROR: verification failed" in lines and "  hint: check the URL" in lines
-    assert "    ✓ sha256 matches [vendor]" in lines
-    assert "      │ fatal: repository 'https://example.invalid/x.git' not found" in lines
+    assert "firefox" in lines and not any(line.startswith("━━ Fetch") for line in lines)
+    assert "            ✓  sha256 matches [vendor]" in lines
+    assert "  Verify    │  fatal: repository 'https://example.invalid/x.git' not found" in lines
+    assert "  WARNING: checksum came from the vendor page" in lines
+    assert "  ERROR: verification failed" in lines and "    hint: check the URL" in lines
+    assert "  ✗  firefox failed" in lines
 
-    # The live bar showed progress while the download ran, then left one lasting line.
-    lasting = "✓ setup.exe: 74.0 MiB / 74.0 MiB (100%)"
+    # The live bar showed progress while the download ran, then left one lasting line after the bar was erased.
+    lasting = "Fetch     ✓  setup.exe  74.0 MiB"
     assert text.index("30.0/74.0 MiB") < text.index(lasting)
     assert text.count(lasting) == 1
-    assert raw.getvalue().rindex("[2K") < raw.getvalue().index(lasting), "the bar is erased before the lasting line"
+    output = raw.getvalue()
+    assert output.rindex("50.0/74.0 MiB") < output.rindex("[2K") < output.index("sha256 matches"), "the bar is erased before the lasting line"
 
     # The summary is the last thing printed, and the raw stream carries colour.
-    assert lines[-2:] == ["    update: failed", "    Run log: C:\\opt\\.gupkg\\logs\\run.log"]
-    assert "\x1b[1;36m" in raw.getvalue()
+    assert lines[-3:] == ["━━ Failed (exit code 3) " + "━" * 40, "    update: failed", "    Run log: C:\\opt\\.gupkg\\logs\\run.log"]
+    assert "\x1b[1m" in output
 
 
-def test_redirected_output_is_plain_text_with_phase_headers_and_one_progress_line(monkeypatch) -> None:
-    """Redirected output has ==> phase headers, no ANSI codes, no carriage returns, only the final progress line, and each warning once."""
+def test_redirected_output_is_plain_text_with_labelled_phases_and_one_progress_line(monkeypatch) -> None:
+    """Redirected output is ASCII with no ANSI codes, no carriage returns, only the lasting progress line, and each warning once."""
     # Arrange: a plain stream that may use colour.
     monkeypatch.delenv("NO_COLOR", raising=False)
     stream = io.StringIO()
@@ -112,16 +116,46 @@ def test_redirected_output_is_plain_text_with_phase_headers_and_one_progress_lin
     # Act: report the events of a failed install.
     _feed(ConsoleReporter(stream), _install_events())
 
-    # Assert: plain headers, one progress line and the closing summary.
+    # Assert: the whole block, then the verdict and the summary.
     output = stream.getvalue()
-    lines = output.splitlines()
     assert "\x1b" not in output and "\r" not in output
-    assert "==> Fetch" in lines and "==> Verify" in lines
-    assert [line for line in lines if "setup.exe:" in line] == ["    setup.exe: 74.0 MiB / 74.0 MiB (100%)"]
-    assert lines.count("WARNING: checksum came from the vendor page") == 1
-    assert "ERROR: verification failed" in lines
-    assert "    ok: sha256 matches [vendor]" in lines
-    assert lines[-3:] == ["==> Failed (exit code 3)", "update: failed", "Run log: C:\\opt\\.gupkg\\logs\\run.log"]
+    assert output.splitlines() == [
+        "gupkg update (user)",
+        "firefox",
+        "  Fetch     ok setup.exe  74.0 MiB",
+        "            ok sha256 matches [vendor]",
+        "  WARNING: checksum came from the vendor page",
+        "  Verify    |  fatal: repository 'https://example.invalid/x.git' not found",
+        "  ERROR: verification failed",
+        "    hint: check the URL",
+        "  x  firefox failed",
+        "==> Failed (exit code 3)",
+        "    update: failed",
+        "    Run log: C:\\opt\\.gupkg\\logs\\run.log",
+    ]
+
+
+def test_a_package_with_nothing_to_show_is_one_line_its_outcome_joins(monkeypatch) -> None:
+    """A package whose work showed nothing gets its name, version and outcome on one line; its hidden detail stays in the log."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    stream = io.StringIO()
+    events = [
+        PackageStart({"name": "7zip", "path": "C:\\opt\\7zip"}),
+        PhaseStart("Track"), Step("asked the vendor", "detail"), PhaseEnd("Track", "ok", 0.1),
+        PackageEnd({"name": "7zip", "ok": True, "status": "up-to-date", "version": "26.06", "note": "the vendor's newest is 26.06"}),
+        PackageStart({"name": "ffmpeg", "path": "C:\\opt\\ffmpeg"}),
+        PhaseStart("Track"), Step("new version 9.2 at the vendor", "add"), PhaseEnd("Track", "ok", 0.1),
+        PackageEnd({"name": "ffmpeg", "ok": True, "status": "updated", "version": "9.2", "previous": "9.1"}),
+    ]
+
+    _feed(ConsoleReporter(stream), events)
+
+    assert stream.getvalue().splitlines() == [
+        "7zip                     26.06          up to date (the vendor's newest is 26.06)",
+        "ffmpeg",
+        "  Track     +  new version 9.2 at the vendor",
+        "  ok ffmpeg updated 9.1 -> 9.2",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -139,8 +173,8 @@ def test_a_terminal_with_no_color_or_dumb_terminal_gets_the_plain_text_form(term
 
     output = raw.getvalue()
     assert "\x1b" not in output and "\r" not in output
-    assert "==> Fetch" in output.splitlines()
-    assert output.count("setup.exe:") == 1
+    assert "  Fetch     ok setup.exe  74.0 MiB" in output.splitlines()
+    assert output.count("setup.exe") == 1
 
 
 def test_the_standard_output_is_looked_up_at_each_write(capsys: pytest.CaptureFixture[str], monkeypatch) -> None:
@@ -148,9 +182,9 @@ def test_the_standard_output_is_looked_up_at_each_write(capsys: pytest.CaptureFi
     monkeypatch.delenv("NO_COLOR", raising=False)
     reporter = ConsoleReporter()
 
-    reporter.handle(PhaseStart("Resolve"))
+    reporter.handle(Step("resolved"))
 
-    assert capsys.readouterr().out == "==> Resolve\n"
+    assert capsys.readouterr().out == "resolved\n"
 
 
 def test_text_the_stream_cannot_encode_is_replaced_instead_of_failing_the_run() -> None:
@@ -209,7 +243,7 @@ def test_real_child_process_output_is_shown_line_by_line_without_control_codes(m
     assert result.returncode == 128
     output = stream.getvalue()
     assert "\r" not in output and "\x1b" not in output
-    body = [re.sub(r"^\s*\[python\] ", "", line) for line in output.splitlines()]
+    body = [re.sub(r"^\s*\|\s+", "", line) for line in output.splitlines()]
     assert "Receiving objects: 100%" in body
     assert "red text caf\u00e9" in body
     assert "fatal: repository not found" in body
@@ -249,12 +283,12 @@ def test_warnings_and_errors_go_to_the_problem_stream_and_everything_else_to_the
 
     # Assert: warnings and errors appear only in the problem stream.
     lines = main.getvalue().splitlines()
-    assert "==> Fetch" in lines and lines[-3] == "==> Failed (exit code 3)"
+    assert "  Fetch     ok setup.exe  74.0 MiB" in lines and lines[-3] == "==> Failed (exit code 3)"
     assert not any("WARNING" in line or "ERROR" in line or "hint:" in line for line in lines)
     assert problems.getvalue().splitlines() == [
-        "WARNING: checksum came from the vendor page",
-        "ERROR: verification failed",
-        "  hint: check the URL",
+        "firefox: WARNING: checksum came from the vendor page",
+        "firefox: ERROR: verification failed",
+        "firefox: hint: check the URL",
     ]
 
 
@@ -347,7 +381,7 @@ def test_displayed_text_loses_single_byte_csi_device_strings_c1_controls_and_bid
 
     ConsoleReporter(stream).handle(Step(hostile))
 
-    assert stream.getvalue() == f"    {shown}\n"
+    assert stream.getvalue() == f"{shown}\n"
 
 
 def test_displayed_text_keeps_legitimate_characters() -> None:
@@ -357,7 +391,7 @@ def test_displayed_text_keeps_legitimate_characters() -> None:
 
     ConsoleReporter(stream).handle(Step(text))
 
-    assert stream.getvalue() == f"    {text}\n"
+    assert stream.getvalue() == f"{text}\n"
 
 
 def test_the_output_does_not_depend_on_the_ambient_console_settings(monkeypatch, terminal) -> None:
@@ -369,11 +403,11 @@ def test_the_output_does_not_depend_on_the_ambient_console_settings(monkeypatch,
     stream = io.StringIO()
 
     # Plain by environment, whatever the stream; the injected terminal is plain too.
-    _feed(ConsoleReporter(stream), [PhaseStart("Fetch")])
+    _feed(ConsoleReporter(stream), [PhaseStart("Fetch"), Step("fetched", "ok")])
     console, raw = terminal
     reporter = ConsoleReporter(console=console)
 
-    assert stream.getvalue() == "==> Fetch\n" and reporter.fancy is False
+    assert stream.getvalue() == "Fetch     ok fetched\n" and reporter.fancy is False
 
 
 @pytest.mark.parametrize(
@@ -468,3 +502,74 @@ def test_the_ui_color_setting_overrides_the_terminal_detection() -> None:
     assert ConsoleReporter(io.StringIO(), color="always").fancy is True
     assert ConsoleReporter(io.StringIO(), color="never").fancy is False
     assert ConsoleReporter(io.StringIO(), color="auto").fancy is False
+
+
+def test_a_step_of_many_lines_is_shown_whole(monkeypatch) -> None:
+    """A step that holds many lines (the plan of several packages is one step) is printed with every line."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    stream = io.StringIO()
+
+    ConsoleReporter(stream).handle(Step("\n".join(f"line {number}" for number in range(60))))
+
+    assert stream.getvalue().splitlines() == [f"line {number}" for number in range(60)]
+
+
+def test_problems_are_named_when_only_standard_output_is_redirected(monkeypatch) -> None:
+    """Output in a file and problems on the terminal are read apart, so each problem line names its package."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+    class Terminal(io.StringIO):
+        """A problem stream that is a terminal."""
+
+        def isatty(self) -> bool:
+            return True
+
+    main, problems = io.StringIO(), Terminal()
+
+    _feed(ConsoleReporter(main, problems_to_stderr=True, problems_stream=problems), _install_events())
+
+    assert problems.getvalue().splitlines() == [
+        "firefox: WARNING: checksum came from the vendor page",
+        "firefox: ERROR: verification failed",
+        "firefox: hint: check the URL",
+    ]
+
+
+def test_a_long_one_line_outcome_on_a_terminal_wraps_under_its_own_text(monkeypatch) -> None:
+    """On a terminal the outcome of a quiet package is drawn again from column 0 as one line, so it wraps at its outcome column."""
+    from rich.console import Console
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("TERM", raising=False)
+    raw = io.StringIO()
+    console = Console(file=raw, force_terminal=True, width=60, color_system=None, legacy_windows=False)
+    events = [
+        PackageStart({"name": "crystaldiskinfo-portable", "path": "C:\\opt\\x"}),
+        PackageEnd({"name": "crystaldiskinfo-portable", "ok": True, "status": "up-to-date", "version": "9.4.2",
+                    "note": "no update source: only the versions here count"}),
+    ]
+
+    _feed(ConsoleReporter(console=console), events)
+
+    # Assert: after the move to column 0 the whole line is drawn, its continuation under the outcome column.
+    drawn = re.sub(r"\x1b\[[0-9;]*m", "", raw.getvalue().split("\x1b[1G")[-1]).splitlines()
+    assert drawn[0].startswith("crystaldiskinfo-portable 9.4.2          up to date")
+    assert len(drawn) > 1 and all(line.startswith(" " * 25) and line.strip() for line in drawn[1:])
+    assert all(len(line) <= 60 for line in drawn), "a line wider than the terminal wraps at its edge, to column 0"
+
+
+def test_a_terminal_that_cannot_encode_a_later_line_keeps_the_lines_already_drawn_once(monkeypatch) -> None:
+    """The fall back to plain text happens at the line that fails: the lines of the same event drawn before it are not drawn again."""
+    from rich.console import Console
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("TERM", raising=False)
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", write_through=True)
+    console = Console(file=stream, force_terminal=True, color_system=None, width=200, legacy_windows=False)
+
+    _feed(ConsoleReporter(console=console), [PackageStart({"name": "tool", "path": "x"}), PhaseStart("Track"),
+                                             Step("first line ok\nsecond line \u4e2d\u6587 name")])
+
+    text = raw.getvalue().decode("cp1252")
+    assert text.count("first line ok") == 1 and "second line ?? name" in text

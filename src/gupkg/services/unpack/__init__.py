@@ -174,7 +174,7 @@ def unpack_artifact(
         if plan.kind is not None:
             require_kind(plan.kind, artifact)
         kind = plan.kind or detect_kind(system, artifact, filename, seven_zip)
-        emit(Step(f"Unpacking {filename or artifact.name} ({kind})"))
+        emit(Step(f"unpacking {filename or artifact.name} ({kind})"))
         budget = Budget(limits)
         _fill(system, artifact, raw, kind, filename, seven_zip, budget)
 
@@ -241,7 +241,7 @@ def unpack_git(system: System, mode: Mode, url: str, ref: str | None, commit: st
     scratch.mkdir()
     try:
         raw = scratch / "raw"
-        emit(Step(f"Checking out {url}"))
+        emit(Step(f"checking out {url}"))
         resolved = checkout_commit(system, mode, url, ref, commit, raw, scratch)
 
         # Apply the shared options in their documented order (a git checkout has no nested archives).
@@ -308,7 +308,7 @@ def _nested(system: System, raw: Path, holding: Path, inner: NestedArchive, seve
     if kind not in _ARCHIVE_KINDS:
         raise UnpackError(f"nested {inner.path!r} is not an archive")
     holding.mkdir()
-    emit(Step(f"Unpacking nested {inner.path} ({kind})"))
+    emit(Step(f"unpacking nested {inner.path} ({kind})"))
     extract_archive(system, archive, kind, holding, budget, seven_zip)
 
     # The inner archive is consumed: it is deleted unless the substitution already removed it.

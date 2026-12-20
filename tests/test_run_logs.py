@@ -122,7 +122,7 @@ def test_log_lines_are_flushed_while_the_run_is_still_open(tmp_path: Path) -> No
     log.handle(Step("downloading"))
 
     text_path, json_path = _run_files(tmp_path, ".log")[0], _run_files(tmp_path, ".jsonl")[0]
-    assert "==> Fetch" in text_path.read_text(encoding="utf-8") and "downloading" in text_path.read_text(encoding="utf-8")
+    assert "Fetch        downloading" in text_path.read_text(encoding="utf-8")
     records = [json.loads(line) for line in json_path.read_text(encoding="utf-8").splitlines()]
     assert [r["event"] for r in records] == ["run_start", "phase_start", "step"]
     log.close()
@@ -183,7 +183,7 @@ def test_an_unwritable_log_location_gives_one_warning_and_the_run_still_succeeds
     assert result.code == 0
     assert len(re.findall(r"WARNING: Cannot write the run log", output)) == 1
     assert len(_run_files(world.user / "Example", ".log")) == 1
-    assert "==> Done" in result.out and result.out.rstrip().splitlines()[-1].startswith("Log of Example:")
+    assert "==> Done" in result.out and result.out.rstrip().splitlines()[-1].strip().startswith("Log of Example:")
 
 
 def test_a_log_failure_in_the_middle_of_a_run_is_one_warning_not_a_failed_run(
@@ -361,20 +361,19 @@ def test_an_install_leaves_package_logs_a_linking_run_log_and_nothing_in_appdata
     [run_log] = _run_files(root, ".log")
     assert package_log.name.endswith("-install.log") and run_log.name.endswith("-install-Example.log")
     package_text = package_log.read_text(encoding="utf-8")
-    assert "==> Resolve" in package_text and f"  {world.scope.describe()}" in package_text and "==> Integrate" in package_text
+    assert "\n  Resolve " in package_text and f"  {world.scope.describe()}" in package_text and "\n  Integrate " in package_text
 
     # The run log holds global facts and a link, and none of the package's output.
     run_text = run_log.read_text(encoding="utf-8")
-    assert f"Package Example: {package_log}" in run_text
-    assert f"# scope: {world.scope.describe()}" in run_text and "==> Resolve" not in run_text and run_text.count("user root") == 1
+    assert f"Example  (" in run_text and f"  log: {package_log}" in run_text
+    assert f"# scope: {world.scope.describe()}" in run_text and "\n  Resolve " not in run_text and run_text.count("user root") == 1
     run_records = [json.loads(line) for line in _run_files(root, ".jsonl")[0].read_text(encoding="utf-8").splitlines()]
     assert not {"phase_start", "step"} & {r["event"] for r in run_records}
     [link] = [r for r in run_records if r["event"] == "log_link"]
     assert (link["log"], link["events"]) == (str(package_log), str(package_events))
 
-    # The summary names every log and is the last thing printed.
-    tail = result.out.rstrip().splitlines()[-2:]
-    assert tail == [f"Run log: {run_log}", f"Log of Example: {package_log}"]
+    # The summary ends with the run log, which names the log of each package.
+    assert result.out.rstrip().splitlines()[-1] == f"    Run log: {run_log} (it names the log of each package)"
     assert not appdata.exists() and not programdata.exists()
 
     # The receipt describes the App only: it does not name the log of the run.
@@ -383,7 +382,7 @@ def test_an_install_leaves_package_logs_a_linking_run_log_and_nothing_in_appdata
 
 
 def test_redirected_install_output_is_plain_with_phase_headers_and_a_final_summary(tmp_path: Path) -> None:
-    """With output redirected, an install prints ==> phase headers, no ANSI codes and no carriage returns, and one final progress line per download."""
+    """With output redirected, an install prints phase labels under the package, no ANSI codes or carriage returns, and one lasting line per download."""
     world = _world(tmp_path, members={"tool.exe": "payload"})
 
     result = world.cli("install", "Example")
@@ -392,9 +391,9 @@ def test_redirected_install_output_is_plain_with_phase_headers_and_a_final_summa
     assert result.code == 0
     assert "\x1b" not in output and "\r" not in output
     lines = output.splitlines()
-    assert "==> Resolve" in lines and "==> Fetch" in lines
-    assert len([line for line in lines if "Example-1.0.0.zip" in line and "(100%)" in line]) == 1
-    assert lines.index("==> Done") > lines.index("==> Fetch")
+    fetched = [line for line in lines if line.startswith("  Fetch ") and "Example-1.0.0.zip" in line]
+    assert lines[1] == "Example" and len(fetched) == 1
+    assert lines.index("==> Done") > lines.index(fetched[0])
 
 
 def test_events_file_appears_in_the_run_and_package_log_directories(tmp_path: Path) -> None:
@@ -413,7 +412,7 @@ def test_events_file_appears_in_the_run_and_package_log_directories(tmp_path: Pa
 
 
 def test_a_failing_git_clone_shows_gits_error_lines_in_the_unpack_phase_of_console_and_log(cli_world: CliWorld) -> None:
-    """A git clone that fails prints git's own error lines inside the Fetch phase, on the console and in the package log, and the install fails."""
+    """A git clone that fails prints git's own error lines under the Unpack label, on the console and in the package log, and the install fails."""
     def git(call) -> ProcessResult:
         """Answer the git command that was started."""
         return ProcessResult(128, "", "Cloning into 'App.new'...\nfatal: unable to access 'https://example.invalid/x.git/': Could not resolve host\n")
@@ -434,10 +433,10 @@ def test_a_failing_git_clone_shows_gits_error_lines_in_the_unpack_phase_of_conso
     assert result.code == 3, output
     package_text = _run_files(cli_world.user / "Example", ".log")[0].read_text(encoding="utf-8")
     for text in (output, package_text):
-        unpack = text.split("==> Unpack", 1)[1].split("Unpack: failed", 1)[0]
-        assert "[git] fatal: unable to access 'https://example.invalid/x.git/': Could not resolve host" in unpack
-        assert "[git] Cloning into 'App.new'..." in unpack
-    assert "Unpack: failed" in output
+        unpack = text.split("\n  Unpack ", 1)[1].split("Example failed", 1)[0]
+        assert "|  fatal: unable to access 'https://example.invalid/x.git/': Could not resolve host" in unpack
+        assert "|  Cloning into 'App.new'..." in unpack
+    assert "  x  Example failed" in output
 
 
 def test_each_warning_appears_once_on_the_console_and_once_in_the_log(tmp_path: Path) -> None:
@@ -449,7 +448,8 @@ def test_each_warning_appears_once_on_the_console_and_once_in_the_log(tmp_path: 
 
     assert result.code == 0
     live_log = _run_files(world.user / "Example", ".log")[0].read_text(encoding="utf-8")
-    for text in (result.out + result.err, live_log):
+    # Live it is said once (standard error); the closing summary repeats it once, so it cannot scroll away.
+    for text in (result.err, live_log, result.out):
         assert text.count("could not be broadcast") == 1
 
 
@@ -479,7 +479,7 @@ def test_a_bundled_gupkg_run_with_no_package_logs_into_its_own_package(tmp_path:
     assert result.code == 2
     [log] = _run_files(package, ".log")
     assert log.name.endswith("-install.log") and "ERROR:" in log.read_text(encoding="utf-8")
-    assert result.out.rstrip().splitlines()[-1] == f"Run log: {log}"
+    assert result.out.rstrip().splitlines()[-1].strip() == f"Run log: {log}"
 
 
 # ---------------------------------------------------------------------------
@@ -507,12 +507,13 @@ def test_a_call_with_several_packages_logs_each_one_and_links_them_from_the_run_
     for name in ("alpha", "beta"):
         package_log = _run_files(user / name, ".log")[-1]
         package_text = package_log.read_text(encoding="utf-8")
-        assert "==> Fetch" in package_text and f"{name}-2.0.0.zip" in package_text
-        assert f"Package {name}: {package_log}" in run_text
-        assert f"Log of {name}: {package_log}" in output
+        assert "\n  Fetch " in package_text and f"{name}-2.0.0.zip" in package_text
+        assert f"  log: {package_log}" in run_text
         other = "beta" if name == "alpha" else "alpha"
         assert f"{other}-2.0.0.zip" not in package_text
-    assert "==> Fetch" not in run_text and "-2.0.0.zip" not in run_text
+    # The console names the run log, which names the log of each package.
+    assert f"Run log: {run_log} (it names the log of each package)" in output
+    assert "\n  Fetch " not in run_text and "-2.0.0.zip" not in run_text
 
 
 # ---------------------------------------------------------------------------
@@ -813,7 +814,7 @@ def test_the_cli_keeps_warnings_and_errors_on_standard_error_and_json_mode_moves
     plain = world.cli("install", "Example")
     assert plain.code == 0
     assert "WARNING: " in plain.err and "could not be broadcast" in plain.err and "WARNING" not in plain.out
-    assert "==> Done" in plain.out and "ok Example 1.0.0" in plain.out
+    assert "==> Done" in plain.out and "ok Example installed 1.0.0" in plain.out
 
     # An error also goes to standard error.
     failed = world.cli("install", "no-such-package")
@@ -850,3 +851,17 @@ def test_a_log_folder_that_is_a_junction_is_not_listed(tmp_path: Path, system: F
     system.create_junction(tmp_path / "tool" / ".gupkg" / "logs", elsewhere)
 
     assert list_run_logs(tmp_path / "tool") == []
+
+
+def test_a_run_log_that_cannot_be_written_is_a_warning_of_the_run_not_of_its_first_package(tmp_path: Path) -> None:
+    """The warning that the run log cannot be written names no package and is repeated in the closing summary."""
+    world = _world(tmp_path)
+    (world.user / ".gupkg").mkdir(parents=True)
+    (world.user / ".gupkg" / "logs").write_text("a file where the log directory should be", encoding="utf-8")
+
+    result = world.cli("install", "Example")
+
+    # Assert: the warning stands on its own line on stderr, and the summary's warnings list it.
+    assert any(line.startswith("WARNING: Cannot write the run log") for line in result.err.splitlines())
+    summary = result.out.split("Warnings (", 1)[-1]
+    assert "Cannot write the run log" in summary

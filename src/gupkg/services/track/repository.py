@@ -28,7 +28,6 @@ from pathlib import Path
 
 from ...model.manifest import TrackResult
 from ...model.trackspec import GitSpec, ModuleSpec
-from ...report.events import subprocess_lines
 from ...system.port import ProcessFailed, run_checked
 from ..gitenv import GitUnavailable, git_command, git_environment
 from ..hooks import HookContext, HookPaths, call_track, load_hook
@@ -75,7 +74,8 @@ def track_git(spec: GitSpec, env: TrackEnvironment) -> TrackResult:
         # Run Git through the boundary with prompts off; every failure mode becomes a tracker error.
         try:
             command = git_command(*arguments, system=env.system, mode=env.scope.mode)
-            return run_checked(env.system, command, cwd=cwd, env=environment, on_line=subprocess_lines(command), timeout=120)
+            # The answers are data (commit IDs and dates), not progress, so they are not shown as program output.
+            return run_checked(env.system, command, cwd=cwd, env=environment, timeout=120)
         except (ProcessFailed, OSError, TimeoutError, GitUnavailable) as error:
             raise TrackError(f"git {arguments[0]} failed: {error}") from error
 

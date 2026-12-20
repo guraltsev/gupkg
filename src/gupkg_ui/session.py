@@ -30,7 +30,7 @@ from typing import Any, Protocol
 from rich.text import Text
 
 from .client import CallResult, Client, StopRequest
-from .render import EventRenderer, literal, summarize_entries, verdict_lines
+from .render import EventRenderer, literal, summary_lines, verdict_lines
 
 # Exit codes of the interface (design 10.1) that the UI programs also use for what they decide themselves.
 EXIT_OK, EXIT_USAGE, EXIT_FAILED, EXIT_INTERNAL, EXIT_INPUT = 0, 2, 3, 4, 5
@@ -47,6 +47,14 @@ class Sink(Protocol):
         Show (or, with ``None``, clear) the live progress line.
     status
         Show the one-line run state.
+
+    Attributes
+    ----------
+    live : bool
+        Optional (``False`` when absent): the sink shows ``progress`` text in place, so a package's name can wait until it has
+        something to show (the run view). A console shows no live line and gets each name at once.
+    unicode : bool
+        Optional (``True`` when absent): the sink may draw Unicode marks; ``False`` for output that is not a terminal.
     """
 
     def lines(self, lines: Sequence[Text]) -> None:
@@ -314,7 +322,8 @@ class BatchSession:
             The combined result; ``exit_code`` is zero only when nothing failed, was refused or was skipped.
         """
         outcome = BatchOutcome(entries=list(extra_entries))
-        renderer = EventRenderer(self._colour)
+        unicode = getattr(self._sink, "unicode", True) is not False
+        renderer = EventRenderer(self._colour, hold=getattr(self._sink, "live", False) is True, unicode=unicode)
         self.running = True
         try:
             await self._run_steps(steps, renderer, outcome)
@@ -334,10 +343,10 @@ class BatchSession:
         outcome.cancelled = outcome.cancelled or self.cancelled
         outcome.exit_code = exit_code_of(outcome.entries, outcome.problems)
         self._sink.lines(renderer.finish())
-        summary = summarize_entries(outcome.entries) + [literal(item) for item in closing]
+        summary = summary_lines(outcome.entries, renderer.run_warnings) + [literal(item) for item in closing]
         if outcome.cancelled:
             summary.append("Stopped after the current package at your request.")
-        self._sink.lines(verdict_lines(outcome.exit_code, summary, colour=self._colour))
+        self._sink.lines(verdict_lines(outcome.exit_code, summary, plain=not unicode, colour=self._colour))
         self._sink.status("Finished" if outcome.exit_code == EXIT_OK else f"Failed (exit code {outcome.exit_code})")
         return outcome
 
@@ -356,8 +365,7 @@ class BatchSession:
 
     async def _run_step(self, step: Step, renderer: EventRenderer, outcome: BatchOutcome) -> None:
         """Run one call, stream its events to the sink and add its trusted entries (or its failures) to *outcome*."""
-        # Announce the call and arm a fresh stop marker so a cancel request can reach this call only.
-        self._sink.lines([Text(f"▶ {literal(step.label, limit=200)}", style="bold")])
+        # Arm a fresh stop marker so a cancel request can reach this call only (the call's own header names it in the log).
         self._sink.status(f"Running: {literal(step.label, limit=100)}")
         self._stop = StopRequest(self._temp_dir)
 
@@ -375,11 +383,17 @@ class BatchSession:
             self._sink.status(f"{running}: still running, no output for {int(seconds)} s")
 
         # Run the call, streaming records to the sink; the stop marker is dropped as soon as it returns.
+        runs = renderer.runs
         result = await self._client.call(step.args, events_dir=step.events_dir, on_records=_show, stop=self._stop, on_idle=_quiet)
         self._stop = None
+        # A call that was stopped or crashed may leave its package unfinished: say so, under its name.
+        self._sink.lines(renderer.close())
         outcome.calls.append(result)
         operation = step.args[0] if step.args else "operation"
 
+        # A call that failed before its own header (it could not start, or crashed) is named here, so its errors say which step failed.
+        if renderer.runs == runs and (result.problems or result.errors()):
+            self._sink.lines([Text(literal(step.label, limit=200), style="bold")])
         # Anything that makes the result untrustworthy is shown as an error and fails the targets of this call.
         for problem in result.problems:
             outcome.problems.append(problem)

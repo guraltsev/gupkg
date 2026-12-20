@@ -835,9 +835,10 @@ def _effect_line(item: PlannedEffect) -> PlanStep:
     fields = item.effect.fields
     label = str(fields.get("name") or fields.get("entry") or fields.get("path") or "")
     label = label.rsplit("\\", 1)[-1] if item.effect.kind in ("shortcut", "shim", "file") else label
-    sign = {"add": "+", "update": "~", "remove": "-", "keep": "="}[item.action]
-    suffix = "  stale, removed" if item.action == "remove" else ""
-    return PlanStep(f"{sign} {item.effect.kind}  {label}{suffix}", "remove" if item.action == "remove" else "add")
+    # The kind of the step draws the mark (+ or -), so the text says only what the mark cannot: an update or an unchanged one.
+    suffix = {"add": "", "update": "  updated", "remove": "  stale, removed", "keep": "  unchanged"}[item.action]
+    kind = {"add": "add", "update": "add", "remove": "remove", "keep": "info"}[item.action]
+    return PlanStep(f"{item.effect.kind}  {label}{suffix}", kind)
 
 
 def _install_phases(
@@ -855,14 +856,15 @@ def _install_phases(
     """Build the phases of an install-like plan, each with its readable steps."""
     # The Resolve phase says what is being moved, where from, in which scope, and any notes.
     version = chosen.candidate.version
-    where = {"local": "local version directory", "registry": f"registry {chosen.candidate.registry}"}.get(
+    where = {"local": "version folder in the package", "registry": f"registry {chosen.candidate.registry}"}.get(
         chosen.candidate.source, chosen.candidate.source
     )
     move = f"{view.name}  {previous}  ->  {version}" if previous and previous != version else f"{view.name}  {version}"
-    resolve = [PlanStep(f"{move} ({where})"), PlanStep(context.describe())]
+    # The scope and the copy are said once by the run header and the log; only the move and the notes are shown to a person.
+    resolve = [PlanStep(f"{move} ({where})"), PlanStep(context.describe(), "detail")]
     if copy_in is not None:
         origin = "a distribution folder" if copy_in.origin == "distribution" else f"registry {copy_in.registry}"
-        resolve.append(PlanStep(f"copy {copy_in.source} into the package root (from {origin})"))
+        resolve.append(PlanStep(f"copy {copy_in.source} into the package root (from {origin})", "detail"))
     resolve.extend(PlanStep(text) for text in notes)
 
     # Decide which phases have work, and fill the steps of each.
@@ -1085,9 +1087,11 @@ def plan_look(
     """
     # Resolve: what is updated, where, and with which recipe.
     steps: dict[str, list[PlanStep]] = {name: [] for name in UPDATE_PHASES}
-    steps["Resolve"] = [PlanStep(f"{view.name}: look for a new version at the vendor"), PlanStep(context.describe()), PlanStep(recipe)]
+    # These steps explain the plan; a run shows them only in its log (the outcome says what was found).
+    steps["Resolve"] = [PlanStep(f"{view.name}: look for a new version at the vendor", "detail"), PlanStep(context.describe(), "detail"),
+                        PlanStep(recipe, "detail")]
     if has_tracker and tracker_action in ("copy", "refresh"):
-        steps["Resolve"].append(PlanStep(f"{tracker_action} the registry's recipe into {view.name}\\_check_updates"))
+        steps["Resolve"].append(PlanStep(f"{tracker_action} the registry's recipe into {view.name}\\_check_updates", "detail"))
 
     # Track and Write: ask the vendor, then write the newer version (or prepare the newest local one still without App).
     if has_tracker:

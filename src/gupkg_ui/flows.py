@@ -33,7 +33,7 @@ from gupkg.model.checksum import SKIP_FLAG, SKIP_REASON_OF, USER_APPROVED
 from .client import targets_after_options
 from .interaction import Interaction, MissingChecksum
 from .plans import PackageRow
-from .render import literal
+from .render import Note, literal
 from .session import EXIT_INPUT, BatchOutcome, BatchSession, FollowUp, Sink, Step, synthetic_entry
 from .startup import UiEnvironment
 from .steps import Subject, events_dir_for, make_steps, safe_subjects, subject_of
@@ -120,7 +120,8 @@ def update_lines(rows: Sequence[PackageRow], mode: str) -> tuple[list[Text], str
     Returns
     -------
     tuple of (list of Text, str)
-        The lines (what happens, what stays and how to undo it, then one line per package) and the question.
+        The lines (what happens, a heading and one line per package, then what stays and how to undo it) and the question:
+        the commands come last, next to the question, where they are read.
 
     Examples
     --------
@@ -145,9 +146,9 @@ def update_lines(rows: Sequence[PackageRow], mode: str) -> tuple[list[Text], str
         head = f"Look for {'a new version' if one else 'new versions'} of {what}, download {it} and switch to {it}."
         after = "Old versions stay: `gupkg switch NAME VERSION` (s in the package view) goes back to one."
         question = f"Update {count} package{'' if one else 's'}?"
-    lines = [Text(head, style="bold"), Text(after)]
-    for row in rows:
-        lines.append(Text(f"  {literal(row.name, limit=60):<24} installed {literal(row.version or '-', limit=40)}"))
+    lines = [Text(head, style="bold"), Text(f"  {'Package':<24} Installed", style="dim")]
+    lines += [Text(f"  {literal(row.name, limit=60):<24} {literal(row.version or '-', limit=40)}") for row in rows]
+    lines.append(Note(after))
     return lines, question
 
 

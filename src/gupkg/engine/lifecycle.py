@@ -583,7 +583,7 @@ def _run_one(engine: Engine, target: _Target, sole: bool) -> PackageResult:
                 )
         # Nothing newer than ``current`` is a success, not a failure.
         except _UpToDate as nothing:
-            emit(Step(f"{nothing.view.name} is up to date", "ok"))
+            emit(Step(f"{nothing.view.name} is up to date", "detail"))
             result = PackageResult(
                 name, request.operation, True, "up-to-date", nothing.view.installed.version if nothing.view.installed else None,
                 mode=context.mode, log=engine.log_path(path),
@@ -595,7 +595,12 @@ def _run_one(engine: Engine, target: _Target, sole: bool) -> PackageResult:
             emit(Error(str(data.get("message", error)), data.get("hint")))
             if result.exit_code == EXIT_INTERNAL:
                 emit(Diagnostic(traceback.format_exc()))
-        scope.result.update({"ok": result.ok, "status": result.status, "version": result.version})
+        # The end of the package says what a person reads on its line: the versions, and a short reason when there is one.
+        note = result.details.get("note") if isinstance(result.details.get("note"), str) else None
+        if note is None and result.error:
+            note = str(result.error.get("message", "")).strip().split("\n")[0] or None
+        scope.result.update({"ok": result.ok, "status": result.status, "version": result.version, "previous": result.previous,
+                             **({"note": note} if note else {})})
     return result
 
 

@@ -99,7 +99,7 @@ def test_a_cleanup_sweep_leaves_a_busy_package_alone_without_failing(world_with_
 
     assert [(item.package, item.status) for item in batch.results] == [("tool", "locked"), ("free", "cleaned")]
     assert batch.ok and batch.exit_code == 0 and batch.results[0].details["locked"] is True
-    assert "Left alone (in use by another run): tool" in batch.summary() and "after cancel" not in batch.summary()
+    assert batch.summary().splitlines()[:2] == ["Not done (1):", "  tool  left alone (in use)"] and "stopped" not in batch.summary()
 
 
 def test_verify_reads_only_but_verify_fix_takes_the_lock(world_with_tool_update: World) -> None:

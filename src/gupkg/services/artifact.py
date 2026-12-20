@@ -128,7 +128,7 @@ def fetch_artifact(
         verification, download.sha256, url=url, final_url=download.final_url, size=download.size, sha256_from=sha256_from
     )
     if verification.expected is not None:
-        emit(Step(f"SHA-256 of {name} verified", "ok"))
+        emit(Step(f"SHA-256 of {name} verified", "detail"))
     return FetchedArtifact(download, record)
 
 

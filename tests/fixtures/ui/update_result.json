@@ -14,7 +14,7 @@
       "mode": "user",
       "exit_code": 0,
       "receipt": "@ROOT@\\home\\opt\\alpha\\2.0.0\\App.info",
-      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261217T211955Z-update.log",
+      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261220T152855Z-update.log",
       "warnings": [],
       "details": {
         "origin": "local",
@@ -22,7 +22,8 @@
         "look": {
           "found": "2.0.0",
           "reason": "no recipe: only local versions are considered",
-          "recipe": "no recipe: only local versions are considered"
+          "recipe": "no recipe: only local versions are considered",
+          "note": "version 2.0.0 is already here and newer than the active one"
         }
       }
     },
@@ -36,7 +37,7 @@
       "mode": "user",
       "exit_code": 0,
       "receipt": "@ROOT@\\home\\opt\\beta\\2.0.0\\App.info",
-      "log": "@ROOT@\\home\\opt\\beta\\.gupkg\\logs\\20261217T211955Z-update.log",
+      "log": "@ROOT@\\home\\opt\\beta\\.gupkg\\logs\\20261220T152855Z-update.log",
       "warnings": [],
       "details": {
         "origin": "local",
@@ -44,7 +45,8 @@
         "look": {
           "found": "2.0.0",
           "reason": "no recipe: only local versions are considered",
-          "recipe": "no recipe: only local versions are considered"
+          "recipe": "no recipe: only local versions are considered",
+          "note": "version 2.0.0 is already here and newer than the active one"
         }
       }
     }

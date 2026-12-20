@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .events import (
-    Diagnostic, MultiReporter, Reporter, RunEnd, RunStart, Warning, emit, use_reporter,
+    Diagnostic, MultiReporter, PackageEnd, PackageStart, Reporter, RunEnd, RunStart, Warning, emit, use_reporter,
 )
 from .logfile import RunLog
 
@@ -93,7 +93,8 @@ class RunSession:
         log: bool = True,
         clock=None,
     ) -> None:
-        self._start = RunStart(command, tuple(argv), mode, elevated, version, tuple(settings_layers), stop_file=stop_file)
+        self._start = RunStart(command, tuple(argv), mode, elevated, version, tuple(settings_layers), stop_file=stop_file, scope=scope or None)
+        self._warnings = _RunWarnings()
         self._fallback = fallback_base
         self._finished = False
         self._context: Any = None
@@ -102,13 +103,14 @@ class RunSession:
 
         # The log writer reports its own failures through the hub, so every
         # other reporter shows the single warning.
-        all_reporters: list[Reporter] = list(reporters)
+        all_reporters: list[Reporter] = [*reporters, self._warnings]
         if log:
             self.log = RunLog(
                 command, lambda text: self._hub.handle(Warning(text)),
                 events_name=events_name, keep_runs=keep_runs, keep_days=keep_days, scope=scope, clock=clock,
             )
-            all_reporters.append(self.log)
+            # The run log opens before a reporter sees the first package, so its failure is a warning of the run.
+            all_reporters = [_BindLogFirst(self.log), *all_reporters, self.log]
         self._hub = MultiReporter(all_reporters)
 
     def __enter__(self) -> "RunSession":
@@ -130,6 +132,11 @@ class RunSession:
         """
         if self.log is not None and base is not None:
             self.log.bind(Path(base), package_label)
+
+    @property
+    def run_warnings(self) -> list[str]:
+        """The warnings of the run itself (outside every package) so far, for the closing summary."""
+        return list(self._warnings.texts)
 
     def finish(self, summary: str, exit_code: int, result: dict[str, Any] | None = None) -> None:
         """Emit the closing summary, with the log paths appended and the result document attached.
@@ -168,3 +175,32 @@ class RunSession:
             if self.log is not None:
                 self.log.close()
             self._context.__exit__(exc_type, exc, traceback)
+
+
+class _RunWarnings:
+    """Collect the warnings emitted outside every package (a registry that could not be synchronised): the summary repeats them."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        self._depth = 0
+
+    def handle(self, event: Any) -> None:
+        """Track the package scopes and keep each warning given outside them."""
+        if isinstance(event, PackageStart):
+            self._depth += 1
+        elif isinstance(event, PackageEnd):
+            self._depth = max(0, self._depth - 1)
+        elif isinstance(event, Warning) and self._depth == 0 and event.text not in self.texts:
+            self.texts.append(event.text)
+
+
+class _BindLogFirst:
+    """Open the run log at a package start before the other reporters see it (``RunLog.bind_to_package``)."""
+
+    def __init__(self, log: RunLog) -> None:
+        self._log = log
+
+    def handle(self, event: Any) -> None:
+        """Bind the run log to the root of the first package."""
+        if isinstance(event, PackageStart):
+            self._log.bind_to_package(event)

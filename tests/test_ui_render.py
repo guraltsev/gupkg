@@ -1,13 +1,15 @@
-"""Cover how the UI programs draw a run: phase headers in order and in colour, literal text, bounded volume and the verdict at the end.
+"""Cover how the UI programs draw a run: each package owns its lines, literal text, bounded volume and the verdict at the end.
 
-Behaviour covered: phase headers are bold cyan with a mark and word when a phase ends (check, cross, dash; a failure says ``failed``); text that comes from a package
-(brackets that look like markup, escape sequences, bidirectional overrides) is shown literally and cleaned; a transfer shows a live progress line and leaves one lasting line
-when done; past the detail limit lines are counted not shown and the count is reported once; the summary names every failed and skipped target and the verdict lines are
-``Done`` or ``Failed (exit code N)``; the status line after a run counts the results in plain words (``2 updated, 1 already current``); an event of an
-unknown kind or with wrong types never raises.
+Behaviour covered: a package's name is the least indented and boldest line of its block and its phases are labels in a cyan
+column under it, never a rule of their own; a run view (``hold``) gives a package with nothing to show one line with its
+outcome and names it in the live text meanwhile; a failed phase says ``failed`` and its name; text that comes from a package
+(brackets that look like markup, escape sequences, bidirectional overrides) is shown literally and cleaned; a transfer shows a
+live progress line and leaves one lasting line when done; past the detail limit lines are counted not shown and the count is
+reported once; the summary lists failures first and the verdict lines are ``Done`` or ``Failed (exit code N)``; the status
+line after a run counts the results in plain words; an event of an unknown kind or with wrong types never raises.
 
 Real: the renderer on records (including the recorded events of the real CLI). Mocked: nothing.
-Out of scope: widgets (``test_ui_screens.py``).
+Out of scope: widgets (``test_ui_screens.py``) and the layout rules themselves (``test_console_renderer.py``).
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import json
 import pytest
 
 from gupkg_ui import render
-from gupkg_ui.render import EventRenderer, outcome_words, progress_line, summarize_entries, verdict_lines
+from gupkg_ui.render import EventRenderer, count_words, progress_line, summary_lines, verdict_lines
 from tests.support.ui import entry, load_fixture
 
 pytestmark = pytest.mark.unit
@@ -28,25 +30,43 @@ def plain(lines) -> list[str]:
     return [line.plain for line in lines]
 
 
-def test_phases_appear_in_order_with_colour_and_words(tmp_path) -> None:
-    """The recorded package events give the headers Resolve..Finish in order, bold cyan, each ended by a green check or a dim dash with its word."""
+def test_a_package_owns_its_lines_and_phases_are_labels_under_it(tmp_path) -> None:
+    """The recorded events give the package's name in bold at column 0, then only indented lines, phase names in a cyan column."""
     records = [json.loads(line) for line in load_fixture("events_alpha.jsonl", tmp_path).splitlines()]
-    lines = EventRenderer().feed(records)
+    lines = EventRenderer(hold=False).feed(records)
 
-    headers = [line for line in lines if line.plain.startswith("━━ ")]
-    names = list(dict.fromkeys(line.plain.split()[1] for line in headers))
-    assert names == ["Resolve", "Fetch", "Verify", "Unpack", "Prepare", "Activate", "Integrate", "Finish"]
-    assert all("cyan" in str(line.style) and "bold" in str(line.style) for line in headers)
-    ends = {line.plain.strip().split()[1]: line for line in lines if line.plain.strip().startswith(("✓", "–", "✗"))}
-    assert "green" in str(ends["Resolve"].style) and "dim" in str(ends["Fetch"].style)
-    assert "skipped" in ends["Fetch"].plain
+    # Assert: the name opens the block, everything after it is indented, and no rule splits it.
+    start = plain(lines).index("alpha")
+    block = lines[start + 1:]
+    assert "bold" in str(lines[start].style) and all(line.plain.startswith("  ") for line in block)
+    assert not any(line.plain.startswith("━") for line in lines)
+    labels = {line.plain[span.start:span.end]: str(span.style) for line in block for span in line.spans if span.start == 2}
+    assert labels == {"Resolve": "cyan", "Activate": "cyan"}
+    assert block[-1].plain == "  ✓  alpha updated 1.0.0 → 2.0.0" and "green" in str(block[-1].style)
+
+
+def test_a_run_view_gives_a_quiet_package_one_line_and_names_it_while_it_runs() -> None:
+    """With nothing to show a package is one line with its version and outcome; until then the live text says which one runs."""
+    renderer = EventRenderer(hold=True)
+    started = renderer.feed([
+        {"event": "package_start", "view": {"name": "tool"}, "path": "C:/opt/tool"},
+        {"event": "phase_start", "phase": "Track"}, {"event": "step", "text": "asked the vendor", "kind": "detail"},
+    ])
+    live = renderer.progress_text()
+    ended = renderer.feed([
+        {"event": "phase_end", "phase": "Track", "status": "ok", "elapsed": 0.1},
+        {"event": "package_end", "name": "tool", "result": {"ok": True, "status": "up-to-date", "version": "1.2", "note": "the vendor's newest is 1.2"}},
+    ])
+
+    assert started == [] and "tool" in live and "Track" in live
+    assert [" ".join(text.split()) for text in plain(ended)] == ["tool 1.2 up to date (the vendor's newest is 1.2)"]
 
 
 def test_a_failed_phase_says_failed_in_words_and_red() -> None:
-    """Colour is never the only signal: a failed phase carries a cross and the word."""
-    lines = EventRenderer().feed([{"event": "phase_end", "phase": "Verify", "status": "failed", "elapsed": 1.25}])
+    """Colour is never the only signal: a failed phase that showed nothing else carries its name, a cross and the word."""
+    lines = EventRenderer(hold=False).feed([{"event": "phase_end", "phase": "Verify", "status": "failed", "elapsed": 1.25}])
 
-    assert plain(lines) == ["  ✗ Verify failed  1.2s"] and "red" in str(lines[0].style)
+    assert plain(lines) == ["Verify    ✗  failed"] and "red" in str(lines[0].style)
 
 
 def test_text_from_a_package_is_literal_and_cleaned() -> None:
@@ -75,7 +95,7 @@ def test_a_transfer_shows_live_progress_and_one_lasting_line() -> None:
     assert "tool.zip" in renderer.progress_text() and "25%" in renderer.progress_text()
     lasting = renderer.feed([{"event": "progress", "task": "tool.zip", "done": 2048, "total": 2048, "unit": "B"}])
 
-    assert plain(lasting) == ["    ✓ tool.zip  [████████████████████]  2.0 KiB / 2.0 KiB  100%"]
+    assert plain(lasting) == ["✓  tool.zip  2.0 KiB"]
     assert renderer.progress_text() is None
 
 
@@ -108,21 +128,21 @@ def test_unknown_events_and_wrong_types_are_ignored_not_raised() -> None:
     assert all(isinstance(text, str) for text in plain(lines))
 
 
-def test_the_summary_names_every_failed_and_skipped_target_and_the_verdict_comes_last() -> None:
-    """One line per target, a failure count, and a closing header that says Done or Failed with the exit code."""
+def test_the_summary_puts_failures_first_and_the_verdict_comes_last() -> None:
+    """Failures come first with their reason, then what was not done and why, then what changed; the closing header says Done or Failed."""
     entries = [
-        entry("alpha"), entry("beta", ok=False, status="failed", code=3, error={"code": "x", "message": "boom"}),
+        entry("alpha"), entry("beta", ok=False, status="failed", code=3, error={"code": "x", "message": "boom"}, log="C:/opt/beta/u.log"),
         entry("gamma", status="skipped"), entry("delta", status="refused", error={"code": "refused", "message": "refused: no checksum"}),
     ]
-    summary = summarize_entries(entries)
+    summary = summary_lines(entries)
     lines = plain(verdict_lines(3, summary))
 
-    # Assert: failures and skips are named, the verdict comes last and the plain form is simple.
-    assert summary[0] == "ok alpha 2.0.0: updated (was 1.0.0)"
-    assert "x beta: update failed: boom" in summary and "- gamma: skipped" in summary
-    assert any(line.startswith("- delta: refused") for line in summary) and summary[-1] == "1 of 4 failed: beta"
-    assert lines[0].startswith("━━ Failed (exit code 3)") and lines[-1] == "    1 of 4 failed: beta"
-    assert plain(verdict_lines(0, ["ok"], plain=True))[0] == "==> Done"
+    # Assert: the groups come in the order of attention, and the verdict header leads the indented summary.
+    assert [line for line in summary if not line.startswith(" ")] == ["Failed (1):", "Not done (2):", "Changed (1):"]
+    assert summary[1].split() == ["beta", "boom"] and summary[2].split() == ["log:", "C:/opt/beta/u.log"]
+    assert summary[-1].split() == ["alpha", "updated", "1.0.0", "→", "2.0.0"]
+    assert lines[0].startswith("━━ Failed (exit code 3)") and lines[1] == "    Failed (1):"
+    assert plain(verdict_lines(0, ["  alpha  updated 1 → 2"], plain=True)) == ["==> Done", "      alpha  updated 1 -> 2"]
 
 
 def test_the_outcome_of_a_batch_is_counted_in_plain_words() -> None:
@@ -133,5 +153,31 @@ def test_the_outcome_of_a_batch_is_counted_in_plain_words() -> None:
         entry("e", status="skipped", ok=False, code=3, error=unverified), entry("f", status="skipped", code=5), entry("g", status="cancelled"),
     ]
 
-    assert outcome_words(entries) == "2 updated, 1 already current, 1 not confirmed, 1 skipped (stopped), 1 refused (no checksum), 1 failed"
-    assert outcome_words([]) == "nothing to do"
+    assert count_words(entries) == "1 failed, 1 refused (no checksum), 1 skipped (stopped), 1 not confirmed, 2 updated, 1 up to date"
+    assert count_words([]) == "nothing to do"
+
+
+def test_an_unreadable_record_inside_a_package_leaves_the_package_to_its_real_outcome() -> None:
+    """A line of the events file that cannot be read is said under the package, which goes on to its real outcome."""
+    renderer = EventRenderer(hold=True)
+
+    lines = renderer.feed([
+        {"event": "package_start", "view": {"name": "ffmpeg"}},
+        {"event": "unreadable", "reason": "a record of 9000000 bytes was longer than the limit"},
+        {"event": "step", "text": "new version 2 at the vendor", "kind": "add"},
+        {"event": "package_end", "result": {"name": "ffmpeg", "ok": True, "status": "updated", "version": "2", "previous": "1"}},
+    ]) + renderer.close()
+
+    assert plain(lines) == [
+        "ffmpeg",
+        "  Warning: the events file could not be read here (a record of 9000000 bytes was longer than the limit)",
+        "            +  new version 2 at the vendor",
+        "  ✓  ffmpeg updated 1 → 2",
+    ]
+
+
+def test_the_end_of_a_package_whose_start_was_not_read_still_shows_its_outcome() -> None:
+    """A package_end without its package_start (part of the file was unreadable) gives the outcome under the name it carries."""
+    lines = EventRenderer(hold=True).feed([{"event": "package_end", "result": {"name": "beta", "ok": True, "status": "up-to-date", "version": "1.0"}}])
+
+    assert [" ".join(line.split()) for line in plain(lines)] == ["beta 1.0 up to date"]

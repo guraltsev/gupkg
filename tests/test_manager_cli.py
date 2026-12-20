@@ -80,7 +80,7 @@ def test_update_all_with_yes_updates_every_installed_package_in_one_call(fake: F
     code, out, err = manager(tmp_path, fake, "update", "--all", "--yes")
 
     assert code == 0 and "Look for new versions of 2 packages at their vendors, download them and switch to them." in out
-    assert out.rstrip().splitlines()[-1].startswith("    ok b")
+    assert out.rstrip().splitlines()[-3:] == ["    Changed (2):", "      a  updated 1.0.0 -> 2.0.0", "      b  updated 1.0.0 -> 2.0.0"]
     (call,) = fake.calls()
     assert call["targets"] == ["a", "b"] and {"--yes", "--no-input"} <= set(call["options"])
 
@@ -141,7 +141,7 @@ def test_json_prints_one_document_and_the_human_text_goes_to_standard_error(fake
     document = json.loads(out)
     assert code == 0 and (document["api"], document["command"], document["ok"], document["exit_code"]) == (API_VERSION, "update", True, 0)
     assert [item["package"] for item in document["results"]] == ["a", "b"] and len(document["calls"]) == 1
-    assert "Look for new versions" in err and "━━ Done" in err
+    assert "Look for new versions" in err and "==> Done" in err
 
 
 def test_json_without_yes_never_asks_even_at_a_terminal(fake: FakeGupkg, tmp_path: Path) -> None:
@@ -160,7 +160,7 @@ def test_a_failed_target_gives_the_cli_exit_code(fake: FakeGupkg, tmp_path: Path
 
     code, out, _ = manager(tmp_path, fake, "update", "--all", "--yes")
 
-    assert code == 3 and "x b: update failed: disk full" in out
+    assert code == 3 and "    Failed (1):\n      b  disk full\n" in out
 
 
 def test_nothing_to_update_is_success(fake: FakeGupkg, tmp_path: Path) -> None:

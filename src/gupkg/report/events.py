@@ -74,6 +74,8 @@ class RunStart:
         Version of the event contract.
     stop_file : str, optional
         Path of the stop marker.
+    scope : str, optional
+        The run's scope in words, ``<mode> root <path> (<settings source>)``, for the header a person reads.
     """
 
     command: str
@@ -84,6 +86,7 @@ class RunStart:
     settings_layers: tuple[str, ...] = ()
     api: int = API_VERSION
     stop_file: str | None = None
+    scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,7 +120,10 @@ class PhaseStart:
 
 @dataclass(frozen=True)
 class Step:
-    """Report one detail line; ``kind`` is ``info``, ``ok``, ``add`` or ``remove``.
+    """Report one line of a step; ``kind`` is ``info``, ``ok``, ``add``, ``remove`` or ``detail``.
+
+    A ``detail`` step only explains (a plan, where something came from, a restatement of the outcome): the console and the
+    run view leave it out, the log files keep it. A reader that does not know a kind shows the line as ``info``.
 
     Attributes
     ----------
@@ -633,8 +639,11 @@ def package_scope(name: str, path: Any, **extra: Any) -> Iterator[PackageHandle]
         emit(PackageStart({"name": name, "path": str(path), **extra}))
         try:
             yield handle
-        except BaseException:
+        except BaseException as stopped:
             handle.result.setdefault("ok", False)
+            # A run interrupted by the person (Ctrl+C) says so, instead of a failure without a reason.
+            if isinstance(stopped, KeyboardInterrupt):
+                handle.result.setdefault("note", "interrupted")
             raise
         finally:
             emit(PackageEnd({"name": name, **handle.result}))

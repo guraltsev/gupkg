@@ -199,8 +199,7 @@ def test_update_without_a_recipe_considers_only_local_versions_and_asks_no_vendo
 
     result = cli_world.cli("update", "tool")
 
-    assert result.code == 0 and "up-to-date" in result.out
-    assert "no recipe" in result.out + result.err
+    assert result.code == 0 and "up to date (no update source: only the versions here count)" in result.out
     assert vendor_requests(cli_world) == set()
 
 
@@ -512,3 +511,17 @@ def test_a_command_on_a_registry_package_that_is_not_installed_creates_no_packag
     # Assert: each says the package is not installed, and the root holds no folder for it (not even a log folder).
     assert all("not installed" in result.out + result.err or "not-installed" in result.out + result.err for result in results)
     assert not (cli_world.user / "tool").exists()
+
+
+def test_the_run_log_keeps_the_report_of_a_package_that_has_no_folder(cli_world: CliWorld) -> None:
+    """A package that is not installed keeps no log of its own, so its steps and its error go to the run log."""
+    cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
+
+    # Act: an update of a package only the registry knows, which ends with an error.
+    result = cli_world.cli("update", "tool")
+
+    # Assert: the error printed on screen is also in the run log, which is the only log of this run.
+    logs = list((cli_world.user / ".gupkg" / "logs").glob("*-update-tool.log"))
+    assert len(logs) == 1 and result.code != 0
+    error = next(line for line in result.err.splitlines() if "not installed" in line)
+    assert "ERROR: " + error.split("ERROR: ", 1)[-1] in [line.strip() for line in logs[0].read_text(encoding="utf-8").splitlines()]

@@ -83,7 +83,7 @@ def test_human_output_goes_to_standard_error_when_json_is_asked(cli_world_with_t
     result = cli_world_with_tool_update.cli("update", "tool", "--json")
 
     json.loads(result.out)
-    assert "==> Fetch" in result.err and "tool 2.0.0: updated" in result.err
+    assert "  Fetch     ok " in result.err and "ok tool updated 1.0.0 -> 2.0.0" in result.err
 
 
 @pytest.mark.parametrize(

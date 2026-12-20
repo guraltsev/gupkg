@@ -22,7 +22,8 @@ import pytest
 
 from gupkg_ui.client import Client
 from gupkg_ui.follow import EventStream
-from gupkg_ui.render import EventRenderer, verdict_lines
+from gupkg_ui.render import EventRenderer, Note, verdict_lines
+from gupkg_ui.screens.modals import ConfirmScreen
 from gupkg_ui.screens.run import MAX_LOG_LINES, RunScreen
 from tests.support.ui import FakeGupkg, entry, fixture_json, list_doc, registry_doc, result
 from tests.support.ui_screens import has, open_browser, run_app, screen_text, update_run, wait_for
@@ -36,6 +37,11 @@ SIZES = [pytest.param((80, 24), id="80x24"), pytest.param((200, 50), id="200x50"
 def content(app) -> list[str]:
     """Return the rows of the screen between the two frame lines that show something (scroll-bar glyphs and blank rows left out)."""
     return [row.strip() for row in screen_text(app)[1:-1] if any(character.isalnum() for character in row)]
+
+
+def ended(app, name: str, words: str = "updated") -> bool:
+    """Return whether the screen shows the outcome line of package *name*: its name first, then its outcome words."""
+    return any(row.split()[:1] == [name] and words in row for row in screen_text(app))
 
 
 def assert_frame(app, width: int) -> None:
@@ -135,7 +141,7 @@ def test_the_checksum_question_and_the_cancel_question_have_the_frame(tmp_path: 
         assert_frame(app, size[0])
         # Approve the download, then ask to cancel during the re-run.
         await pilot.press("y")
-        await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and has(app, "Package alpha: updated"), "the run to wait after its first package")
+        await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and ended(app, "alpha"), "the run to wait after its first package")
         await pilot.press("escape")
         await wait_for(pilot, lambda: has(app, "Cancel after the current package?"), "the cancel question")
         assert_frame(app, size[0])
@@ -461,11 +467,30 @@ def test_the_run_view_puts_the_run_state_before_the_scope_at_80x24(tmp_path: Pat
     assert seen["browser"].strip().startswith("user · ")
 
 
+def test_a_long_update_list_keeps_the_way_back_in_view_under_the_question(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """At 80x24 a confirmation of 40 packages shows the question and the note on how to go back; only the list scrolls."""
+    from rich.text import Text
+
+    lines = [Text("Look for new versions of 40 packages at their vendors, download them and switch to them."),
+             *(Text(f"  package{number:<17} 1.0.0") for number in range(40)),
+             Note("Old versions stay: `gupkg switch NAME VERSION` (s in the package view) goes back to one.")]
+
+    async def scenario(app, pilot) -> None:
+        """Open the dialog and read the screen."""
+        await open_browser(app, pilot)
+        app.push_screen(ConfirmScreen("Update 40 packages?", lines))
+        await wait_for(pilot, lambda: has(app, "Update 40 packages?"), "the confirmation")
+        assert has(app, "Old versions stay") and has(app, "package0 ") and not has(app, "package39")
+        assert_frame(app, 80)
+
+    run_app(tmp_path, recorded_fake, scenario)
+
+
 # -- running ------------------------------------------------------------------------
 
 
 def test_the_run_view_shows_the_phases_in_order_and_the_verdict_last(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """Headers Resolve then Fetch appear in that order inside the package, and the last line of the log is the summary under ``Done``."""
+    """The labels Resolve then Fetch appear in that order under the package, and the last line of the log is the summary under ``Done``."""
     records = [
         {"event": "phase_start", "phase": "Resolve"}, {"event": "step", "text": "alpha  1.0.0  ->  2.0.0", "kind": "info"}, {"event": "phase_end", "phase": "Resolve", "status": "ok", "elapsed": 0.1},
         {"event": "phase_start", "phase": "Fetch"}, {"event": "phase_end", "phase": "Fetch", "status": "ok", "elapsed": 0.2},
@@ -482,9 +507,8 @@ def test_the_run_view_shows_the_phases_in_order_and_the_verdict_last(tmp_path: P
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         # Assert: the phases appear in order and the verdict is the last line.
         rows = content(app)
-        headers = [row for row in rows if row.startswith("━━ ")]
-        assert [row.split()[1] for row in headers] == ["Resolve", "Fetch", "Done"]
-        assert rows[-1] == "ok alpha 2.0.0: updated (was 1.0.0)" and "Finished" in screen_text(app)[-1]
+        assert "Resolve      alpha  1.0.0  ->  2.0.0" in rows and rows.index("alpha") < rows.index("Resolve      alpha  1.0.0  ->  2.0.0")
+        assert rows[-3].startswith("━━ Done") and rows[-1] == "alpha  updated 1.0.0 → 2.0.0" and "Finished" in screen_text(app)[-1]
 
     run_app(tmp_path, recorded_fake, scenario)
 
@@ -504,7 +528,7 @@ def test_a_2000_line_events_file_keeps_the_view_on_the_tail_and_the_keys_alive(t
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         # The log follows the tail, can be scrolled back, and help still answers.
         log = app.screen.query_one("RunLog")
-        await wait_for(pilot, lambda: has(app, "ok alpha 2.0.0") and log.scroll_y >= log.max_scroll_y - 1, "the view to reach the tail")
+        await wait_for(pilot, lambda: has(app, "alpha  updated 1.0.0 → 2.0.0") and log.scroll_y >= log.max_scroll_y - 1, "the view to reach the tail")
         await pilot.press("pageup")
         await wait_for(pilot, lambda: log.scroll_y < log.max_scroll_y - 1, "the view to scroll back")
         await pilot.press("question_mark")
@@ -554,7 +578,7 @@ def test_a_yes_to_the_cancel_question_asks_the_call_to_stop_after_the_current_pa
         await pilot.press("U")
         await wait_for(pilot, lambda: has(app, "Update 2 packages?") and has(app, "Old versions stay"), "the confirmation")
         await pilot.press("y")
-        await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and has(app, "Package alpha: updated"), "package one to end")
+        await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and ended(app, "alpha"), "package one to end")
         # Escape, then confirm the cancellation.
         await pilot.press("escape")
         await wait_for(pilot, lambda: has(app, "Cancel after the current package?"), "the question")
@@ -562,7 +586,7 @@ def test_a_yes_to_the_cancel_question_asks_the_call_to_stop_after_the_current_pa
         await wait_for(pilot, lambda: app.screen.outcome is not None if isinstance(app.screen, RunScreen) else False, "the run to end")
         # Assert: the second package is reported skipped and the exit code is 5.
         text = "\n".join(screen_text(app))
-        assert "- beta: skipped" in text and "Stopped after the current package at your request." in text
+        assert "beta   skipped (stopped)" in text and "Stopped after the current package at your request." in text
         assert app.screen.outcome.exit_code == 5
 
     run_app(tmp_path, recorded_fake, scenario)
@@ -855,7 +879,7 @@ def test_a_100000_record_run_keeps_the_keys_responsive_and_the_log_bounded(tmp_p
         # Wait for the run to finish; the log stays bounded.
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish", timeout=60)
         log = app.screen.query_one("RunLog")
-        assert len(log.lines) <= MAX_LOG_LINES and has(app, "ok alpha 2.0.0")
+        assert len(log.lines) <= MAX_LOG_LINES and has(app, "alpha  updated 1.0.0 → 2.0.0")
 
     run_app(tmp_path, recorded_fake, scenario)
 
@@ -905,8 +929,9 @@ def test_with_colour_off_nothing_is_carried_by_colour_alone(tmp_path: Path, reco
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         # The failure is carried by words, not by colour alone.
         text = "\n".join(screen_text(app))
-        for word in ("✗ Verify failed", "Warning: slow mirror", "Error: checksum differs", "Failed (exit code 3)", "x alpha: update failed"):
+        for word in ("Verify    ✗  failed", "Warning: slow mirror", "Error: checksum differs", "✗  alpha failed", "Failed (exit code 3)", "alpha  checksum differs"):
             assert word in text, word
+        assert "alpha updated" not in text
         coloured.append(app.env.settings.colour)
 
     run_app(tmp_path, recorded_fake, scenario, settings='[ui]\ncolor = "never"')
@@ -922,11 +947,12 @@ def test_the_renderer_without_colour_keeps_only_emphasis(tmp_path: Path) -> None
         {"event": "step", "text": "x", "kind": "add"}, {"event": "warning", "text": "w"}, {"event": "error", "text": "e", "hint": "h"},
         {"event": "package_end", "result": {"name": "p", "ok": False, "status": "failed"}},
     ]
-    lines = EventRenderer(colour=False).feed(records) + verdict_lines(3, ["x p: update failed: e"], colour=False)
+    lines = EventRenderer(colour=False).feed(records) + verdict_lines(3, ["Failed (1):", "  p  e"], colour=False)
 
     assert all(not ({"red", "green", "cyan", "yellow", "magenta", "blue"} & set(str(line.style).split())) for line in lines)
-    assert any(line.plain.startswith("  ✗ Fetch failed") for line in lines) and any(line.plain.startswith("Warning:") for line in lines)
-    assert any(line.plain.startswith("Error:") for line in lines) and any(line.plain.startswith("━━ Failed (exit code 3)") for line in lines)
+    assert any(line.plain == "  Fetch     ✗  failed" for line in lines) and any(line.plain == "  Warning: w" for line in lines)
+    assert any(line.plain == "  Error: e" for line in lines) and any(line.plain == "  ✗  p failed" for line in lines)
+    assert any(line.plain.startswith("━━ Failed (exit code 3)") for line in lines)
 
 
 @pytest.mark.parametrize("program", ["manager", "tui"])

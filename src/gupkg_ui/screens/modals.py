@@ -26,7 +26,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Static
 
 from ..interaction import MissingChecksum
-from ..render import literal
+from ..render import Note, literal
 from .frame import ModalFrame
 
 
@@ -38,7 +38,8 @@ class ConfirmScreen(ModalFrame):
     question : str
         The question, always visible at the top.
     lines : sequence of Text, optional
-        Supporting lines (the plan table, the package's details) in a scrolling area under the question.
+        Supporting lines (the plan table, the package's details) in a scrolling area under the question; a ``Note`` among
+        them (what stays, how to undo it) is shown under the question instead, so it never scrolls out of sight.
 
     Methods
     -------
@@ -59,6 +60,7 @@ class ConfirmScreen(ModalFrame):
 
     DEFAULT_CSS = """
     ConfirmScreen #question { height: auto; padding: 0 1; text-style: bold; }
+    ConfirmScreen #notes { height: auto; padding: 0 1; }
     ConfirmScreen #details { height: 1fr; padding: 0 1; }
     """
     BINDINGS = [Binding("y", "answer(True)", "Yes"), Binding("n", "answer(False)", "No"), Binding("escape", "answer(False)", "No")]
@@ -90,9 +92,14 @@ class ConfirmScreen(ModalFrame):
 
     def compose_body(self) -> ComposeResult:
         """Yield the question and the scrolling details."""
-        body = Text("\n").join(self._lines) if self._lines else Text("")
+        # A note (what stays, how to undo it) stays under the question; the rest scrolls.
+        notes = [line for line in self._lines if isinstance(line, Note)]
+        rest = [line for line in self._lines if not isinstance(line, Note)]
+        body = Text("\n").join(rest) if rest else Text("")
         with Vertical():
             yield Static(Text(self._question), id="question", markup=False)
+            if notes:
+                yield Static(Text("\n").join(notes), id="notes", markup=False)
             with VerticalScroll(id="details"):
                 yield Static(body, markup=False)
 

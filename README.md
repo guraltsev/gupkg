@@ -296,7 +296,7 @@ The documents and options below are a public, versioned contract (`"api": 3`); `
 
 | Option | Meaning |
 | --- | --- |
-| `--json` | One result document on standard output (`api`, `command`, `ok`, `exit_code`, then `results` with one entry per target: `package`, `operation`, `ok`, `status`, `version`, `previous`, `mode`, `exit_code`, `receipt`, `log`, `warnings`, `details` for what the operation did, and, on failure, `error` with `code`, `message`, `hint` (only when there is one) and what it carries (`invalid-checksum` carries the `version` and the `field`), such as the `url` of `checksum-missing`). Human output goes to standard error. |
+| `--json` | One result document on standard output (`api`, `command`, `ok`, `exit_code`, then `results` with one entry per target: `package`, `operation`, `ok`, `status`, `version`, `previous`, `mode`, `exit_code`, `receipt`, `log`, `warnings`, `details` for what the operation did, `note` (when there is one: why nothing changed, in words), and, on failure, `error` with `code`, `message`, `hint` (only when there is one) and what it carries (`invalid-checksum` carries the `version` and the `field`), such as the `url` of `checksum-missing`). Human output goes to standard error. |
 | `--plan` | `install`, `update`, `uninstall`, `switch`, `cleanup`, `link` and `self ...` resolve and plan without changing anything (except the run's log files). The plan document has one entry per target with the chosen version, the mode, `sha256` (`present` or `missing`; a malformed declared hash makes the version invalid, so that target has no plan: it is a failed entry with the stable error code `invalid-checksum` (plus `version` and `field`), exit code 2, which `--skip-checksum` never overrides), the source `url` and the `effects` to add or remove. |
 | `--events-file NAME` | The run's event stream as JSON lines, flushed per event, under the plain file name `NAME` in the log directories: `<root>\.gupkg\logs\NAME` (global events) and `<root>\<name>\.gupkg\logs\NAME` (one package's events). `run_start` names the run's stop marker; the last line, `run_end`, carries the result document. `NAME` with a separator, `..`, a drive or a device name is a usage error. |
 | `--no-input` | Never asks. A question that would be asked (`uninstall --purge`, a call with several targets) is exit code 5 with a structured error and nothing changed. `--yes` answers those questions. Under `checksum.missing = "ask"` the package whose download nothing vouches for is reported `skipped` (code `checksum-missing`). |
@@ -417,17 +417,48 @@ the adopt document with `--no-install`. Under `--sandbox` the fake machine canno
 
 ### Output and logs
 
-A run reports what it does as events: phases (`Resolve`, `Fetch`, `Verify`, `Unpack`, `Prepare`, `Activate`, `Integrate`,
-`Finish`), steps, download progress, the lines that `git` and package scripts print, warnings and errors. On a terminal they
-appear as coloured phase rules with a check or cross and the elapsed time, a live download bar and a closing summary, which
-is always the last thing printed. When output is redirected, or `NO_COLOR` is set, the same events print as plain text:
-`==> Phase` headers, no colour codes, no carriage returns and only the final progress line of each download. Every warning
-and error is printed once.
+A run reports what it does as events: phases (`Track`, `Resolve`, `Write`, `Fetch`, `Verify`, `Unpack`, `Prepare`,
+`Activate`, `Integrate`, `Finish`), steps, download progress, the lines that `git` and package scripts print, warnings and
+errors. The console shows them per package:
+
+```text
+gupkg update  ·  system root C:\opt  ·  elevated
+7zip                     26.06          up to date (the vendor's newest is 26.06)
+crystaldiskinfo
+  Track     ✗  failed
+  ERROR: the update recipe C:\opt\crystaldiskinfo\_check_updates\pkg.toml is not valid for gupkg 1.2.0:
+      modes: a package is portable or not; publish a separate "<name>-portable" package
+    hint: fix C:\opt\crystaldiskinfo\_check_updates\pkg.toml; `gupkg pkg check ...` lists its problems
+  ✗  crystaldiskinfo failed
+ffmpeg
+  Track     +  new version 9.2 at the vendor (newest here: 9.1)
+  Fetch     ✓  ffmpeg-9.2.zip  41.2 MiB
+  Activate  +  current -> 9.2
+  ✓  ffmpeg updated 9.1 → 9.2
+━━ Failed (exit code 3) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    Failed (1):
+      crystaldiskinfo  the update recipe C:\opt\crystaldiskinfo\_check_updates\pkg.toml is not valid for gupkg 1.2.0
+                       log: C:\opt\crystaldiskinfo\.gupkg\logs\20261220T140916Z-update.log
+    Changed (1):
+      ffmpeg           updated 9.1 → 9.2
+    Up to date (1): 7zip
+    Run log: C:\opt\.gupkg\logs\20261220T140916Z-update.log (it names the log of each package)
+```
+
+The first line names the command, the scope and whether it runs elevated, once. A package with nothing to show is one line:
+its name, version and outcome. A package that does something gets its name on a line of its own and its steps indented under
+it, each with its phase in a column (`Fetch`, `Verify` ...), a mark (`✓` done, `+` added, `−` removed, `✗` failed, `│` a
+program's output) and the text; its outcome ends the block. Planning detail (what will be looked at, which recipe and scope)
+is left to the logs. On a terminal a download shows a live bar that leaves one line with the size. The closing
+summary is always last: failures with their reason and log, then what was not done and why, what changed, what is up to date,
+and every warning once more, so nothing that needs attention scrolls away. When output is redirected, or `NO_COLOR` is set,
+the same lines print as plain ASCII (`ok`, `x`, `->`, `==> Done`) with no colour codes and no carriage returns.
 
 Every run that acts on a package leaves, in that package's `<root>\<name>\.gupkg\logs\`, a
 `<UTC yyyymmddThhmmssZ>-<command>.log` (plain text, flushed per line) and a `.jsonl` file with the same events. The run as a
 whole leaves a log in `<root>\.gupkg\logs\` that holds only global information and the paths of the package logs it links to.
-The closing summary names every log, the receipt (`App.info`) describes only the App, not the runs, and `gupkg logs <target>` lists,
+The package logs hold everything: every step, each phase with its time, and which recipe and scope were used. The closing
+summary names the run log (or, without one, each package log) and the log of every failed package; the receipt (`App.info`) describes only the App, not the runs, and `gupkg logs <target>` lists,
 prints (`--path`) or opens (`--open`) them. A run that involves no package, started by a bundled gupkg, logs in its own
 package's `.gupkg\logs\`; one started by an installed gupkg logs in its root's `.gupkg\logs\`. `latest.log` in each log
 folder is a copy of the newest text log. `[logs] keep_runs` and `keep_days` of the settings (default 50 runs, 90 days) are
@@ -438,12 +469,16 @@ log; the lifecycle commands, `registry sync` and `self` do.
 Details that scripts and maintainers may rely on:
 
 - **Streams.** Without `--json`, warnings and errors go to standard error and everything else (phases, steps, progress, the
-  summary) to standard output. With `--json`, all human output goes to standard error.
+  summary) to standard output; when standard error is redirected, each of its lines starts with the package's name
+  (`crystaldiskinfo: ERROR: ...`) whenever the two streams are not the same terminal. The `--plan` steps of `Integrate` name
+  an effect without a sign (`shortcut  Tool.lnk`); one that changes or stays says `updated` or `unchanged`, and one removed
+  says `stale, removed`. With `--json`, all human output goes to standard error.
 - **Text from packages is cleaned for display.** Escape sequences and control characters in step, warning, error and
   child-process text are removed on the console and in the text log. The JSONL logs keep step, warning and error text verbatim
   (JSON escapes it); child-process lines are cleaned where they are captured.
 - **Event contract.** Each `.jsonl` line is `{"event": <name>, <fields>, "ts": <UTC>}` (`"api": 3` in `run_start`), plus the
-  `log_link` record in run logs. `subprocess_line.stream` is always `"output"` in this release.
+  `log_link` record in run logs. `package_end.result` carries `previous` and `note` when there are such. `run_start.scope` describes the scope (`system root C:\opt`) or is `null`; a step's
+  `kind` is `info`, `ok`, `add`, `remove` or `detail` (shown only in the logs). `subprocess_line.stream` is always `"output"` in this release.
 - **Events file names.** `--events-file` accepts ASCII letters, digits and `._+-` only. A name that ends in `.log`, starts with
   `latest.`, or looks like a run's own file is refused, and an existing hard link, link or directory under the name is never
   opened (a stale plain file is replaced).

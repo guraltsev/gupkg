@@ -287,14 +287,16 @@ class PlannedEffect:
 
 @dataclass(frozen=True)
 class PlanStep:
-    """One readable line of a phase; ``kind`` is ``info``, ``add``, ``remove`` or ``ok`` (the event step kinds).
+    """One readable line of a phase; ``kind`` is ``info``, ``add``, ``remove``, ``ok`` or ``detail`` (the event step kinds).
+
+    ``--plan`` shows every step; a run emits each as a ``Step`` of its kind, and a ``detail`` step reaches only the log files.
 
     Attributes
     ----------
     text : str
         The readable line.
     kind : str
-        ``info``, ``add``, ``remove`` or ``ok``.
+        ``info``, ``add``, ``remove``, ``ok`` or ``detail``.
     """
 
     text: str
@@ -557,8 +559,6 @@ class PackageResult:
     -------
     to_data
         Return the per-target entry of the ``--json`` result document.
-    summary
-        Return one line that says what happened, for the closing summary.
 
     Attributes
     ----------
@@ -622,28 +622,10 @@ class PackageResult:
             data["error"] = dict(self.error)
         if self.details:
             data["details"] = dict(self.details)
+        # The short reason a person reads with the outcome ("the vendor's newest is 26.06"), when the operation gave one.
+        if isinstance(self.details.get("note"), str):
+            data["note"] = redact_text(self.details["note"])
         return data
-
-    def summary(self) -> str:
-        """Return one line that says what happened, for the closing summary.
-
-        Returns
-        -------
-        str
-            A line starting with a status marker and the package name.
-        """
-        # Failures and non-installs get their own wording.
-        if not self.ok:
-            reason = (self.error or {}).get("message", self.status)
-            return f"x {self.package}: {self.operation} failed: {reason}"
-        if self.status == "skipped":
-            return f"- {self.package}: skipped"
-        if self.status == "locked":
-            return f"- {self.package}: left alone, another gupkg run is changing it"
-        # A success names the version and, if it changed, the one it replaced.
-        version = f" {self.version}" if self.version else ""
-        was = f" (was {self.previous})" if self.previous and self.previous != self.version else ""
-        return f"ok {self.package}{version}: {self.status}{was}"
 
 
 @dataclass(frozen=True)
@@ -693,27 +675,24 @@ class BatchResult:
         return {"ok": self.ok, "exit_code": self.exit_code,
                 "results": [item.to_data() for item in self.results]}
 
-    def summary(self) -> str:
-        """Return the closing summary: one line per target, naming every failure.
+    def summary(self, run_warnings: Sequence[str] = (), *, arrow: str = "→") -> str:
+        """Return the closing summary: what failed or was not done first, then what changed, then what stayed, then the warnings.
+
+        Parameters
+        ----------
+        run_warnings : sequence of str
+            Warnings of the run itself (not of a package), repeated at the end.
+        arrow : str, default="→"
+            The arrow of a version change.
 
         Returns
         -------
         str
-            The per-target lines followed by lines for failed, skipped and locked targets.
+            The summary lines of ``gupkg.report.summary.summary_lines``.
         """
-        # One line per target, then a line for each group that needs attention.
-        lines = [item.summary() for item in self.results]
-        failed = [item.package for item in self.results if not item.ok]
-        skipped = [item.package for item in self.results if item.status == "skipped"]
-        # Name every failed, skipped and locked target so none is lost in a long list.
-        if failed:
-            lines.append(f"{len(failed)} of {len(self.results)} failed: {', '.join(failed)}")
-        locked = [item.package for item in self.results if item.status == "locked"]
-        if skipped:
-            lines.append(f"Skipped after cancel: {', '.join(skipped)}")
-        if locked:
-            lines.append(f"Left alone (in use by another run): {', '.join(locked)}")
-        return "\n".join(lines)
+        from ..report.summary import summary_lines
+
+        return "\n".join(summary_lines([item.to_data() for item in self.results], run_warnings, arrow=arrow))
 
 
 def split_effects(effects: Sequence[PlannedEffect]) -> dict[str, list[PlannedEffect]]:

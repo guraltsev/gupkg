@@ -1,9 +1,9 @@
 """Cover download size and progress feedback visible to command-line and UI users.
 
 Behaviour covered: a download of known length announces its total and ends with one event whose ``done`` equals its total (not
-two); redirected human output of an install has exactly one final progress line per download and no carriage returns, while
+two); redirected human output of an install has exactly one lasting line per download and no carriage returns, while
 ``--json`` keeps standard output a single document; a server that omits the size is shown as bytes received, and the final event
-states the size that was learned; a UI receives transient progress text and one committed 100 percent line.
+states the size that was learned; a UI receives transient progress text and one lasting line with the size.
 
 Real: the HTTP client policy (``gupkg.services.http``), the engine, the argument parser, the event stream and the plain-text
 renderer. Mocked: a ``FakeSystem`` that serves the downloaded bytes (and announces, or withholds, their size). Real network
@@ -17,14 +17,32 @@ from pathlib import Path
 
 import pytest
 
-from gupkg.report.console import LineReporter
-from gupkg.report.events import MultiReporter, Progress, use_reporter
+from gupkg.report.events import MultiReporter, Progress, event_to_dict, use_reporter
+from gupkg.report.layout import Layout
 from gupkg.services.http import HttpClient
 from gupkg.system.fake import FakeResponse, FakeSystem
 from tests.support.cli import CliWorld
+from gupkg_ui.render import EventRenderer
 from tests.support.reporters import Collector
 
 pytestmark = pytest.mark.unit
+
+
+class Shown:
+    """A reporter that keeps what a person sees: the lasting lines of the layout and the live text of the UI renderer."""
+
+    def __init__(self) -> None:
+        self.layout, self.renderer = Layout(unicode=False), EventRenderer(hold=False)
+        self.lines: list[str] = []
+        self.transients: list[str] = []
+
+    def handle(self, event: Progress) -> None:
+        record = event_to_dict(event)
+        self.lines += [line.text for line in self.layout.feed(record) if line.text]
+        self.renderer.feed([record])
+        live = self.renderer.progress_text()
+        if live:
+            self.transients.append(live)
 
 
 def download(system: FakeSystem, tmp_path: Path, content: bytes, *reporters) -> list[Progress]:
@@ -48,17 +66,17 @@ def test_a_download_of_known_size_announces_its_total_and_completes_once(tmp_pat
 
 
 def test_a_redirected_install_prints_one_final_progress_line_and_json_keeps_standard_output_clean(cli_world: CliWorld) -> None:
-    """Human output has one 100 percent line per download and no carriage return; --json standard output is only the document."""
+    """Human output has one lasting Fetch line per download and no carriage return; --json standard output is only the document."""
     cli_world.publish("tool", "1.0.0", members={"tool.exe": "payload" * 5000})
     cli_world.publish("other", "1.0.0", members={"other.exe": "payload" * 5000})
 
     human = cli_world.cli("install", "tool")
     machine = cli_world.cli("install", "other", "--json")
 
-    lines = [line for line in human.out.splitlines() if "(100%)" in line]
-    assert human.code == 0 and len(lines) == 1 and "tool-1.0.0.zip" in lines[0] and "\r" not in human.out
+    lines = [line for line in human.out.splitlines() if "tool-1.0.0.zip" in line and "Fetch" in line]
+    assert human.code == 0 and len(lines) == 1 and "\r" not in human.out
     assert json.loads(machine.out)["ok"] is True
-    assert "==>" not in machine.out and len([line for line in machine.err.splitlines() if "(100%)" in line]) == 1
+    assert "==>" not in machine.out and len([line for line in machine.err.splitlines() if "other-1.0.0.zip" in line and "Fetch" in line]) == 1
 
 
 def test_the_events_file_of_an_install_carries_the_progress_of_the_download(cli_world: CliWorld) -> None:
@@ -78,28 +96,26 @@ def test_a_download_of_unknown_size_reports_received_bytes(tmp_path: Path) -> No
     system = FakeSystem(tmp_path / "machine")
     content = b"x" * (200 * 1024)
     system.add_url("https://example.invalid/payload", FakeResponse(content, report_size=False))
-    lines: list[str] = []
-    transients: list[str] = []
+    shown = Shown()
 
-    progress = download(system, tmp_path, content, LineReporter(lines.append, transients.append))
+    progress = download(system, tmp_path, content, shown)
 
     assert progress[0] == Progress("Downloading update", 0, None)
     assert all(event.total is None for event in progress[:-1])
     assert progress[-1] == Progress("Downloading update", len(content), len(content))
-    assert [line.strip() for line in lines] == ["Downloading update: 200.0 KiB / 200.0 KiB (100%)"]
+    assert shown.lines == ["ok Downloading update  200.0 KiB"]
 
 
 def test_a_live_ui_gets_transient_progress_then_one_final_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Intermediate progress is transient text, and the committed lines are exactly one 100 percent line."""
+    """Intermediate progress is transient text, and the lasting lines are exactly one line with the size."""
     system = FakeSystem(tmp_path / "machine")
     content = b"x" * (256 * 1024)
     system.add_url("https://example.invalid/payload", content)
     clock = iter(float(index) for index in range(10_000))
     monkeypatch.setattr("gupkg.services.http.time.monotonic", lambda: next(clock))
-    lines: list[str] = []
-    transients: list[str] = []
+    shown = Shown()
 
-    download(system, tmp_path, content, LineReporter(lines.append, transients.append))
+    download(system, tmp_path, content, shown)
 
-    assert transients and all("(100%)" not in text for text in transients)
-    assert len(lines) == 1 and "(100%)" in lines[0]
+    assert shown.transients and all("(100%)" not in text for text in shown.transients)
+    assert shown.lines == ["ok Downloading update  256.0 KiB"]

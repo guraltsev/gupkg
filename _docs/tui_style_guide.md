@@ -97,12 +97,12 @@ Prefer words to status glyphs: use `on` and `off`, `user` and `system`, or
 must never be the only signal: write `Warning:` and `Error:` even when the line
 is colored, and end a failed phase with the word `failed`.
 
-The run view uses the same palette as the console renderer (design 14.2):
-phase headers bold cyan while running, then a green check (`✓`), a red cross
-(`✗` and the word `failed`) or a dim dash (`–` and the word `skipped`); `+` and
-`−` lines green and red; warnings yellow; errors bold red; child-process output
-dim. Nothing else is colored. With `NO_COLOR` set the words and marks still carry
-every state.
+The run view uses the same layout and palette as the console renderer (design
+14.2): a package's name bold at the left, its steps indented under it with the
+phase's name in a cyan column; a green check (`✓`), a red cross (`✗` and the word
+`failed`); `+` and `−` lines green and red; warnings yellow; errors bold red;
+child-process output dim behind `│`. Nothing else is colored. With `NO_COLOR` set
+the words, marks and indentation still carry every state.
 
 The test is simple: a copied, unstyled, monochrome rendering should still make
 the hierarchy and every important state clear.
@@ -143,10 +143,13 @@ A name such as `[bold red]x[/]` is drawn as typed. In a `DataTable` pass `Text` 
 
 An operation's output belongs in the run view, which contains:
 
-1. an append-only log (`RichLog`) fed from the `--events-file` of the `gupkg` call, with
-   the coloured phase headers, indented detail lines and warnings and errors;
-2. one live progress line under the log for the transfer that runs now (a finished
-   transfer leaves one lasting line in the log); and
+1. an append-only log (`RichLog`) fed from the `--events-file` of the `gupkg` call: one
+   line for a package with nothing to show (name, version, outcome), and for the others
+   the name followed by its indented, labelled steps, warnings, errors and outcome;
+   wrapped text continues under its own text, never at column 0;
+2. one live progress line under the log: the transfer that runs now, or else the
+   package and phase being worked on (a finished transfer leaves one lasting line in the
+   log); and
 3. the verdict and the summary, which are the **last lines of the log** and are repeated
    in the status line.
 

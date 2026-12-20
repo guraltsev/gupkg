@@ -2023,37 +2023,48 @@ How they flow:
 - **Subprocesses.** Output from git, pip, 7-Zip, installers and hooks is
   captured line by line as `SubprocessLine`. Nothing writes to the terminal
   behind the UI's back.
-- **Warnings appear once.** Today they are printed live and again in the
-  summary.
+- **Warnings appear live once,** and once more in the closing summary, where
+  they cannot scroll away.
 
 ### 14.2 Console renderer (Rich, already bundled)
 
 ```text
-gupkg update firefox  ·  user  ·  log: %USERPROFILE%\opt\firefox\.gupkg\logs\20261022T101500Z-update.log
-
-━━ Resolve ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    firefox  134.0  →  135.0.1 (local version directory, written by an earlier check)
-━━ Fetch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  Firefox Setup 135.0.1.exe  ████████████████████░░░░  61.2/74.0 MiB  9.8 MiB/s
-━━ Verify ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  ✓ sha256 matches (vendor SHA256SUMS)
-━━ Unpack ━━━━ … ━━ Prepare ━━━━ … ━━ Activate ━━━━ … ━━ Integrate ━━━━━━━━━━━━
-  + shortcut  Firefox
-  + shim      firefox.exe
-  − shortcut  Firefox (old name)        stale, removed
+gupkg update  ·  user root %USERPROFILE%\opt  ·  elevated
+7zip                     26.06          up to date (the vendor's newest is 26.06)
+firefox
+  Track     +  new version 135.0.1 at the vendor (newest here: 134.0)
+  Fetch     ✓  Firefox Setup 135.0.1.exe  74.0 MiB
+  Verify    ✓  sha256 matches (vendor SHA256SUMS)
+  Activate  +  current -> 135.0.1
+  Integrate +  shortcut  Firefox
+            +  shim  firefox.exe
+            −  shortcut  Firefox (old name)  stale, removed
+  ✓  firefox updated 134.0 → 135.0.1
 ━━ Done ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    ✓ firefox 135.0.1 installed (user, was 134.0) in 14.2s
+    Changed (1):
+      firefox  updated 134.0 → 135.0.1
+    Up to date (1): 7zip
 ```
 
-Rendering rules:
+Rendering rules (issue 039; `gupkg.report.layout` lays out the lines for the CLI, the logs and the UI programs alike):
 
-- **Phase headers** are bold and coloured: cyan while running, green when
-  done, red when failed, dim when skipped.
-- **Detail lines** are indented; warnings are yellow and errors red.
-- **The summary is always last.**
+- **A package owns its lines.** Its name is the least indented line of its
+  block; its steps are indented under it, with the phase's name in a column
+  of its own (cyan) on the phase's first line. No rule splits a package.
+- **One line for a package with nothing to show.** Its name, version and
+  outcome; the outcome joins the name's line. A run view holds the name until
+  the package shows something, and its live line says which package runs.
+- **Detail is for the logs.** Steps of kind `detail` (the plan, which recipe,
+  a verified checksum) and each phase's time are written only to the log files.
+- **Warnings are yellow and errors red**, each with its word (`WARNING:`,
+  `ERROR:` on the CLI; `Warning:`, `Error:` in the UI programs).
+- **The summary is always last** and gathers what needs attention: failures
+  with reason and log, what was not done and why, what changed, the names of
+  the unchanged, and the warnings once more.
 - **Redirected output.** When output is not a terminal, or `NO_COLOR` is set,
-  the renderer prints plain `==> Phase` headers, no carriage returns, and a
-  final progress line only.
+  the same lines print in ASCII (`ok`, `x`, `->`, `==> Done`), with no
+  carriage returns and only the lasting line of each download. A problem line
+  on a redirected standard error starts with its package's name.
 
 ### 14.3 Logs
 

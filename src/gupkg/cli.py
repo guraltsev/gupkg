@@ -473,7 +473,7 @@ def _execute(
     document = results.result_document(command, batch)
     if sweep:
         document["root_cleanup"] = _prune_roots(run, session, command=command)
-    return document["exit_code"], document, batch.summary().strip()
+    return document["exit_code"], document, batch.summary(session.run_warnings).strip()
 
 
 def _refresh_registries(run: _Run) -> None:

@@ -138,8 +138,11 @@ if events is not None and name is not None:
                 put(own, record)
                 if package.get("delay"):
                     time.sleep(package["delay"])
-            put(own, {"event": "package_end", "result": {"name": package["name"], "ok": True, "status": "updated"}})
-        put(glob, {"event": "package_end", "result": {"name": package["name"], "ok": True, "status": "updated"}})
+            # The package's outcome is its entry in the result document, as in a real run.
+            result = next((entry for entry in (doc or {}).get("results", []) if entry.get("package") == package["name"]), None)
+            result = result or {"name": package["name"], "ok": True, "status": "updated"}
+            put(own, {"event": "package_end", "result": result})
+        put(glob, {"event": "package_end", "result": result})
         if events.get("stop_after") == position:
             deadline = time.time() + 20
             while not os.path.lexists(stop_file) and time.time() < deadline:

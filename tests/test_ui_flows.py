@@ -70,7 +70,9 @@ def recording(answer=True) -> tuple[list[tuple[list[str], str]], Interaction]:
     ],
 )
 def test_an_update_asks_once_in_plain_words_and_makes_one_call(fake: FakeGupkg, tmp_path: Path, mode, question, head, relayed) -> None:
-    """One question that says what happens, what stays and how to go back, one line per package, then ONE ``update --yes`` call with every target.
+    """One question that says what happens, one line per package, then what stays and how to go back, then ONE ``update --yes`` call.
+
+    The commands come after the list, next to the question, where they are read.
 
     The confirmation answers the CLI's own question, so the call carries ``--yes``; a download-only update also carries ``--download-only`` and
     says that the running versions stay.
@@ -84,8 +86,8 @@ def test_an_update_asks_once_in_plain_words_and_makes_one_call(fake: FakeGupkg, 
 
     ((lines, said),) = asked
     assert said == question and lines[0].startswith("Look for new versions of 3 packages at their vendors") and lines[0].endswith(head)
-    assert ("Old versions stay" in lines[1]) is (mode == "switch") and ("running versions stay" in lines[1]) is (mode == "download-only")
-    assert [line.split()[0] for line in lines[2:]] == ["a", "b", "c"] and all("installed 1.0.0" in line for line in lines[2:])
+    assert lines[1].split() == ["Package", "Installed"] and [line.split() for line in lines[2:5]] == [["a", "1.0.0"], ["b", "1.0.0"], ["c", "1.0.0"]]
+    assert ("Old versions stay" in lines[-1]) is (mode == "switch") and ("running versions stay" in lines[-1]) is (mode == "download-only")
     assert sink.shown[:len(lines)] == lines
     (call,) = fake.calls()
     assert call["key"] == "update" and call["targets"] == ["a", "b", "c"] and "--yes" in call["options"]
@@ -101,7 +103,7 @@ def test_a_look_for_updates_asks_nothing_and_passes_check_only(fake: FakeGupkg, 
 
     outcome, sink = run_flow(update(env, rows_for(tmp_path, "a"), interaction, "check-only"), env)
 
-    assert asked == [] and sink.shown[:2] == ["Look for a new version of 1 package at its vendor.", "Nothing is downloaded or changed."]
+    assert asked == [] and sink.shown[0] == "Look for a new version of 1 package at its vendor." and sink.shown[3] == "Nothing is downloaded or changed."
     (call,) = fake.calls()
     assert call["targets"] == ["a"] and "--check-only" in call["options"] and "--download-only" not in call["options"] and outcome.ok
 
@@ -190,7 +192,7 @@ def test_one_failed_package_does_not_hide_the_others(fake: FakeGupkg, tmp_path: 
     outcome, sink = run_flow(update(env, rows_for(tmp_path, "a", "b"), Interaction()), env)
 
     assert outcome.exit_code == 3 and [item["ok"] for item in outcome.entries] == [True, False]
-    assert any("x b: update failed: disk full" in line for line in sink.shown)
+    assert [line.strip() for line in sink.shown[-4:-2]] == ["Failed (1):", "b  disk full"]
 
 
 def test_a_call_that_returns_no_entry_for_a_target_fails_that_target(fake: FakeGupkg, tmp_path: Path) -> None:
@@ -219,7 +221,7 @@ def test_cancelling_during_the_call_skips_the_packages_not_reached(fake: FakeGup
         sink = ListSink()
         session = BatchSession(env.client, sink)
         task = asyncio.ensure_future(update_all(env, rows_for(tmp_path, "a", "b"), session=session, sink=sink, interaction=Interaction()))
-        await until(lambda: any(line.startswith("Package a: ") for line in sink.shown), "package a to end")
+        await until(lambda: any("updated" in line for line in sink.shown), "package a to end")
         session.request_cancel()
         return await task
 

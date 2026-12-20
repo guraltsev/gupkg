@@ -31,7 +31,6 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from ..core import ConfigValidationError
-from ..report.events import subprocess_lines
 from ..model.scope import Scope
 from ..selfmgmt.elevation import UntrustedLocationError
 from ..system.port import System, trusted_path_entries
@@ -137,7 +136,8 @@ def git_remote_revision(scope: Scope, git: str, source: str) -> str | None:
         The 40-hex commit ID, or ``None`` if ``git ls-remote`` failed or printed nothing usable.
     """
     command = [git, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "ls-remote", source, "HEAD"]
-    result = scope.system.run(command, env=git_environment(scope), timeout=60, on_line=subprocess_lines([git]))
+    # The answer is data (one commit ID), not progress, so it is not shown as program output.
+    result = scope.system.run(command, env=git_environment(scope), timeout=60)
     match = re.match(r"([0-9a-f]{40})\s", result.stdout) if result.returncode == 0 else None
     return match.group(1) if match else None
 

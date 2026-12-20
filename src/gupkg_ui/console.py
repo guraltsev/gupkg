@@ -24,12 +24,13 @@ from collections.abc import Sequence
 from typing import Any, TextIO
 
 from rich.console import Console
+from rich.control import Control
 from rich.text import Text
 
 from gupkg.report.events import API_VERSION
 
 from .interaction import MissingChecksum
-from .render import literal, summarize_entries
+from .render import Row, literal, renderable, summary_lines
 from .session import BatchOutcome
 
 
@@ -62,10 +63,21 @@ def configure_streams(*streams: TextIO) -> None:
 class ConsoleSink:
     """A ``Sink`` that prints lasting lines to a text stream and ignores live progress (a console keeps no in-place line).
 
+    A package's name is printed as soon as it starts, without a line end; its outcome joins that line when it has nothing else to
+    show, and any other line ends it first. A run that stops therefore still shows which package it was in.
+
     Parameters
     ----------
     stream : TextIO
-        Where the lines go. On a terminal (and without ``NO_COLOR``) the lines are drawn with their colours; anywhere else they are plain text.
+        Where the lines go. On a terminal (and without ``NO_COLOR``) the lines are drawn with their colours and Unicode marks;
+        anywhere else they are plain ASCII text.
+
+    Attributes
+    ----------
+    live : bool
+        Always ``False``: a console has no live line.
+    unicode : bool
+        Whether the stream is a terminal that gets Unicode marks.
 
     Methods
     -------
@@ -77,9 +89,15 @@ class ConsoleSink:
         Ignore the one-line state.
     """
 
+    live = False
+
     def __init__(self, stream: TextIO) -> None:
         self._stream = stream
-        self._console = Console(file=stream, highlight=False, soft_wrap=True) if _colour(stream) else None
+        self._console = Console(file=stream, highlight=False) if _colour(stream) else None
+        # Unicode marks go with the drawn (coloured) form only, as on the CLI: NO_COLOR and a redirect get ASCII.
+        self.unicode = self._console is not None
+        self._open = False
+        self._open_row: Text | None = None
 
     def lines(self, lines: Sequence[Text]) -> None:
         """Print each line.
@@ -89,13 +107,36 @@ class ConsoleSink:
         lines : sequence of Text
             The lasting lines to print, drawn in colour on a terminal and as plain text elsewhere.
         """
-        # Print through Rich on a colour terminal, otherwise write the plain text of each line.
         for line in lines:
-            if self._console is not None:
-                self._console.print(line, soft_wrap=True)
-            else:
-                self._stream.write(line.plain + "\n")
+            # A joining line ends the open one; one with no open line to join stands alone, named by its package.
+            if getattr(line, "joins", False):
+                if not self._open:
+                    if not line.plain:
+                        continue
+                    line = Text(getattr(line, "package", None) or "") + line
+                elif self._console is not None and self._open_row is not None and line.plain:
+                    # On a terminal the whole line is drawn again from column 0, so a long one wraps under its own text.
+                    line = _joined_row(self._open_row, line)
+                    self._console.control(Control.move_to_column(0))
+                self._open, self._open_row = False, None
+                self._write(line, "\n")
+                continue
+            # Any other line ends the open one first.
+            if self._open:
+                self._write(Text(""), "\n")
+            self._open = bool(getattr(line, "open", False))
+            self._open_row = line if self._open else None
+            self._write(line, "" if self._open else "\n")
         self._stream.flush()
+
+    def _write(self, line: Text, end: str) -> None:
+        """Print one line through Rich on a colour terminal (wrapping under its own text), otherwise as plain text."""
+        if self._console is None:
+            self._stream.write(line.plain + end)
+        elif end:
+            self._console.print(renderable(line))
+        else:
+            self._console.print(line, end="")
 
     def progress(self, text: str | None) -> None:
         """Ignore live progress, because the lasting line of a finished transfer is printed by ``lines``.
@@ -203,28 +244,35 @@ def closing_text(outcome: BatchOutcome) -> list[str]:
     Returns
     -------
     list of str
-        The summary lines followed by at most five log paths and a count of the rest.
+        The summary lines (``gupkg.report.summary.summary_lines``), which name the log of each failed package.
     """
-    # Summarize the entries, then name the first logs and count the rest.
-    lines = summarize_entries(outcome.entries)
-    logs = outcome.logs()
-    lines += [f"log: {path}" for path in logs[:5]]
-    if len(logs) > 5:
-        lines.append(f"... and {len(logs) - 5} more logs")
-    return lines
+    return summary_lines(outcome.entries)
 
 
 # --- supporting helpers ---
 
 
+def _joined_row(open_row: Text, line: Text) -> Text:
+    """Return the whole line an open row and the row that joins it make, wrapping where the joining row does."""
+    whole = Row()
+    whole.append_text(open_row)
+    whole.append_text(line)
+    whole.hang, whole.package = getattr(line, "hang", 0), getattr(line, "package", None)
+    return whole
+
+
 def _colour(stream: TextIO) -> bool:
     """Return whether *stream* is a terminal that may show colour (not redirected, ``NO_COLOR`` unset, ``TERM`` not ``dumb``)."""
+    return _terminal(stream) and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+
+
+def _terminal(stream: TextIO) -> bool:
+    """Return whether *stream* is an interactive terminal."""
     isatty = getattr(stream, "isatty", None)
     try:
-        terminal = bool(isatty and isatty())
+        return bool(isatty and isatty())
     except (OSError, ValueError):
-        terminal = False
-    return terminal and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+        return False
 
 
 def _answer(prompt: str, stdin: TextIO, stream: TextIO) -> bool:

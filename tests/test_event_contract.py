@@ -32,14 +32,20 @@ CONTRACT = [
     pytest.param(
         RunStart("update", ("update", "firefox"), "user", False, "1.0.0", ("user",)),
         {"event": "run_start", "command": "update", "argv": ["update", "firefox"], "mode": "user",
-         "elevated": False, "version": "1.0.0", "settings_layers": ["user"], "api": 3, "stop_file": None},
+         "elevated": False, "version": "1.0.0", "settings_layers": ["user"], "api": 3, "stop_file": None, "scope": None},
         id="run_start",
     ),
     pytest.param(
         RunStart("update", ("update", "firefox"), "user", False, "1.0.0", (), stop_file="C:\\Temp\\gupkg-stop-1"),
         {"event": "run_start", "command": "update", "argv": ["update", "firefox"], "mode": "user",
-         "elevated": False, "version": "1.0.0", "settings_layers": [], "api": 3, "stop_file": "C:\\Temp\\gupkg-stop-1"},
+         "elevated": False, "version": "1.0.0", "settings_layers": [], "api": 3, "stop_file": "C:\\Temp\\gupkg-stop-1", "scope": None},
         id="run_start-with-the-stop-marker",
+    ),
+    pytest.param(
+        RunStart("update", ("update",), "system", True, "1.0.0", (), scope="system root C:\\opt"),
+        {"event": "run_start", "command": "update", "argv": ["update"], "mode": "system", "elevated": True,
+         "version": "1.0.0", "settings_layers": [], "api": 3, "stop_file": None, "scope": "system root C:\\opt"},
+        id="run_start-with-its-scope",
     ),
     pytest.param(
         PackageStart({"name": "firefox", "path": "C:\\opt\\firefox"}),

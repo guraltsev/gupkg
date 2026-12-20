@@ -739,7 +739,8 @@ def _integrate(engine: Engine, run: ExecutionInput) -> tuple[list[Effect], list[
             # Record the applied effect and report it; a file written over an unowned one is named as replaced.
             applied.append(result)
             changed_environment = changed_environment or changes_environment(result)
-            emit(Step(f"{'+' if item.action == 'add' else '~'} {_label(result)}", "add"))
+            # The step's kind draws the + mark; an update says so in words, as the plan does.
+            emit(Step(f"{_label(result)}" + ("" if item.action == "add" else "  updated"), "add"))
             for path in (item.effect.fields.get("path"), item.effect.fields.get("config")):
                 if path and name_key("shortcut" if item.effect.kind == "shortcut" else "file", str(path)) in replacing:
                     emit(Step(f"replaced {path} (no installed package owned it)", "info"))
@@ -759,7 +760,7 @@ def _integrate(engine: Engine, run: ExecutionInput) -> tuple[list[Effect], list[
                 emit(Warning(failures[-1]))
                 continue
             changed_environment = changed_environment or (removed and changes_environment(item.effect))
-            emit(Step(f"- {_label(item.effect)}  stale" + (", removed" if removed else ", left in place"), "remove"))
+            emit(Step(f"{_label(item.effect)}  stale" + (", removed" if removed else ", left in place"), "remove"))
 
         # One broadcast for the whole change of the environment.
         warning = None
@@ -884,7 +885,7 @@ def execute_uninstall(engine: Engine, run: ExecutionInput) -> PackageResult:
                     emit(Warning(failures[-1]))
                     continue
                 changed_environment = changed_environment or (removed and changes_environment(item.effect))
-                emit(Step(f"- {_label(item.effect)}" + ("" if removed else "  (left in place)"), "remove"))
+                emit(Step(f"{_label(item.effect)}" + ("" if removed else "  (left in place)"), "remove"))
 
             # One broadcast for the whole change of the environment.
             if changed_environment:

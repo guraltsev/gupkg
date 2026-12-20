@@ -235,7 +235,7 @@ def populate_version(
 
             # Record the SHA-256 of every file (decision D41), unless the package or the settings opt out.
             files = app_files(staged) if record_manifest else None
-            emit(Step("The finished App is moved into place", "ok"))
+            emit(Step("the finished App is moved into place", "ok"))
             _move_into_place(staged, target, work_root, replace, engine.replace)
         sections["app"] = app_section(files, engine.max_recorded_files)
         sections["inputs"] = _inputs(version_dir) if kind == "script" else []

@@ -4,7 +4,7 @@ Behaviour covered: a distribution folder with no registry fingerprint is install
 matching fingerprint it is labelled *verified against registry main*; with a mismatching one the install is refused and the
 machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch, except that a launcher written by an older
 gupkg is a fixable ``launchers`` problem that ``verify --fix`` writes again (anything else that differs keeps it a mismatch); the copy
-never overwrites a diverging directory; the Mark of the Web is not copied and the receipt records it; a registry-only package is copied in with its tracker; a registry that has only a tracker is
+never overwrites a diverging directory; an invalid copied recipe names its file and how to get the registry's again; the Mark of the Web is not copied and the receipt records it; a registry-only package is copied in with its tracker; a registry that has only a tracker is
 copied and the install stops with a hint.
 
 Real: the engine, the distribution copy, the registry cache layout and real folders. Mocked: ``FakeSystem``.
@@ -333,6 +333,32 @@ def test_the_registrys_tracker_is_refreshed_when_it_changed_and_kept_when_the_lo
     assert world.one("install", "tool").ok
 
     assert local.read_text(encoding="utf-8").endswith("# my edit\n")
+
+
+def test_an_invalid_recipe_names_its_file_and_moving_it_out_brings_the_registrys_recipe_back(world: World) -> None:
+    """A copied recipe with no recorded hash that this gupkg rejects fails with its file named and a hint that guesses no
+    cause; moving the folder out, as the hint says, makes the next update copy the registry's recipe again."""
+    # Arrange: a package that follows a registry recipe, whose local copy has no recorded hash and is invalid now.
+    recipe = world.tracker("tool", root=world.base / "scratch").joinpath("pkg.toml").read_text(encoding="utf-8")
+    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}, "tracker": recipe, "tables": SHIM}}, revision="a" * 40)
+    assert world.one("install", "tool").ok
+    package = world.user / "tool"
+    record = package / ".gupkg" / "package.toml"
+    record.write_text("".join(line for line in record.read_text(encoding="utf-8").splitlines(keepends=True)
+                              if not line.startswith("tracker_sha256")), encoding="utf-8")
+    local = package / "_check_updates" / "pkg.toml"
+    local.write_text(recipe.replace("format = 2", 'format = 2\nmodes = ["system", "user", "portable"]', 1), encoding="utf-8")
+
+    # Act: update, then do what the hint says.
+    failed = world.one("update", "tool")
+    shutil.move(str(package / "_check_updates"), str(world.base / "moved-recipe"))
+    world.one("update", "tool")
+
+    # Assert: the error names the file, the hint offers both ways out, and the registry's recipe is back.
+    message, hint = failed.error["message"], failed.error.get("hint") or ""
+    assert not failed.ok and f"{local} is not valid for gupkg" in message and "modes:" in message
+    assert f'gupkg pkg check "{package / "_check_updates"}"' in hint and "if you did not write or edit it, move the folder" in hint
+    assert local.read_text(encoding="utf-8") == recipe
 
 
 @pytest.mark.parametrize("location", [False, True], ids=["bundled-install", "root-with-a-gupkg-location"])

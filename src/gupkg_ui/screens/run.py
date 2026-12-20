@@ -31,7 +31,7 @@ from textual.binding import Binding
 from textual.widgets import RichLog, Static
 
 from ..interaction import Interaction, Job, MissingChecksum
-from ..render import literal, outcome_words
+from ..render import count_words, literal, renderable
 from ..session import EXIT_INTERNAL, BatchOutcome, BatchSession
 from .frame import FrameScreen
 from .modals import cancel_dialog, checksum_dialog, ConfirmScreen
@@ -62,7 +62,10 @@ class RunLog(RichLog):
         """
         follow = self.max_scroll_y - self.scroll_y <= 1
         for line in lines:
-            self.write(line, scroll_end=follow)
+            # A line is measured against the application's console, which may be narrower than the log: draw it at the log's width.
+            # Room for the vertical scroll bar is kept from the start, so early lines still fit once the log is long enough for it.
+            width = self.scrollable_content_region.width - (0 if self.show_vertical_scrollbar else self.styles.scrollbar_size_vertical)
+            self.write(renderable(line), width=width if width > 0 else None, scroll_end=follow)
 
 
 class ScreenSink:
@@ -82,6 +85,9 @@ class ScreenSink:
     status
         Show the run state in the status line.
     """
+
+    # The run screen shows progress text in place, so a package's name waits until it has something to show.
+    live = True
 
     def __init__(self, screen: "RunScreen") -> None:
         self._screen = screen
@@ -244,7 +250,7 @@ class RunScreen(FrameScreen):
         self.outcome = outcome
         self.app.last_outcome = outcome
         # A call that names no package (a registry sync) returns no entries: it finished, it did not have "nothing to do".
-        done = outcome_words(outcome.entries) if outcome.entries or not outcome.calls else ""
+        done = count_words(outcome.entries) if outcome.entries or not outcome.calls else ""
         verdict = "Finished" if outcome.ok else f"Failed (exit code {outcome.exit_code})"
         self.set_state(f"{verdict}: {done}" if done else verdict)
         self.query_one("#progress", Static).update("")

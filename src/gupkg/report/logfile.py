@@ -487,6 +487,22 @@ class RunLog:
             for kind, payload, moment in queued:
                 self._write(self._run_sink, kind, payload, moment)
 
+    def bind_to_package(self, event: PackageStart) -> None:
+        """Open the run log in the root of the run's first package, unless the front end already bound it.
+
+        The run session calls this before any reporter sees *event*, so a run log that cannot be
+        written is reported as a warning of the run, ahead of the package.
+
+        Parameters
+        ----------
+        event : PackageStart
+            A package start; a run on a single package adds its name to the log's file name.
+        """
+        package_root = event.view.get("root")
+        if self._run_sink is None and package_root:
+            name = str(event.view.get("name", event.view.get("path", "")))
+            self.bind(Path(str(package_root)), name if event.view.get("sole") else None)
+
     def _open_sink(self, base: Path, stem: str, *, record_start: bool) -> _Sink:
         """Create a log location below *base* and write its header.
 
@@ -549,10 +565,9 @@ class RunLog:
                 self._end_run(event, moment)
                 return
 
-            # Package output stays in the package's log; everything else is global.
-            if self._in_package:
-                if self._current is not None:
-                    self._write(self._current, "event", event, moment)
+            # Package output stays in the package's log; a package that keeps no log reports in the run log.
+            if self._in_package and self._current is not None:
+                self._write(self._current, "event", event, moment)
             else:
                 self._to_run("event", event, moment)
 
@@ -562,11 +577,7 @@ class RunLog:
         name = str(event.view.get("name", path))
         self._in_package = True
 
-        # The first package names the root the run acts on, unless the front
-        # end already bound it; a run on a single package carries its name.
-        package_root = event.view.get("root")
-        if self._run_sink is None and package_root:
-            self.bind(Path(str(package_root)), name if event.view.get("sole") else None)
+        self.bind_to_package(event)
 
         # A package gets its log on first use, linked from the run log; one whose folder must not be created keeps none.
         if path not in self._packages and event.view.get("log") is False:
@@ -652,7 +663,7 @@ class RunLog:
         # A link names a package log; anything else is an event in text and JSON form.
         try:
             if kind == "link":
-                sink.write_line(f"Package {payload['package']}: {payload['log']}")
+                sink.formatter.link(payload["package"], payload["log"])
                 sink.write_record({"event": "log_link", **payload, "ts": moment.astimezone(timezone.utc).isoformat()})
             else:
                 # Render the event as text (expanding diagnostics) and record it as JSON.
@@ -687,21 +698,19 @@ class RunLog:
     # -- results -------------------------------------------------------------------
 
     def summary_lines(self) -> list[str]:
-        """Return ``Log: <path>`` lines for the run log and every package log written.
+        """Return where the logs are: the run log, which names every package log (or each package log when there is no run log).
 
         Returns
         -------
         list of str
-            One line per log written, run log first.
+            ``Run log: <path>``, or one ``Log of <package>: <path>`` line per package log when the run log could not be written.
         """
         with self._lock:
-            lines = []
+            # The run log names every package log; a failed package's log is named by the summary itself.
             if self._run_sink is not None:
-                lines.append(f"Run log: {self._run_sink.text_path}")
-            for path, sink in self._packages.items():
-                if sink is not None:
-                    lines.append(f"Log of {self._package_names[path]}: {sink.text_path}")
-            return lines
+                linked = " (it names the log of each package)" if any(sink is not None for sink in self._packages.values()) else ""
+                return [f"Run log: {self._run_sink.text_path}{linked}"]
+            return [f"Log of {self._package_names[path]}: {sink.text_path}" for path, sink in self._packages.items() if sink is not None]
 
     def package_log(self, package_path: Path | str) -> Path | None:
         """Return the text log of the package whose folder is *package_path* in this run, or ``None`` when it has none.

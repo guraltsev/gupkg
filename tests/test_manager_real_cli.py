@@ -48,9 +48,9 @@ def test_update_all_updates_through_the_real_cli(real_world_with_alpha_and_beta:
     assert done.returncode == 0, done.stderr
     assert real_world_with_alpha_and_beta.active("alpha") == "3.0.0" and real_world_with_alpha_and_beta.active("beta") == "1.0.0"
     lines = done.stdout.rstrip().splitlines()
-    assert lines[-3:] == ["━━ Done " + "━" * 56, "    ok alpha 3.0.0: updated (was 1.0.0)", "    ok beta 1.0.0: up-to-date"]
-    assert "no recipe: only local versions are considered" in done.stdout
-    assert "━━ Activate" in done.stdout and "+ current -> 3.0.0" in done.stdout
+    assert lines[-4:] == ["==> Done", "    Changed (1):", "      alpha  updated 1.0.0 -> 3.0.0", "    Up to date (1): beta"]
+    assert "up to date (no update source: only the versions here count)" in done.stdout
+    assert "  Activate  +  current -> 3.0.0" in done.stdout
 
 
 def test_update_all_without_yes_and_without_a_terminal_changes_nothing(real_world_with_alpha_and_beta: RealWorld) -> None:
@@ -68,7 +68,7 @@ def test_json_is_one_document_with_the_cli_head(real_world_with_alpha_and_beta: 
     document = json.loads(done.stdout)
     assert (document["api"], document["command"], document["ok"], document["exit_code"]) == (3, "update", True, 0)
     assert [(item["package"], item["status"]) for item in document["results"]] == [("alpha", "updated"), ("beta", "up-to-date")]
-    assert "━━ Done" in done.stderr and document["calls"][0]["exit_code"] == 0
+    assert "==> Done" in done.stderr and document["calls"][0]["exit_code"] == 0
 
 
 def test_status_and_verify_report_every_package_and_change_nothing(real_world_with_alpha_and_beta: RealWorld) -> None:

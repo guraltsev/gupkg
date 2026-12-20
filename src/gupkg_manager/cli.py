@@ -188,25 +188,28 @@ async def _confirmed_command(
     # ``verify`` without ``--fix`` changes nothing, so it is not asked about.
     if command == "verify" and not args.fix:
         return await verify_all(environment, rows, session=session)
-    what, question = {
+    what, after, question = {
         "verify": (f"Verify {count} and repair what is wrong: missing shortcuts, shims and PATH entries are written again and a missing App is "
-                   "rebuilt. Versions are not changed.", f"Verify and repair {count}?"),
-        "repair": (f"Repair {count}: write their shortcuts, shims and PATH entries again and rebuild a missing App. Versions are not changed.",
-                   f"Repair {count}?"),
-        "install": (f"Install {count} from the registry: download, verify and integrate them. `{PROGRAM} uninstall` removes them again.",
+                   "rebuilt.", "Versions are not changed.", f"Verify and repair {count}?"),
+        "repair": (f"Repair {count}: write their shortcuts, shims and PATH entries again and rebuild a missing App.",
+                   "Versions are not changed.", f"Repair {count}?"),
+        "install": (f"Install {count} from the registry: download, verify and integrate them.", f"`{PROGRAM} uninstall NAME` removes one again.",
                     f"Install {count}?"),
         "uninstall": (
-            (f"Uninstall {count} and DELETE their folders, every version and their data. This cannot be undone.", f"Delete {count} and all their data?")
+            (f"Uninstall {count} and DELETE their folders, every version and their data.", "This cannot be undone.",
+             f"Delete {count} and all their data?")
             if args.purge else
-            (f"Uninstall {count}: remove their shortcuts, shims and PATH entries. The folders and versions stay; `{PROGRAM} install` puts them back.",
-             f"Uninstall {count}?")
+            (f"Uninstall {count}: remove their shortcuts, shims and PATH entries.",
+             f"The folders and versions stay; `{PROGRAM} install NAME` puts one back.", f"Uninstall {count}?")
         ),
     }[command]
 
-    # Show what happens and to which packages, then ask once.
+    # Say what happens, list the packages, then what stays and how to undo it, next to the question.
     print(what, file=stream)
+    print(f"  {'Package':<24} Installed", file=stream)
     for row in rows:
         print(f"  {literal(row.name, limit=60):<24} {literal(row.version or '-', limit=40)}", file=stream)
+    print(after, file=stream)
     if not args.yes and not (can_ask and console_confirm(stdin, stream)([], question)):
         print(f"not confirmed: pass --yes to {command} without a question; nothing was changed", file=stream)
         return BatchOutcome(exit_code=EXIT_INPUT)

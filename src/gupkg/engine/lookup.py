@@ -173,26 +173,28 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
         if checking.action == "run" and checking.tracker.action in ("copy", "refresh"):
             sync_registry_tracker(engine, view, package_path, checking.tracker)
     if checking.action == "run":
-        tracker_manifest, tracker_dir = _tracker(view, checking.tracker, package_path)
-        require_gupkg_version(tracker_manifest.requires_gupkg, engine.version, f"the tracker of {view.name}")
-        try:
-            result = _run_tracker(engine, context, tracker_manifest, tracker_dir, view.name, package_path)
-        except _VENDOR_UNREACHABLE as error:
-            # The fallback is installed "verified by the registry's hash" (issue 038 §3.1), so a pin without one is not used.
-            fallback = catalog.registry_update(view)
-            if fallback is None or not registry_known_hash(view, fallback.name):
-                raise
-            warning = (f"the vendor could not be asked ({describe(error)[1]['message']}); registry {view.registry.registry} "
-                       f"pins {fallback.name}, which is newer than the local versions, so that version is used")
-            notes = (warning,)
-            emit(Warning(f"{view.name}: {warning}"))
+        with phase("Track"):
+            tracker_manifest, tracker_dir = _tracker(view, checking.tracker, package_path, engine.version)
+            require_gupkg_version(tracker_manifest.requires_gupkg, engine.version, f"the tracker of {view.name}")
+            try:
+                result = _run_tracker(engine, context, tracker_manifest, tracker_dir, view.name, package_path)
+            except _VENDOR_UNREACHABLE as error:
+                # The fallback is installed "verified by the registry's hash" (issue 038 §3.1), so a pin without one is not used.
+                fallback = catalog.registry_update(view)
+                if fallback is None or not registry_known_hash(view, fallback.name):
+                    raise
+                warning = (f"the vendor could not be asked ({describe(error)[1]['message']}); registry {view.registry.registry} "
+                           f"pins {fallback.name}, which is newer than the local versions, so that version is used")
+                notes = (warning,)
+                emit(Warning(warning))
 
-    # What the tracker waived (an optional checksum source that held nothing) is shown, returned and kept in the receipt.
-    if result is not None:
-        notes = tuple(result.notes)
-        for note in notes:
-            emit(Warning(f"{view.name}: {note}"))
-        comparison = catalog.compare(view, result)
+            # What the tracker waived (an optional checksum source that held nothing) was shown by the tracker; it is returned
+            # and kept in the receipt. A newer version is said here, where it was found.
+            if result is not None:
+                notes = tuple(result.notes)
+                comparison = catalog.compare(view, result)
+                if comparison.newer:
+                    emit(Step(f"new version {result.version} at the vendor (newest here: {comparison.newest_known or 'none'})", "add"))
     vendor = result.version if comparison is not None and comparison.newer else None
 
     # The newest local version still needs its App when nothing newer is on offer: it is finished below.
@@ -204,31 +206,34 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
     # --check-only stops here: report what is on offer, write no version and ask nothing.
     offered = fallback.name if fallback is not None else vendor if vendor is not None else unfinished.name
     if request.check_only:
-        emit(Step(f"{view.name}: {offered} is available; nothing was written (--check-only)", "info"))
+        note = f"{offered} is available; nothing was written (--check-only)"
+        emit(Step(f"{view.name}: {note}", "detail"))
         write_track_state(package_path, {"checked": engine.now().isoformat(), "found": offered, "outcome": "update-available"})
         return PackageResult(view.name, "update", True, "update-available", offered, _active(view), context.mode,
-                             warnings=notes, details={"found": offered, "recipe": recipe, "notes": list(notes)})
+                             warnings=notes, details={"found": offered, "recipe": recipe, "notes": list(notes), "note": note})
 
     # Write: a version in need of its App is already there; a registry version is copied in as it is; the vendor's version is
     # rendered from the tracker, settled with its other known hashes and validated.
     if finishing:
         source, version, version_dir, pinned = "local", unfinished.name, unfinished.path, unfinished.manifest
         require_gupkg_version(pinned.requires_gupkg, engine.version, f"{view.name} {version}")
-        emit(Step(f"{view.name}: nothing newer is on offer, and version {version} has no App: downloading it", "add"))
-        emit_skipped("Write")
+        # Nothing is written: the step says so under the skipped Write phase, so it reads as part of the package's work.
+        with phase("Write") as skipped:
+            emit(Step(f"nothing newer is on offer, and version {version} has no App: downloading it", "add"))
+            skipped.skip()
     elif fallback is not None:
         source, version = "registry", fallback.name
         pinned = parse_manifest((fallback.path / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
         require_gupkg_version(pinned.requires_gupkg, engine.version, f"{view.name} {version}")
-        emit(Step(f"{view.name}: new version {version} from registry {view.registry.registry}", "add"))
         with phase("Write"):
+            emit(Step(f"new version {version} from registry {view.registry.registry}", "add"))
             version_dir = copy_registry_version(engine, context, package_path, fallback.path, version)
             if not (context.root / DATA_DIR_NAME / LOCATION_FILE).is_file():
                 carry_forward(view, version_dir)
             emit(Step(f"wrote {version_dir}", "add"))
     else:
         source, version = "vendor", vendor
-        emit(Step(f"{view.name}: new version {version} from the vendor (newest local: {comparison.newest_known or 'none'})", "add"))
+
         pinned = with_known_hash(render_pinned(tracker_manifest, result), view.name, version, registry_known_hash(view, version))
         with phase("Write"):
             version_dir = _write_version(engine, context, view, package_path, tracker_dir, pinned, version)
@@ -325,7 +330,14 @@ def _nothing_new(
     package_path = view.local.path
     reason = comparison.reason if comparison is not None else "no recipe: only local versions are considered"
     _refuse_an_empty_root(request, view, reason)
-    emit(Step(f"{view.name}: {reason}", "info"))
+    emit(Step(f"{view.name}: {reason}", "detail"))
+    # The note a person reads with the outcome says where the package stands, in their words.
+    if comparison is None:
+        note = "no update source: only the versions here count"
+    elif comparison.newest_known and result.version.casefold() != comparison.newest_known.casefold():
+        note = f"the vendor's newest is {result.version} (newest here: {comparison.newest_known})"
+    else:
+        note = f"the vendor's newest is {result.version}"
 
     # A version that may not be downloaded now still has no App: say how to get it.
     if unfinished is not None:
@@ -344,10 +356,11 @@ def _nothing_new(
     found = result.version if result is not None else ready
     write_track_state(package_path, {"checked": engine.now().isoformat(), "found": found or "",
                                      "outcome": "update-available" if ready else "no-new-version"})
-    details = {"found": found, "reason": reason, "recipe": recipe, "notes": list(notes)}
+    details = {"found": found, "reason": reason, "recipe": recipe, "notes": list(notes), "note": note}
     if ready is not None:
         status = "update-available" if request.check_only else "prepared"
-        emit(Step(f"{view.name}: version {ready} is already written here and newer than the active one", "info"))
+        details["note"] = f"version {ready} is already here and newer than the active one"
+        emit(Step(f"{view.name}: {details['note']}", "detail"))
         return PackageResult(view.name, "update", True, status, ready, _active(view), context.mode, warnings=notes, details=details)
     return PackageResult(view.name, "update", True, "up-to-date", _active(view) or found, _active(view), context.mode,
                          warnings=notes, details=details)
@@ -423,7 +436,7 @@ def _name_conflict(
 # ---------------------------------------------------------------------------
 
 
-def _tracker(view: PackageView, sync, package_path: Path) -> tuple[Manifest, Path]:
+def _tracker(view: PackageView, sync, package_path: Path, gupkg_version: str) -> tuple[Manifest, Path]:
     """Return the manifest and folder of the tracker to run: the local one, or the registry's when none was copied in."""
     local = view.local.tracker if view.local is not None else None
     fresh = sync.action in ("copy", "refresh") and sync.registry_tracker is not None
@@ -435,8 +448,23 @@ def _tracker(view: PackageView, sync, package_path: Path) -> tuple[Manifest, Pat
         return parse_manifest(text, ManifestKind.TRACKER), folder
     if local is None:
         raise PlanError(f"'{view.name}' has no tracker to run")
+    # An invalid recipe names its file and the way out; deleting it is offered only when the registry's recipe would replace it.
     if not local.valid:
-        raise ManifestError([f"the tracker is invalid: {problem}" for problem in local.problems])
+        error = ManifestError([
+            f"the update recipe {local.path / MANIFEST_NAME} is not valid for gupkg {gupkg_version}:",
+            *(f"  {problem}" for problem in local.problems),
+        ])
+        error.args = ("\n".join(error.problems),)
+        replaceable = (view.registry is not None and view.registry.tracker is not None and sync.action == "keep"
+                       and view.link is not None and view.link.tracker_sha256 is None)
+        # The hint never guesses who wrote the recipe: a folder gupkg keeps may still be one the person wrote, so it is renamed, not deleted.
+        check = f'`gupkg pkg check "{local.path}"` lists its problems'
+        error.hint = (
+            f"fix {local.path / MANIFEST_NAME} ({check}); or, if you did not write or edit it, move the folder {local.path} "
+            f"out of the package's folder and update again to use the recipe of registry {view.registry.registry}" if replaceable else
+            f"fix {local.path / MANIFEST_NAME}; {check}"
+        )
+        raise error
     return local.manifest, local.path
 
 
