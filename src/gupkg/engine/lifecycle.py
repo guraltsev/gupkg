@@ -77,6 +77,7 @@ from ..model.state import InstallRecord, Link, PackageView, Root
 from ..model.version import MANIFEST_NAME, compare_versions
 from ..targets import ResolvedTarget, TargetRequest, resolve_target
 from ..report.events import Diagnostic, Error, Prompt, Step, Warning, emit, package_scope
+from ..launchers import write_launchers
 from ..report.logfile import prune_logs
 from ..services.safepath import remove_tree
 from .context import Engine
@@ -92,7 +93,7 @@ from .executor import (
     prune_empty_package,
     sync_registry_tracker,
 )
-from .health import Diagnosis, diagnose
+from .health import Diagnosis, diagnose, stale_launchers
 from .locks import PackageBusy, package_lock
 from .planner import (
     Chosen,
@@ -1240,16 +1241,32 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
     fixed: list[str] = []
     if request.fix and diagnosis.installed and diagnosis.fixable:
         fixed = [item.message for item in diagnosis.problems if item.fixable]
+        # Launchers of an older gupkg are written again from this gupkg's templates; they need no repair of the integration.
+        if any(item.kind == "launchers" for item in diagnosis.problems):
+            _rewrite_launchers(view)
         # The repair runs as a "repair" request sharing the name index; a failed repair is the result.
-        fixing = _Target(replace(request, operation="repair", fix=False), resolved, target.catalog)
-        fixing.names = target.names
-        outcome = _repair(engine, fixing, diagnosis)
-        if not outcome.ok:
-            return outcome
+        if any(item.fixable and item.kind != "launchers" for item in diagnosis.problems):
+            fixing = _Target(replace(request, operation="repair", fix=False), resolved, target.catalog)
+            fixing.names = target.names
+            outcome = _repair(engine, fixing, diagnosis)
+            if not outcome.ok:
+                return outcome
         # Diagnose the repaired package again so the result shows what is left.
         view = target.catalog.describe(view.name)
         diagnosis = diagnose(engine.system, view, mode=context.mode, record_manifest=record_manifest, owners=owners)
     return _verify_result(view, context, diagnosis, fixed)
+
+
+def _rewrite_launchers(view: PackageView) -> None:
+    """Write again the launchers of the active version that an older gupkg wrote, when they alone differ from the registry's copy."""
+    state = view.local.version(view.installed.version)
+    published = view.registry.version(view.installed.version) if view.registry is not None else None
+    if state is None or published is None:
+        return
+    names = stale_launchers(state.path, published.path)
+    if names:
+        write_launchers(state.path, names)
+        emit(Step(f"{view.name} {view.installed.version}: wrote {', '.join(names)} again from this gupkg's templates", "ok"))
 
 
 def _repair(engine: Engine, target: _Target, diagnosis: Diagnosis) -> PackageResult:

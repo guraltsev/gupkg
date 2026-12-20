@@ -4,8 +4,10 @@
 non-empty, whether every effect of the install record is on the machine (a deleted shim, a missing ``PATH`` entry, a changed
 shortcut), whether the files of ``App`` still match the fingerprint recorded at install time (decision D41), whether the
 version directory still matches the fingerprint that the followed registry publishes (decision D29), and what is
-unverified about the install (skipped checksums, an origin that was not verified). It reads and
-reports; it never repairs. ``gupkg.engine.lifecycle.check`` repairs with ``--fix`` by running the install repair plan.
+unverified about the install (skipped checksums, an origin that was not verified). A version directory whose only
+difference from the registry's copy is a launcher written by an older gupkg is a fixable ``launchers`` problem
+(``stale_launchers`` names the files). It reads and reports; it never repairs. ``gupkg.engine.lifecycle`` repairs with
+``verify --fix``: it writes stale launchers again and runs the install repair plan for the other fixable problems.
 
 Usage and API
 -------------
@@ -32,7 +34,8 @@ from ..model.plan import effect_key
 from ..model.state import PackageView
 from ..system.port import Mode, System
 from .effects import verify_each
-from ..services.fingerprint import verify_directory
+from ..launchers import VERSION_LAUNCHERS, launcher_text
+from ..services.fingerprint import FingerprintError, differing_files, file_digests, verify_directory
 from .fingerprint import aggregate_digest, app_files, diff_app
 from .planner import provided_names
 from .receipts import read_receipt, receipt_checksum
@@ -313,10 +316,50 @@ def _registry_problems(view: PackageView, version: str, directory: Path, manifes
         return [Problem("registry-fingerprint", f"The fingerprint of {directory} cannot be computed: {error}")]
     if not problems:
         return []
+    # Launchers written by an older gupkg are the only difference: ``verify --fix`` writes them from this gupkg's templates.
+    stale = stale_launchers(directory, published.path)
+    if stale:
+        return [Problem(
+            "launchers",
+            f"{view.name} {version}: {', '.join(stale)} {'was' if len(stale) == 1 else 'were'} written by an older gupkg and "
+            f"{'differs' if len(stale) == 1 else 'differ'} from the registry's copy; `gupkg verify {view.name} --fix` writes {'it' if len(stale) == 1 else 'them'} again",
+            True,
+        )]
     return [Problem(
         "registry-fingerprint",
         f"{view.name} {version} does not match the fingerprint of registry {view.registry.registry}: " + "; ".join(problems[:21]),
     )]
+
+
+def stale_launchers(directory: Path, reference: Path | None) -> tuple[str, ...]:
+    """Return the version launchers that alone make *directory* differ from the registry's copy *reference*.
+
+    They count only when every differing file is a changed version launcher and the registry's copy of each is exactly the
+    launcher this gupkg writes, so writing them again makes the directory match the registry.
+
+    Parameters
+    ----------
+    directory : Path
+        The installed version directory.
+    reference : Path or None
+        The registry's copy of the same version, ``None`` when it is not at hand.
+
+    Returns
+    -------
+    tuple of str
+        The launcher file names to write again; empty when anything else differs or the registry's copy is not at hand.
+    """
+    if reference is None:
+        return ()
+    try:
+        differing = differing_files(file_digests(reference), file_digests(directory))
+        names = tuple(line.removesuffix(" (changed)") for line in differing)
+        if not names or any(not line.endswith(" (changed)") or name not in VERSION_LAUNCHERS for line, name in zip(differing, names)):
+            return ()
+        same = all((reference / name).read_bytes() == launcher_text(VERSION_LAUNCHERS[name]).encode("ascii") for name in names)
+    except (FingerprintError, OSError, ValueError):
+        return ()
+    return names if same else ()
 
 
 # --- supporting helpers ---

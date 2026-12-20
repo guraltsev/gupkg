@@ -233,7 +233,8 @@ updated.
 `gupkg verify [TARGET...]` (every package of the root when no target is named) reports a package that drifted from its install
 record (a missing shortcut, shim or `PATH` entry), an `App` whose files differ from the recorded fingerprint, a version that
 differs from its registry fingerprint, and installs that nothing verified. `verify --fix` re-applies the integration and rebuilds
-a missing `App`. `gupkg-manager verify <names>|--all [--fix]` does the same from the manager. `gupkg list --broken --details` and `gupkg info NAME` show the
+a missing `App`. When the only difference from the registry is a launcher (`install.cmd`, `manage.cmd`) written by an older gupkg,
+`verify` says so and `verify --fix` writes it again from the running gupkg's templates, without touching the integration. `gupkg-manager verify <names>|--all [--fix]` does the same from the manager. `gupkg list --broken --details` and `gupkg info NAME` show the
 same facts. `gupkg self status` checks gupkg's own tree against its `MANIFEST.sha256`.
 
 ## Logs

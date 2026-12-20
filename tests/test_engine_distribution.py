@@ -2,7 +2,8 @@
 
 Behaviour covered: a distribution folder with no registry fingerprint is installed and labelled *origin not verified*; with a
 matching fingerprint it is labelled *verified against registry main*; with a mismatching one the install is refused and the
-machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch; the copy
+machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch, except that a launcher written by an older
+gupkg is a fixable ``launchers`` problem that ``verify --fix`` writes again (anything else that differs keeps it a mismatch); the copy
 never overwrites a diverging directory; the Mark of the Web is not copied and the receipt records it; a registry-only package is copied in with its tracker; a registry that has only a tracker is
 copied and the install stops with a hint.
 
@@ -49,6 +50,39 @@ def test_a_distribution_without_a_registry_fingerprint_is_labelled_origin_not_ve
     assert read_receipt(package, "1.0.0").data["checksum"] == {"decision": "origin-not-verified"}
     assert [note["message"] for note in world.one("verify", "tool").details["notes"] if note["kind"] == "unverified"] == ["origin not verified"]
     assert folder.is_dir()
+
+
+def test_launchers_of_an_older_gupkg_are_fixable_and_verify_fix_writes_them_again(world: World) -> None:
+    """When only ``manage.cmd`` differs from a registry copy that carries this gupkg's launcher, verify reports it as fixable and --fix rewrites it."""
+    # Arrange: an install verified against the registry, whose manage.cmd an older gupkg had written.
+    folder = distribution(world)
+    write_launchers(folder)
+    world.registry({"tool": {"versions": {"1.0.0": folder}}}, fingerprints=[("tool", "1.0.0")])
+    assert world.one("install", str(folder)).ok
+    manage = world.user / "tool" / "1.0.0" / "manage.cmd"
+    manage.write_bytes(b"@echo off\r\nrem the launcher of an older gupkg\r\n")
+
+    # Act: verify, then verify --fix.
+    found = world.one("verify", "tool")
+    fixed = world.one("verify", "tool", fix=True)
+
+    # Assert: one fixable launcher problem, and after the fix the copy matches the registry again.
+    assert [(item["kind"], item["fixable"]) for item in found.details["problems"]] == [("launchers", True)]
+    assert fixed.ok and fixed.status == "healthy" and manage.read_bytes() == (folder / "manage.cmd").read_bytes()
+
+
+def test_a_version_directory_that_differs_beyond_its_launchers_is_still_a_fingerprint_mismatch(world: World) -> None:
+    """A changed launcher together with an extra file is not a launcher problem: verify reports the fingerprint mismatch, not fixable."""
+    folder = distribution(world)
+    write_launchers(folder)
+    world.registry({"tool": {"versions": {"1.0.0": folder}}}, fingerprints=[("tool", "1.0.0")])
+    assert world.one("install", str(folder)).ok
+    (world.user / "tool" / "1.0.0" / "manage.cmd").write_bytes(b"@echo off\r\n")
+    (world.user / "tool" / "1.0.0" / "notes.txt").write_text("added", encoding="utf-8")
+
+    found = world.one("verify", "tool")
+
+    assert [(item["kind"], item["fixable"]) for item in found.details["problems"]] == [("registry-fingerprint", False)]
 
 
 def test_a_distribution_with_a_matching_fingerprint_is_verified_against_the_registry(world: World) -> None:
