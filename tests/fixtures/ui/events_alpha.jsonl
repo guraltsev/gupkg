@@ -1,22 +1,29 @@
-{"event": "run_start", "command": "update", "argv": ["update", "alpha", "beta"], "mode": "user", "elevated": false, "version": "1.0.8", "settings_layers": ["defaults", "cli"], "api": 2, "stop_file": "@ROOT@\\temp\\gupkg-stop-c761eb4f44154f70aa3a023c4f2854e8", "ts": "2026-10-29T14:24:30.043623+00:00"}
-{"event": "package_start", "view": {"name": "alpha", "path": "@ROOT@\\home\\opt\\alpha", "root": "@ROOT@\\home\\opt", "sole": false}, "ts": "2026-10-29T14:24:30.048160+00:00"}
-{"event": "phase_start", "phase": "Resolve", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "step", "text": "alpha  1.0.0  ->  2.0.0 (local version directory)", "kind": "info", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "step", "text": "user root @ROOT@\\home\\opt (--root)", "kind": "info", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_end", "phase": "Resolve", "status": "ok", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_start", "phase": "Fetch", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_end", "phase": "Fetch", "status": "skipped", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_start", "phase": "Verify", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_end", "phase": "Verify", "status": "skipped", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_start", "phase": "Unpack", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_end", "phase": "Unpack", "status": "skipped", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_start", "phase": "Prepare", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_end", "phase": "Prepare", "status": "skipped", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_start", "phase": "Activate", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "step", "text": "current -> 2.0.0", "kind": "add", "ts": "2026-10-29T14:24:30.053675+00:00"}
-{"event": "phase_end", "phase": "Activate", "status": "ok", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.054676+00:00"}
-{"event": "phase_start", "phase": "Integrate", "ts": "2026-10-29T14:24:30.054676+00:00"}
-{"event": "phase_end", "phase": "Integrate", "status": "skipped", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.054676+00:00"}
-{"event": "phase_start", "phase": "Finish", "ts": "2026-10-29T14:24:30.054676+00:00"}
-{"event": "phase_end", "phase": "Finish", "status": "ok", "elapsed": 0.0, "ts": "2026-10-29T14:24:30.058763+00:00"}
-{"event": "package_end", "result": {"name": "alpha", "ok": true, "status": "updated", "version": "2.0.0"}, "ts": "2026-10-29T14:24:30.064784+00:00"}
+{"event": "run_start", "command": "update", "argv": ["update", "alpha", "beta"], "mode": "user", "elevated": false, "version": "1.1.17", "settings_layers": ["defaults", "cli"], "api": 3, "stop_file": "@ROOT@\\temp\\gupkg-stop-4c90f58c68de4a0bb56827793ae2e88a", "ts": "2026-12-17T21:19:55.202832+00:00"}
+{"event": "package_start", "view": {"name": "alpha", "path": "@ROOT@\\home\\opt\\alpha", "root": "@ROOT@\\home\\opt", "sole": false}, "ts": "2026-12-17T21:19:55.207831+00:00"}
+{"event": "step", "text": "alpha: look for a new version at the vendor", "kind": "info", "ts": "2026-12-17T21:19:55.214736+00:00"}
+{"event": "step", "text": "user root @ROOT@\\home\\opt (--root)", "kind": "info", "ts": "2026-12-17T21:19:55.214736+00:00"}
+{"event": "step", "text": "no recipe: only local versions are considered", "kind": "info", "ts": "2026-12-17T21:19:55.214736+00:00"}
+{"event": "phase_start", "phase": "Resolve", "ts": "2026-12-17T21:19:55.214736+00:00"}
+{"event": "phase_end", "phase": "Resolve", "status": "ok", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.214736+00:00"}
+{"event": "step", "text": "alpha: no recipe: only local versions are considered", "kind": "info", "ts": "2026-12-17T21:19:55.215746+00:00"}
+{"event": "step", "text": "alpha: version 2.0.0 is already written here and newer than the active one", "kind": "info", "ts": "2026-12-17T21:19:55.216750+00:00"}
+{"event": "phase_start", "phase": "Resolve", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "step", "text": "alpha  1.0.0  ->  2.0.0 (local version directory)", "kind": "info", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "step", "text": "user root @ROOT@\\home\\opt (--root)", "kind": "info", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_end", "phase": "Resolve", "status": "ok", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_start", "phase": "Fetch", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_end", "phase": "Fetch", "status": "skipped", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_start", "phase": "Verify", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_end", "phase": "Verify", "status": "skipped", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_start", "phase": "Unpack", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_end", "phase": "Unpack", "status": "skipped", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_start", "phase": "Prepare", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_end", "phase": "Prepare", "status": "skipped", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_start", "phase": "Activate", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "step", "text": "current -> 2.0.0", "kind": "add", "ts": "2026-12-17T21:19:55.219270+00:00"}
+{"event": "phase_end", "phase": "Activate", "status": "ok", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.220272+00:00"}
+{"event": "phase_start", "phase": "Integrate", "ts": "2026-12-17T21:19:55.220272+00:00"}
+{"event": "phase_end", "phase": "Integrate", "status": "skipped", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.220272+00:00"}
+{"event": "phase_start", "phase": "Finish", "ts": "2026-12-17T21:19:55.220272+00:00"}
+{"event": "phase_end", "phase": "Finish", "status": "ok", "elapsed": 0.0, "ts": "2026-12-17T21:19:55.225711+00:00"}
+{"event": "package_end", "result": {"name": "alpha", "ok": true, "status": "updated", "version": "2.0.0"}, "ts": "2026-12-17T21:19:55.231233+00:00"}

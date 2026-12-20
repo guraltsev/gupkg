@@ -1,6 +1,6 @@
 """Persist and load the small machine-state file of the engine: the last tracker check of a package.
 
-``<package>\\.gupkg\\state\\track.toml`` remembers the result of the last ``check-updates`` of one package (design 4, 13.1).
+``<package>\\.gupkg\\state\\track.toml`` remembers the result of the last look of ``update`` at one package (design 4, 13.1).
 (``<root>\\.gupkg\\state.toml`` keeps only the last registry sync, which ``gupkg.catalog.registry`` writes.)
 
 Usage and API
@@ -24,7 +24,7 @@ from ..tomlio import read_toml, write_toml
 
 
 def track_state_path(package_path: Path) -> Path:
-    """Return the file that remembers the last ``check-updates`` of a package.
+    """Return the file that remembers the last look of ``update`` at a package.
 
     Parameters
     ----------
@@ -40,7 +40,7 @@ def track_state_path(package_path: Path) -> Path:
 
 
 def write_track_state(package_path: Path, data: Mapping[str, Any]) -> Path:
-    """Record the result of a ``check-updates`` run (the version found, whether it was populated, when).
+    """Record the result of the look of an ``update`` run (the version found, whether it was populated, when).
 
     Parameters
     ----------

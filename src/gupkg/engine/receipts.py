@@ -5,7 +5,7 @@ a version carries the record of how its ``App`` was built wherever it is copied.
 ``[source]`` kind, the URL, whether a distribution folder it was copied from carried the Mark of the Web),
 the checksum facts (decision, observed SHA-256, final URL, size), the fingerprint of the populated ``App`` (the SHA-256 of
 every file), the log file of the run and the times. There is one receipt per version, so no code picks one
-by modification time. Receipts are data for ``check``, ``info`` and ``gupkg pkg pin``; they are never trusted
+by modification time. Receipts are data for ``verify``, ``info`` and ``gupkg pkg pin``; they are never trusted
 as proof, because in user mode the user can edit them.
 
 Usage and API
@@ -37,7 +37,7 @@ from ..tomlio import read_toml, write_toml
 RECEIPT_SCHEMA = 1
 
 # The largest receipt that is read. A receipt of a user-mode install is user-writable, so it is untrusted input: 1 MiB
-# holds a recorded file list of several thousand files (about 130 bytes each) and keeps ``check`` and ``info`` from
+# holds a recorded file list of several thousand files (about 130 bytes each) and keeps ``verify`` and ``info`` from
 # reading an enormous file. A larger one is reported as a problem, never parsed; an App of more files than that records
 # its fingerprint but not the list (see ``MAX_RECORDED_FILES`` in ``gupkg.engine.context``).
 MAX_RECEIPT_BYTES = 1024 * 1024

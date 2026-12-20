@@ -44,7 +44,7 @@ def test_the_run_screen_shows_the_name_conflict_refusal(tmp_path: Path, recorded
         """Run the refused update and keep what the screen shows."""
         await open_browser(app, pilot)
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         shown.append(screen_text(app))

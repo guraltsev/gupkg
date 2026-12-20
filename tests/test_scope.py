@@ -141,9 +141,9 @@ def test_a_user_run_reads_nothing_under_the_system_root(tmp_path: Path) -> None:
     machine = Machine(tmp_path, installed=True)
     machine.write_app_settings()
     (machine.system_root / ".gupkg").mkdir(parents=True)
-    (machine.system_root / ".gupkg" / "settings.toml").write_text('schema = 4\n[ui]\ncolor = "never"\n', encoding="utf-8")
+    (machine.system_root / ".gupkg" / "settings.toml").write_text('schema = 5\n[ui]\ncolor = "never"\n', encoding="utf-8")
     cli = tmp_path / "cli.toml"
-    cli.write_text("schema = 4\n", encoding="utf-8")
+    cli.write_text("schema = 5\n", encoding="utf-8")
 
     scope = machine.scope(settings_path=cli)
 
@@ -158,7 +158,7 @@ def test_a_system_run_refuses_settings_given_on_the_command_line(tmp_path: Path)
     machine = Machine(tmp_path, installed=True, elevated=True)
     machine.write_app_settings()
     cli = tmp_path / "cli.toml"
-    cli.write_text("schema = 4\n", encoding="utf-8")
+    cli.write_text("schema = 5\n", encoding="utf-8")
 
     with pytest.raises(ValueError, match="--settings is not accepted in system mode"):
         machine.scope(settings_path=cli)

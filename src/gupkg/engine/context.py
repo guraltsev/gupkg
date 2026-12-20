@@ -88,6 +88,8 @@ class Engine:
         injects a failing one to exercise the restore of the previous ``App``.
     max_recorded_files : int
         The largest ``App`` whose files are listed one by one in a receipt (larger ones record the count and one digest).
+    terminal : bool
+        Whether a person sits at the run's terminal; ``checksum.missing = "ask"`` asks only then.
 
     Methods
     -------
@@ -104,6 +106,8 @@ class Engine:
         The running gupkg's version.
     effect_env : Mapping[str, str]
         The environment that ``${NAME}`` references in package declarations resolve against.
+    can_ask : bool
+        Whether a person can answer a question now.
     """
 
     system: System
@@ -124,6 +128,12 @@ class Engine:
     installer_timeout: float = 1800.0
     replace: Callable[[Path, Path], None] = os.replace
     max_recorded_files: int = MAX_RECORDED_FILES
+    terminal: bool = False
+
+    @property
+    def can_ask(self) -> bool:
+        """Return whether a person can answer a question now: a ``confirm`` callable, a terminal and no ``--no-input``."""
+        return self.confirm is not None and self.terminal and not self.no_input
 
     def now(self) -> datetime:
         """Return the current UTC time.
@@ -226,7 +236,7 @@ def require_trusted_tools(engine: Engine, *tools: Path | None) -> None:
 
 
 def tracker_tools() -> tuple[Path, ...]:
-    """Return the files an elevated ``check-updates`` starts: the running interpreter and the regex worker script.
+    """Return the files an elevated ``update`` starts when it runs a tracker: the running interpreter and the regex worker script.
 
     Returns
     -------

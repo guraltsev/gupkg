@@ -1,4 +1,4 @@
-"""Load the settings the UI programs act on: the ``[manager]`` policy and display options, ``[cleanup] auto`` and the root.
+"""Load the settings the UI programs act on: ``checksum.missing``, the ``[manager]`` display options, ``[cleanup] auto`` and the root.
 
 The CLI ignores the ``[manager]`` table (design section 11), so the UI programs load the effective settings themselves, through the
 same layered loader the CLI uses (``--settings`` included). Loading is all they do with settings; changing one is
@@ -6,13 +6,13 @@ same layered loader the CLI uses (``--settings`` included). Loading is all they 
 
 Usage and API
 -------------
-``load_ui_settings(...)`` returns a ``UiSettings``: ``checksum_policy`` is the effective ``ask``, ``refuse`` or ``skip`` of the run's
+``load_ui_settings(...)`` returns a ``UiSettings``: ``checksum_policy`` is the effective ``install``, ``ask`` or ``refuse`` of the run's
 scope, ``keep_screen`` and ``cleanup_auto`` are the booleans, ``scope`` is the run's ``Scope`` and ``root`` is its root.
 
 Implementation Approach
 -----------------------
 The settings are those of the run's own scope (``gupkg.scope.build_scope``), loaded exactly as the CLI of the same gupkg loads them:
-the policy comes from the layers the run itself loads, so a setting a standard user can edit never reaches an administrator run (an
+``checksum.missing`` comes from the layers the run itself loads, so a setting a standard user can edit never reaches an administrator run (an
 elevated scope loads only admin-only files). ``WindowsSystem`` is imported only to *query* (whether the process is elevated and whether a
 folder is admin-only): the ``System`` protocol has no implementation apart from it and the sandbox's ``FakeSystem``.
 """
@@ -24,7 +24,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from gupkg.model.manager_policy import manager_checksum_policy
 from gupkg.model.scope import Scope
 from gupkg.model.settings import Settings, SettingsError
 from gupkg.scope import build_scope
@@ -53,8 +52,8 @@ class UiSettings:
 
     @property
     def checksum_policy(self) -> str:
-        """Return ``ask``, ``refuse`` or ``skip``: ``[manager] checksum_missing`` as the layers of the run itself set it."""
-        return manager_checksum_policy(self.settings)
+        """Return ``install``, ``ask`` or ``refuse``: ``checksum.missing`` as the layers of the run itself set it."""
+        return str(self.settings["checksum.missing"])
 
     @property
     def colour(self) -> bool:

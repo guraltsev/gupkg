@@ -2,7 +2,7 @@
 
 Behavior covered: ``install --refresh`` rebuilds an ``App`` that exists (a file changed by hand comes back) while a plain install
 leaves it; ``cleanup --bundled`` removes the bundled gupkg of old versions in a root with a gupkg-location and a plain cleanup
-keeps it; ``--skip-checksum`` never waives a hash that does not match (exit code 3, no ``App``).
+keeps it; ``--skip-checksum`` never waives a hash that does not match (exit code 3, error ``checksum-changed``, no ``App``).
 
 Real: the argument parser, the engine and real folders. Mocked: ``FakeSystem`` and the served artifacts.
 Out of scope: the engine's own rules for these options (``test_engine_*``).
@@ -74,5 +74,5 @@ def test_skip_checksum_never_waives_a_hash_that_does_not_match(cli_world: CliWor
 
     for result in (plain, skipped, bare):
         assert result.code == 3, result.out + result.err
-        assert result.document()["results"][0]["error"]["code"] == "checksum-mismatch"
+        assert result.document()["results"][0]["error"]["code"] == "checksum-changed"
     assert not (folder / "App").exists() and not (cli_world.user / "tool" / "current").exists()

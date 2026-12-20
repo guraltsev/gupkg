@@ -3,7 +3,8 @@
 Behaviour covered: the phases of an install plan in order and which are skipped; the effects diff (add, update, keep, remove,
 and the ``added`` fact of a kept ``PATH`` entry); ``sha256: present | missing`` and the source URL in the plan document;
 that planning changes nothing (no file, no registry value, no request); that an install plan never contains a tracker
-step; the check-updates plan; the cleanup rules (a shipped ``App`` is never dropped, an ``App`` of a version newer than
+step; the update plan (asking the vendor, writing, downloading and switching; ``--download-only`` and ``--check-only`` skip
+the later phases); the cleanup rules (a shipped ``App`` is never dropped, an ``App`` of a version newer than
 ``current`` stays, ``--keep``); the uninstall plan and what ``--purge`` would delete.
 
 Real: the planner, the catalog views and real folders. Mocked: ``FakeSystem``. Out of scope: executing a plan (the lifecycle tests).
@@ -18,7 +19,7 @@ import pytest
 from gupkg.catalog.catalog import Catalog
 from gupkg.engine import lifecycle
 from gupkg.engine.planner import CleanupFacts, diff_effects, plan_cleanup
-from gupkg.model.plan import INSTALL_PHASES, InstallPlan, PackageResult, Request
+from gupkg.model.plan import INSTALL_PHASES, UPDATE_PHASES, InstallPlan, PackageResult, Request
 from gupkg.model.state import Effect
 from tests.support.engine import World
 from tests.support.mode import tree_snapshot
@@ -63,8 +64,9 @@ def test_planning_changes_nothing_and_makes_no_request(world: World) -> None:
     world.fake.fetch_log.clear()
     world.fake.registry_log.clear()
 
-    for operation in ("install", "check-updates"):
-        planned(world, operation, "tool")
+    # A full update needs an installed package, so a package that is only local is planned as a download-only update.
+    planned(world, "install", "tool")
+    planned(world, "update", "tool", download_only=True)
 
     assert tree_snapshot(world.user) == before and world.fake.fetch_log == [] and world.fake.registry_log == []
     assert world.fake.shortcuts() == {} and world.fake.broadcasts == 0
@@ -109,13 +111,13 @@ def test_installing_an_installed_populated_package_skips_fetch_and_activate(worl
 
 
 def test_an_install_plan_never_contains_a_tracker_step(world: World) -> None:
-    """No phase and no step of an install or update plan runs a tracker."""
+    """No phase and no step of an install plan, or of an update to a named local version, runs a tracker."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.tracker("tool")
     world.one("install", "tool")
     world.publish("tool", "1.1.0", tables=ENV)
 
-    for plan in (planned(world, "install", "tool"), planned(world, "update", "tool")):
+    for plan in (planned(world, "install", "tool"), planned(world, "update", "tool@1.1.0")):
         text = " ".join(step.text.casefold() for phase in plan.phases for step in phase.steps)
         assert "Track" not in [phase.name for phase in plan.phases] and "tracker" not in text and "check-updates" not in text
 
@@ -126,26 +128,28 @@ def test_the_update_plan_removes_what_the_new_version_drops(world: World) -> Non
     world.one("install", "tool")
     world.publish("tool", "1.1.0", tables=ENV)
 
-    plan = planned(world, "update", "tool")
+    plan = planned(world, "update", "tool@1.1.0")
 
     # The shared bin entry of PATH is forgotten by the record, but the machine keeps it (it belongs to the mode).
     assert sorted(item.effect.kind for item in plan.effects if item.action == "remove") == ["path", "shim", "shortcut"]
     assert any("stale, removed" in step.text for step in plan.phases[6].steps)
 
 
-def test_the_check_updates_plan_activates_and_integrates_nothing(world: World) -> None:
-    """The check-updates plan has Track and Write phases, populates, and has no Activate or Integrate phase."""
+def test_the_update_plan_asks_the_vendor_and_its_flags_skip_the_later_phases(world: World) -> None:
+    """The update plan runs the tracker, writes, downloads and switches; --download-only skips the switch, --check-only all after Track."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.tracker("tool")
     world.one("install", "tool")
 
-    plan = planned(world, "check-updates", "tool")
-    skipped = planned(world, "check-updates", "tool", no_download=True)
+    plan = planned(world, "update", "tool")
+    download_only = planned(world, "update", "tool", download_only=True)
+    check_only = planned(world, "update", "tool", check_only=True)
 
-    names = [phase.name for phase in plan.phases]
-    assert names == ["Resolve", "Track", "Write", "Fetch", "Verify", "Unpack", "Prepare", "Finish"]
-    assert not any(phase.skipped for phase in plan.phases)
-    assert {phase.name for phase in skipped.phases if phase.skipped} == {"Fetch", "Verify", "Unpack", "Prepare"}
+    assert [phase.name for phase in plan.phases] == list(UPDATE_PHASES) and not any(phase.skipped for phase in plan.phases)
+    assert any("[track] provider" in step.text for step in plan.phases[1].steps)
+    assert {phase.name for phase in download_only.phases if phase.skipped} == {"Activate", "Integrate"}
+    assert {phase.name for phase in check_only.phases if phase.skipped} == {
+        "Write", "Fetch", "Verify", "Unpack", "Prepare", "Activate", "Integrate"}
 
 
 def test_the_uninstall_plan_lists_every_recorded_effect_and_what_purge_destroys(world: World) -> None:

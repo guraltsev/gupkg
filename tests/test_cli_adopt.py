@@ -2,7 +2,8 @@
 
 Behaviour covered: the links in the ``shortcuts`` folder, or without it the Start Menu links into ``App``, become the Start
 Menu shortcuts of the installed package (paths inside ``App``, ``current\\App`` or another version's ``App`` follow the
-package, uninstallers and links outside ``App`` are skipped and reported); the install happens where
+package, uninstallers and links outside ``App`` are skipped and reported); the written ``pkg.toml`` lists every key of the
+format, those adopt did not set commented out with an example; the install happens where
 the version directory stands, with the root taken from the folder's position; an existing ``pkg.toml`` is never replaced without
 ``--force`` (and then kept as ``pkg.toml.old``); a run whose root is not the folder's root, or with no usable link, changes
 nothing; ``--no-install`` writes only the file and the launchers (``install.cmd`` and ``manage.cmd``, those the folder lacks).
@@ -14,7 +15,9 @@ Out of scope: reading real ``.lnk`` files (``test_shell_link.py``) and the insta
 
 from __future__ import annotations
 
+import re
 import shutil
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -88,6 +91,29 @@ def test_adopt_makes_a_package_of_the_unpacked_program_and_installs_it_in_place(
     }
     assert (tmp_path / "Games" / "Teardown" / "current").exists()
     assert not (cli_world.user / "Teardown").exists()
+
+
+def test_adopt_lists_every_pkg_toml_key_and_comments_out_those_it_does_not_set(cli_world: CliWorld, tmp_path: Path) -> None:
+    """The written pkg.toml documents the whole format: every table appears, and each key adopt did not set is commented out.
+
+    Tables that do not apply to a version directory ([track], [source.checksum]) are listed too. Each commented-out key
+    comes with an example that is valid TOML once the leading "# " is removed, so a maintainer switches a key on in place.
+    """
+    folder = make_game(cli_world, tmp_path / "Games")
+
+    result = cli_world.cli("pkg", "adopt", str(folder), "--no-install")
+
+    # Assert: the tables adopt fills are active, every other table of the format is there commented out.
+    assert result.code == 0, result.err
+    text = (folder / "pkg.toml").read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert {"[source]", "[[shortcut]]"} <= set(lines)
+    assert {"# [source.checksum]", "# [source.installer]", "# [source.git]", "# [[source.nested]]", "# [[source.extract]]",
+            "# [track]", "# [[track.level]]", "# [[track.fetch]]", "# [[prepare]]", "# [portable]", "# [[env]]", "# [[path]]",
+            "# [[shim]]"} <= set(lines)
+    # Assert: the keys adopt did not set are commented out with an example that parses once uncommented.
+    commented = {line[2:].split(" = ")[0]: tomllib.loads(line[2:]) for line in lines if re.match(r"# [a-z0-9_]+ = ", line)}
+    assert {"project_url", "modes", "requires_gupkg", "download_url", "sha256", "provider", "run_as_admin", "search_path"} <= set(commented)
 
 
 def test_adopt_never_replaces_a_pkg_toml_without_force_and_keeps_the_old_one_with_it(cli_world: CliWorld, tmp_path: Path) -> None:

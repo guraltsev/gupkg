@@ -1,6 +1,6 @@
 """Run a tracker's ``[track]`` provider and discover the checksum of what it found.
 
-``run_tracker(manifest, env)`` is the one call that ``gupkg check-updates`` makes for step
+``run_tracker(manifest, env)`` is the one call that ``gupkg update`` makes for step
 one of design section 7.4: it validates the tracker's ``[track]`` table, runs the named
 provider (``github``, ``gitlab``, ``page``, ``index``, ``redirect``, ``json``,
 ``last_modified``, ``rss``, ``git``, ``chain`` or ``module``) and, when the tracker declares

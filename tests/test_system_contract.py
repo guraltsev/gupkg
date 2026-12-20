@@ -372,6 +372,14 @@ def test_machine_and_user_scopes_have_different_shortcut_and_bin_folders(machine
     assert user.shortcut_root.parts[-1] == "opt" and machine_scope.shortcut_root.parts[-1] == "opt"
 
 
+def test_windows_user_bin_folder_is_bin_under_roaming_appdata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user scope keeps its shims in ``%APPDATA%\\bin``, not under the profile folder itself."""
+    monkeypatch.setenv("APPDATA", r"C:\Users\pat\AppData\Roaming")
+    monkeypatch.setenv("USERPROFILE", r"C:\Users\pat")
+
+    assert WindowsSystem().scope_folders(Mode.USER).bin_dir == Path(r"C:\Users\pat\AppData\Roaming\bin")
+
+
 # ---------------------------------------------------------------------------
 # Network
 # ---------------------------------------------------------------------------

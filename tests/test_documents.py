@@ -1,7 +1,7 @@
 """Cover the one typed reader of the CLI's ``--json`` documents (``gupkg.report.documents``) against the documents the real CLI recorded.
 
 Behaviour covered: every recorded document (``tests/fixtures/cli_docs``) reads without error, ``available`` rows (no installed version) and the
-``system only`` mark included; a document that is not ``api`` 2, has a field of the wrong type or lacks a field raises ``DocumentError`` naming the field;
+``system only`` mark included; a document that is not ``api`` 3, has a field of the wrong type or lacks a field raises ``DocumentError`` naming the field;
 a failed call is never taken for an empty list; writer and reader agree (a typed row written with ``to_data`` reads back equal, and the recorded
 ``list`` and ``info`` documents are rebuilt byte for byte from what the reader returned).
 
@@ -44,14 +44,14 @@ def test_read_list_reads_every_recorded_document_including_available_rows() -> N
 
 
 def test_the_other_recorded_documents_read() -> None:
-    """``info``, ``registry status``, the plan, a success, a failure and ``check`` read into typed entries."""
+    """``info``, ``registry status``, the plan, a success, a failure and ``verify`` read into typed entries."""
     # Arrange and act: read each of the other recorded documents.
     info = read_info(doc("info.json")).rows[0]
     registry = read_registry_status(doc("registry_status.json"))
     plan = read_plan(doc("install_plan.json"))
     done = read_results(doc("install_result.json"))
     failure = read_results(doc("install_failure.json"))
-    check = read_results(doc("check.json"))
+    verify = read_results(doc("verify.json"))
 
     # Assert: each document became typed entries that say what the document said.
     assert info.row.name == "alpha" and [item.name for item in info.versions] == ["1.0.0", "2.0.0"] and info.log
@@ -59,7 +59,7 @@ def test_the_other_recorded_documents_read() -> None:
     assert plan.items[0].target == "copyq" and (plan.items[0].plan is not None or plan.items[0].result is not None)
     assert done.ok and done.results[0].status == "installed"
     assert not failure.ok and failure.results[0].error is not None and failure.results[0].error.code
-    assert check.results[0].package == "alpha"
+    assert verify.results[0].package == "alpha" and verify.results[0].operation == "verify"
 
 
 def test_a_row_with_a_field_of_the_wrong_type_is_an_error_that_names_the_field() -> None:
@@ -72,7 +72,7 @@ def test_a_row_with_a_field_of_the_wrong_type_is_an_error_that_names_the_field()
 
 
 @pytest.mark.parametrize("mutation, message", [
-    pytest.param(lambda d: d.update(api=1), "api: expected 2", id="old-api"),
+    pytest.param(lambda d: d.update(api=2), "api: expected 3", id="old-api"),
     pytest.param(lambda d: d.pop("api"), "'api' is missing", id="no-api"),
     pytest.param(lambda d: d["packages"][0].pop("restriction"), r"packages\[0\]: the field 'restriction' is missing", id="missing-field"),
     pytest.param(lambda d: d.update(packages="x"), "packages: expected a list", id="packages-not-a-list"),
@@ -99,7 +99,7 @@ def test_a_document_without_a_mode_is_an_error_not_an_empty_inventory() -> None:
 
 def test_a_failed_call_is_never_read_as_an_empty_list() -> None:
     """``ok: false`` with an error and no rows raises with the CLI's message."""
-    document = {"api": 2, "command": "list", "ok": False, "exit_code": 2, "errors": [{"code": "bad", "message": "the root cannot be read"}]}
+    document = {"api": 3, "command": "list", "ok": False, "exit_code": 2, "errors": [{"code": "bad", "message": "the root cannot be read"}]}
 
     with pytest.raises(DocumentError, match="the root cannot be read"):
         read_list(document)

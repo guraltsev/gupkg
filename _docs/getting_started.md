@@ -20,8 +20,8 @@ C:\opt\pandoc\                 <- the package (the folder name is its name)
 ```
 
 Because versions sit side by side, an update never overwrites what is working,
-and rolling back is one command. Checking for a new version and switching to it
-are two separate commands, so nothing changes until you say so.
+and rolling back is one command. Nothing changes until you run `update`, and
+`update --check-only` only reports what is newer.
 
 ## 0. Install gupkg
 
@@ -109,13 +109,14 @@ documented starter.
 ## 4. Find the newest version and install it
 
 ```bat
-gupkg check-updates pandoc       :: writes <root>\pandoc\<version>\, downloads and unpacks it; activates nothing
-gupkg install pandoc             :: activates it: junction, shim, PATH
+gupkg update pandoc --download-only   :: writes <root>\pandoc\<version>\, downloads and unpacks it; activates nothing
+gupkg install pandoc                  :: activates it: junction, shim, PATH
 ```
 
-`check-updates` runs the tracker, writes the new version directory with the
-download's SHA-256 (GitHub publishes one) and prepares its `App`. `install` then
-points `current` at it and creates the shim and `PATH` entry. Open a **new**
+`update --download-only` runs the tracker (it asks the vendor), writes the new version
+directory with the download's SHA-256 (GitHub publishes one) and prepares its `App`.
+`install` then points `current` at it and creates the shim and `PATH` entry. A plain
+`gupkg update` needs an installed package; once pandoc is installed it does both steps. Open a **new**
 terminal (Windows hands new environment values only to new processes) and run:
 
 ```bat
@@ -130,30 +131,33 @@ allows only the other mode is refused with a message that says how to run it.
 
 `install` is safe to repeat: if a shortcut was deleted or `PATH` was reset, running it
 again puts everything back without downloading the program. `gupkg install --plan pandoc`
-shows what a call would do, and `gupkg check pandoc` reports what drifted.
+shows what a call would do, and `gupkg verify pandoc` reports what drifted.
 
-**A download with no checksum.** If a version declares no SHA-256 and the tracker
-could not discover one, gupkg refuses it. When you trust the source and it is an
-`https://` address, add `--skip-checksum` to that one call. The receipt records
-that nothing verified the download, and `gupkg pkg pin pandoc` can copy the observed
-hash into `pkg.toml` afterwards.
+**A download with no checksum.** If nothing vouches for a version (no SHA-256 from the
+tracker, the registry or the version's `pkg.toml`), the setting `checksum.missing`
+decides. By default (`install`) gupkg installs it and records it as unverified; `ask`
+asks you once, and `refuse` refuses it (then `--skip-checksum` installs it for that one
+call, over `https://` only). `gupkg verify` and `gupkg info pandoc` show an unverified
+install, and `gupkg pkg pin pandoc` can copy the observed hash into `pkg.toml`
+afterwards. A file that does not match a known hash of its version is never installed
+(`checksum-changed`).
 
 ## 5. Update
 
 ```bat
-gupkg check-updates pandoc       :: is there a newer release? prepare it
-gupkg list --outdated            :: which packages have one waiting?
-gupkg update pandoc              :: activate the newest prepared version
+gupkg update pandoc --check-only     :: is there a newer release? changes nothing
+gupkg update pandoc                  :: ask the vendor, download, verify and switch to it
 ```
 
-The new version is downloaded, verified and unpacked into a fresh folder before
-anything changes, so a failed download leaves the working version untouched. The old
-version stays on disk. `update` never contacts the network for a package that has
-nothing newer prepared: it says "up to date". To prepare now and switch later (a
-maintenance window), run the two commands at different times.
+`update` asks the vendor through the package's recipe (its tracker). The new version
+is downloaded, verified and unpacked into a fresh folder before anything changes, so a
+failed download leaves the working version untouched. The old version stays on disk.
+To prepare now and switch later (a maintenance window), run
+`gupkg update pandoc --download-only` first; a later `gupkg update pandoc` switches to
+the prepared version (or to a newer one, if the vendor has one by then).
 
 For every package at once use the manager program:
-`gupkg-manager check-updates --all` and `gupkg-manager update --all --yes`.
+`gupkg-manager update --all --check-only` and `gupkg-manager update --all --yes`.
 
 ## 6. Roll back
 

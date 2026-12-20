@@ -1,6 +1,6 @@
 """Fingerprint an ``App`` folder and compare it with what was recorded (decision D41).
 
-Every install records the SHA-256 of every file of its ``App``, so ``gupkg check`` can say which files were modified,
+Every install records the SHA-256 of every file of its ``App``, so ``gupkg verify`` can say which files were modified,
 deleted or added. The walk follows no link or junction: a link is hashed by name and never entered, so a persisted
 portable folder or a planted junction cannot lead the walk out of the tree.
 

@@ -91,7 +91,7 @@ def test_invalid_version_is_invalid_alone_and_never_a_candidate(system, tmp_path
 
 
 @pytest.mark.parametrize(
-    ("record", "following", "note", "update"),
+    ("record", "following", "note", "pinned"),
     [
         pytest.param(None, "main/foo", None, "1.3", id="no-link-follows-same-name"),
         pytest.param(link_record("user", unlinked=True), None, "same name in registry: main (not followed)", None, id="unlink-opts-out"),
@@ -99,7 +99,7 @@ def test_invalid_version_is_invalid_alone_and_never_a_candidate(system, tmp_path
     ],
 )
 def test_local_package_follows_the_registry_by_name_unless_it_opted_out(
-    system, tmp_path: Path, record, following, note, update
+    system, tmp_path: Path, record, following, note, pinned
 ) -> None:
     """The same-name entry is followed by default, ``unlink`` stops it and shows a note, a link follows another entry."""
     # Arrange: a registry that has the package and another one, an installed package and its record.
@@ -111,16 +111,14 @@ def test_local_package_follows_the_registry_by_name_unless_it_opted_out(
     if record is not None:
         write_record(package, record)
 
-    # Act: describe the package and pick its update.
+    # Act: describe the package and list the versions its followed entry pins.
     view = make_catalog(system, tmp_path)[0].describe("foo")
-    chosen = catalog.update_candidate(view)
+    offered = [item.version for item in catalog.candidates(view) if item.source == "registry"]
 
-    # Assert: the followed entry, the note and the update match the record.
+    # Assert: the followed entry, the note and the newest pinned candidate match the record.
     assert view.following == following
     assert view.note == note
-    assert (chosen.version if chosen else None) == update
-    if update is None:
-        assert [item for item in catalog.candidates(view) if item.source == "registry"] == []
+    assert (offered[0] if offered else None) == pinned
 
 
 def test_registry_entry_with_three_pinned_versions_offers_all_three(system, tmp_path: Path) -> None:
@@ -186,7 +184,7 @@ def test_local_directory_that_differs_from_the_registry_copy_is_kept_and_reporte
 
 
 def test_package_with_only_a_tracker_reports_no_version_known_and_makes_no_request(system, tmp_path: Path) -> None:
-    """Install of a package that has only ``_check_updates`` says to run ``check-updates`` and touches no network."""
+    """Install of a package that has only ``_check_updates`` says to run ``update --download-only`` and touches no network."""
     catalog, roots = make_catalog(system, tmp_path)
     write_tracker(roots["user"] / "foo")
     view = catalog.describe("foo")
@@ -194,7 +192,7 @@ def test_package_with_only_a_tracker_reports_no_version_known_and_makes_no_reque
     with pytest.raises(NoVersionKnown) as raised:
         catalog.install_candidate(view)
 
-    assert str(raised.value) == "no version known yet; run `gupkg check-updates foo`"
+    assert str(raised.value) == "no version known yet; run `gupkg update foo --download-only`"
     assert system.fetch_log == [] and system.process_log == []
 
 

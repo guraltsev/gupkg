@@ -2,7 +2,7 @@
 
 Behaviour covered: every relative link in ``README.md`` and in ``_docs/*.md`` points to a file or folder that exists (and, for a
 link into a Markdown file, to a heading that exists there); the commands that the README command reference lists are exactly the
-commands that ``gupkg --help`` lists, and so are the subcommand groups; the README mentions no removed 0.17 command as a command
+commands that ``gupkg --help`` lists, and so are the subcommand groups; the README and the guides show no removed command as a command
 to run; the issue folder holds no finished issue outside ``_issues/_closed``.
 
 Real: the files of the repository and the real argument parser (through the ``CliWorld`` helper). Mocked: ``FakeSystem`` for the
@@ -109,7 +109,7 @@ def test_the_readme_lists_every_subcommand_of_the_groups() -> None:
     block = _reference_block((ROOT / "README.md").read_text(encoding="utf-8"))
     expected = {
         "registry": "sync|status|list|add|remove", "settings": "show|path|init|set KEY VALUE",
-        "pkg": "new|adopt|check|pin|launchers|bundle|export", "self": "status|repair|check-updates|update",
+        "pkg": "new|adopt|check|pin|launchers|bundle|export", "self": "status|repair|update",
     }
 
     for group, actions in expected.items():
@@ -117,8 +117,8 @@ def test_the_readme_lists_every_subcommand_of_the_groups() -> None:
 
 
 def test_the_readme_runs_no_removed_command() -> None:
-    """No command line in the README starts a command that 1.0 removed (the prose may name them as removed)."""
-    removed = ("config-check", "config-fix", "doctor", "repair-deps", "update-deps")
+    """No command line in the README or the guides starts a removed command (the prose may name them as removed)."""
+    removed = ("config-check", "config-fix", "doctor", "repair-deps", "update-deps", "check-updates")
     for document in (ROOT / "README.md", *sorted((ROOT / "_docs").glob("*.md"))):
         if document.name in ("rehaul_design.md",):
             continue

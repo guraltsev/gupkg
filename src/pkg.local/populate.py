@@ -7,7 +7,7 @@ is, because it is this script's input: ``App`` can be built again while it exist
 Usage and API
 -------------
 The engine calls ``populate(ctx)`` for ``[source] script = "pkg.local/populate.py"``. When the version directory has no bundled
-tree yet, as after ``gupkg self check-updates`` wrote it, the script first fetches that version's release ZIP (decision D28
+tree yet, as after ``gupkg self update --download-only`` wrote it, the script first fetches that version's release ZIP (decision D28
 allows the network), checks it against the committed ``RELEASES.md`` row and puts the tree in place. It raises ``HookError``
 for every refusal, and then leaves no half-written tree and no ``App`` behind.
 
@@ -52,7 +52,7 @@ def populate(ctx):
     version_root = Path(ctx.paths.version_root)
     tree = version_root / "gupkg"
 
-    # A version written by check-updates has no tree yet: fetch the release it names.
+    # A version written by update has no tree yet: fetch the release it names.
     if not tree.exists():
         _fetch_release(ctx, tree)
 

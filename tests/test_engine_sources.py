@@ -4,7 +4,7 @@ Behaviour covered: a version directory with a ``[track]`` table or a ``track`` h
 ``App`` is disposable (deleting every ``App`` and repairing leaves the package installed and healthy with integration
 unchanged); populate scripts of every kind receive the context as JSON and fill ``App``, and a failing script changes
 nothing; a script-populated ``App`` is dropped by ``cleanup`` only while its inputs exist; a shipped ``App`` is never dropped
-or replaced, ``--purge`` asks first and names an unrecoverable ``App``, and ``check`` reports a modified file unless the
+or replaced, ``--purge`` asks first and names an unrecoverable ``App``, and ``verify`` reports a modified file unless the
 package or the global setting opts out of the ``App`` fingerprint.
 
 Real: the engine, the catalog, real folders and zip archives. Mocked: ``FakeSystem`` (URL fixtures, process doubles that play
@@ -81,7 +81,7 @@ def test_a_version_directory_with_update_discovery_is_rejected_before_any_work(w
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("repair", ["install-refresh", "check-fix"])
+@pytest.mark.parametrize("repair", ["install-refresh", "verify-fix"])
 @pytest.mark.parametrize("shipped", [None, False, True], ids=["default", "shipped-false", "shipped-true-with-url"])
 def test_a_recoverable_app_is_disposable(world: World, shipped: bool | None, repair: str) -> None:
     """Deleting the App of every version and repairing leaves the package installed and healthy, integration unchanged."""
@@ -101,15 +101,15 @@ def test_a_recoverable_app_is_disposable(world: World, shipped: bool | None, rep
         (package / version / "App").rmdir()
     # Remember the machine, and check that the package is unhealthy.
     state = machine_state(world)
-    assert world.one("check", "tool").status == "unhealthy"
+    assert world.one("verify", "tool").status == "unhealthy"
 
-    # Act: repair it with ``install --refresh`` or ``check --fix``.
-    result = world.one("install", "tool", refresh=True) if repair == "install-refresh" else world.one("check", "tool", fix=True)
+    # Act: repair it with ``install --refresh`` or ``verify --fix``.
+    result = world.one("install", "tool", refresh=True) if repair == "install-refresh" else world.one("verify", "tool", fix=True)
 
     # Assert: the app is back, current and the machine is as it was.
     assert result.ok, result.error
     assert (package / "1.1.0" / "App" / "app.exe").is_file() and current(world) == "1.1.0"
-    assert world.one("check", "tool").status == "healthy" and machine_state(world) == state
+    assert world.one("verify", "tool").status == "healthy" and machine_state(world) == state
 
 
 def test_a_refresh_rebuilds_an_app_that_can_be_rebuilt(world: World) -> None:
@@ -140,7 +140,7 @@ def test_a_populate_script_of_any_kind_receives_the_context_as_json_and_fills_ap
     context = double.calls[0]
     assert context["package"] == "tool" and context["version"] == "1.0.0" and context["api"] == 2
     assert context["paths"]["app"].endswith("App") and context["paths"]["version_root"].endswith("1.0.0")
-    checked = world.one("check", "tool")
+    checked = world.one("verify", "tool")
     assert not [note for note in checked.details["notes"] if note["kind"] == "unverified"]
     assert "checksum" not in read_receipt(world.user / "tool", "1.0.0").data
 
@@ -263,8 +263,8 @@ def test_a_shipped_app_without_a_url_cannot_be_recovered(world: World) -> None:
     assert not result.ok and APP_MISSING_ERROR in result.error["message"]
 
 
-@pytest.mark.parametrize("opt_out", ["package", "global", "none"])
-def test_check_reports_a_modified_app_file_unless_the_fingerprint_is_switched_off(world: World, opt_out: str) -> None:
+@pytest.mark.parametrize("opt_out", ["package", "global", "none"], ids=["package", "global", "none"])
+def test_verify_reports_a_modified_app_file_unless_the_fingerprint_is_switched_off(world: World, opt_out: str) -> None:
     """A changed file of a shipped App is reported; `record_manifest = false` (package) or the global switch silences it."""
     top = "record_manifest = false\n" if opt_out == "package" else ""
     if opt_out == "global":
@@ -273,7 +273,7 @@ def test_check_reports_a_modified_app_file_unless_the_fingerprint_is_switched_of
     world.one("install", "tool")
     (world.user / "tool" / "1.0.0" / "App" / "app.exe").write_text("modified", encoding="utf-8")
 
-    result = world.one("check", "tool")
+    result = world.one("verify", "tool")
 
     reported = [item["kind"] for item in result.details["problems"]]
     assert ("app-modified" in reported) == (opt_out == "none")
@@ -287,12 +287,12 @@ def test_a_repair_never_blesses_a_file_that_was_changed_since_the_install(world:
     (world.user / "tool" / "1.0.0" / "App" / "app.exe").write_text("modified", encoding="utf-8")
 
     repaired = world.one("install", "tool")
-    checked = world.one("check", "tool")
+    checked = world.one("verify", "tool")
 
     assert repaired.ok and not checked.ok and "app-modified" in [item["kind"] for item in checked.details["problems"]]
 
 
-def test_check_reports_deleted_and_added_app_files(world: World) -> None:
+def test_verify_reports_deleted_and_added_app_files(world: World) -> None:
     """Deleted and extra files of the active App are named in the report."""
     world.publish_shipped("tool", "1.0.0", files={"app.exe": "a", "lib.dll": "b"}, tables=SHIM)
     world.one("install", "tool")
@@ -300,7 +300,7 @@ def test_check_reports_deleted_and_added_app_files(world: World) -> None:
     (app / "lib.dll").unlink()
     (app / "new.txt").write_text("extra", encoding="utf-8")
 
-    result = world.one("check", "tool")
+    result = world.one("verify", "tool")
 
     kinds = {item["kind"]: item["message"] for item in result.details["problems"]}
     assert "lib.dll" in kinds["app-missing"] and "new.txt" in kinds["app-extra"]
@@ -312,7 +312,7 @@ def test_check_reports_deleted_and_added_app_files(world: World) -> None:
 
 
 def test_a_checksum_mismatch_changes_nothing(world: World) -> None:
-    """A download whose bytes do not match the declared digest fails with exit 3 and leaves the machine as it was."""
+    """A download whose bytes do not match the declared digest fails ``checksum-changed`` (exit 3) and leaves the machine as it was."""
     world.publish("tool", "1.0.0", tables=SHIM)
     world.one("install", "tool")
     folder = world.publish("tool", "1.1.0", tables=SHIM)
@@ -321,5 +321,5 @@ def test_a_checksum_mismatch_changes_nothing(world: World) -> None:
 
     result = world.one("update", "tool")
 
-    assert not result.ok and result.error["code"] == "checksum-mismatch" and result.exit_code == 3
+    assert not result.ok and result.error["code"] == "checksum-changed" and result.exit_code == 3
     assert current(world) == "1.0.0" and machine_state(world) == state and not (folder / "App").exists()

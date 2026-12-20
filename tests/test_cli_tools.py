@@ -6,8 +6,8 @@ is written only from an administrator shell; ``settings show|path|init|set`` loa
 accepted the value; ``link`` follows another registry entry, none, or the same-name entry again; ``pkg new`` writes starters that
 ``pkg check`` accepts, ``pkg check`` reports every problem and ``--install`` installs into a throw-away root on a pretend
 machine, ``pkg pin`` shows where a hash came from and asks before it writes, ``pkg export`` writes a ZIP and prints its SHA-256,
-``pkg bundle`` copies a verified bundle; ``self status`` checks the manifest and the interpreter and ``self repair|check-updates|
-update`` are the lifecycle commands on the package gupkg.
+``pkg bundle`` copies a verified bundle; ``self status`` checks the manifest and the interpreter and ``self repair|update``
+are the lifecycle commands on the package gupkg.
 
 Real: the argument parser, the catalog, the engine, real folders and archives. Mocked: ``FakeSystem``, the environment mapping and
 a hand-made bundle tree with its ``MANIFEST.sha256``.
@@ -139,7 +139,7 @@ def test_settings_init_then_set_writes_the_user_file_after_validation(cli_world:
     """init creates the file with the schema number (and refuses to replace it); set changes one value that the schema accepts."""
     path = cli_world.user / ".gupkg" / "settings.toml"
 
-    assert cli_world.cli("settings", "init").code == 0 and read_toml(path) == {"schema": 4}
+    assert cli_world.cli("settings", "init").code == 0 and read_toml(path) == {"schema": 5}
     assert cli_world.cli("settings", "init").code == 2
     assert cli_world.cli("settings", "init", "--force").code == 0
     assert cli_world.cli("settings", "set", "logs.keep_runs", "20").code == 0 and cli_world.cli("settings", "set", "ui.color", "never").code == 0
@@ -197,7 +197,7 @@ def test_the_toml_reader_accepts_a_utf8_bom_and_settings_set_edits_such_a_file(c
     plain.write_bytes('﻿name = "tool"\n'.encode("utf-8"))
     path = cli_world.user / ".gupkg" / "settings.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes("﻿schema = 4\n[logs]\nkeep_days = 10\n".encode("utf-8"))
+    path.write_bytes("﻿schema = 5\n[logs]\nkeep_days = 10\n".encode("utf-8"))
 
     result = cli_world.cli("settings", "set", "logs.keep_runs", "20")
 
@@ -336,7 +336,8 @@ def test_pkg_check_install_installs_into_a_throwaway_root_and_changes_nothing_re
 
 
 def test_pkg_check_install_reports_a_missing_checksum_and_refuses_elevation(cli_world: CliWorld, tmp_path: Path) -> None:
-    """A version with no hash fails its sandboxed install (exit 3, checksum-missing); an elevated run does not run package code."""
+    """A version with no hash fails its sandboxed install (exit 3, checksum-missing) whatever checksum.missing says, so its author
+    sees it; ``--skip-checksum`` lets it through; an elevated run does not run package code."""
     # Arrange: a version folder whose artifact has no checksum.
     url, _ = cli_world.serve("mine", "1.0")
     folder = tmp_path / "authoring" / "mine" / "1.0"
@@ -529,8 +530,8 @@ def test_self_status_reports_an_interpreter_that_is_not_the_bundled_one(cli_worl
     assert any("isolated bundled Python" in problem for problem in document["problems"])
 
 
-def test_self_repair_check_updates_and_update_are_the_lifecycle_on_the_package_gupkg(cli_elevated_world: CliWorld) -> None:
-    """In the root where this gupkg is installed, `self repair` restores a deleted shim and the other two check and activate."""
+def test_self_repair_and_update_are_the_lifecycle_on_the_package_gupkg(cli_elevated_world: CliWorld) -> None:
+    """In the root where this gupkg is installed, `self repair` restores a deleted shim, `self update --check-only` reports and `self update` switches."""
     # Arrange: an installed gupkg with a deleted shim and a newer version at the vendor.
     cli_elevated_world.tracker("gupkg", mode="system")
     cli_elevated_world.announce("gupkg", "1.0.0")
@@ -540,15 +541,15 @@ def test_self_repair_check_updates_and_update_are_the_lifecycle_on_the_package_g
     shim.unlink()
     cli_elevated_world.announce("gupkg", "1.1.0")
 
-    # Act: repair, check for updates and update gupkg through ``self``.
+    # Act: repair, look for an update and update gupkg through ``self``.
     repaired = cli_elevated_world.cli("self", "repair")
     shim_after_repair = shim.is_file()
-    checked = cli_elevated_world.cli("self", "check-updates", "--json")
+    checked = cli_elevated_world.cli("self", "update", "--check-only", "--json")
     updated = cli_elevated_world.cli("self", "update", "--json")
 
     # Assert: the shim is back and the update is the current version.
     assert repaired.code == 0 and shim_after_repair, repaired.err
-    assert checked.document()["results"][0]["status"] == "new-version"
+    assert checked.document()["results"][0]["status"] == "update-available"
     assert updated.document()["results"][0]["status"] == "updated"
     assert Path(os.path.realpath(cli_elevated_world.system_root / "gupkg" / "current")).name == "1.1.0"
     assert json.loads(updated.out)["command"] == "update"

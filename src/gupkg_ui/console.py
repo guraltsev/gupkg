@@ -1,9 +1,9 @@
 """Show a batch on the console and ask its questions there: the output side of the non-interactive commands of the UI programs.
 
-``gupkg-manager check-updates --all``, ``update --all`` and ``check`` (and the text printed after a UI program closes) write to a normal console.
+The commands of ``gupkg-manager`` (``update``, ``verify``, ``repair`` ...; and the text printed after a UI program closes) write to a normal console.
 This module provides the ``Sink`` that prints a batch's lines (in colour on a terminal, as plain text when output is redirected or ``NO_COLOR``
-is set), the yes-or-no prompts for a plan and for a missing checksum, and the combined ``--json`` document of a batch, which has the shape of
-the CLI's own result document (``"api": 2``) so a schedule parses both the same way.
+is set), the yes-or-no prompts for a batch and for a download nothing vouches for, and the combined ``--json`` document of a batch, which has the shape of
+the CLI's own result document (``"api": 3``) so a schedule parses both the same way.
 
 Usage and API
 -------------
@@ -28,7 +28,7 @@ from rich.text import Text
 
 from gupkg.report.events import API_VERSION
 
-from .plans import PlannedTarget
+from .interaction import MissingChecksum
 from .render import literal, summarize_entries
 from .session import BatchOutcome
 
@@ -138,7 +138,7 @@ def console_confirm(stdin: TextIO, stream: TextIO):
 
 
 def console_ask_checksum(stdin: TextIO, stream: TextIO):
-    """Return the callback that asks, per package, whether to install it once without a checksum (the default is no).
+    """Return the callback that asks, per package, whether to install it once unverified (the default is no).
 
     Parameters
     ----------
@@ -150,17 +150,16 @@ def console_ask_checksum(stdin: TextIO, stream: TextIO):
     Returns
     -------
     callable
-        ``ask(item)``, which answers whether the package may be installed once without a checksum.
+        ``ask(item)``, which answers whether the package may be installed once unverified.
     """
-    def _ask(item: PlannedTarget) -> bool:
-        """Show the package, version, URL and where the URL came from, then return whether the unchecked install was approved."""
-        # Say exactly what is about to be installed unchecked, from where, before asking.
-        checksum = item.checksum
+    def _ask(item: MissingChecksum) -> bool:
+        """Show the package, version and URL, then return whether the unverified install was approved."""
+        # Say exactly what is about to be installed unverified, from where, before asking.
         stream.write(
-            f"{literal(item.package or item.target, limit=80)} {literal(item.version or '?', limit=40)} has no checksum.\n"
-            f"  url: {literal(checksum.url if checksum else '?')}\n  from: {literal(checksum.url_from if checksum else '?')}\n"
+            f"{literal(item.package, limit=80)} {literal(item.version or '?', limit=40)}: nothing vouches for its download (no SHA-256).\n"
+            f"  url: {literal(item.url)}\n"
         )
-        return _answer("Install it once without checking its checksum?", stdin, stream)
+        return _answer("Install it once unverified?", stdin, stream)
     return _ask
 
 
@@ -170,7 +169,7 @@ def outcome_document(command: str, outcome: BatchOutcome) -> dict[str, Any]:
     Parameters
     ----------
     command : str
-        The command of the batch (``update``, ``check-updates``, ``check``).
+        The command of the batch (``update``, ``verify``, ``repair`` ...).
     outcome : BatchOutcome
         The combined outcome.
 

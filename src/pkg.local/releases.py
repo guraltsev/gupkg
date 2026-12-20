@@ -15,7 +15,7 @@ Implementation Approach
 -----------------------
 Rows are matched line by line with one expression, so a row that does not parse is ignored rather than guessed at. Ordering is
 numeric with trailing zeros removed, so ``1.0`` and ``1.0.0`` are one version. The module has no ``track`` function, so
-``check-updates`` copies it into every new version directory, where the populate script imports it.
+``update`` copies it into every new version directory, where the populate script imports it.
 """
 
 from __future__ import annotations

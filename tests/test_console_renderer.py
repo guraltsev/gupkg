@@ -314,7 +314,7 @@ def test_the_text_log_is_cleaned_like_the_console_while_the_json_log_keeps_the_o
 
     # Arrange and act: run a session that emits a step with an escape sequence.
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[], fallback_base=tmp_path,
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[], fallback_base=tmp_path,
     )
     with session:
         from gupkg.report.events import emit

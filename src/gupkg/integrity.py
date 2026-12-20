@@ -18,7 +18,7 @@ Implementation Approach
 -----------------------
 Every file below the tree is hashed and compared with the manifest's ``gupkg/`` entries. The rest of a
 version directory (``pkg.toml``, ``pkg.local``, the launchers) belongs to the package and is not covered:
-``check-updates`` writes those files itself, so they need not be byte-identical to the ZIP's. ``__pycache__``
+``update`` writes those files itself, so they need not be byte-identical to the ZIP's. ``__pycache__``
 is not exempt: the release ships no bytecode and installed Python runs with ``-B``, so any ``.pyc`` is
 reported as extra (a planted one would otherwise run in the elevated trust path).
 """

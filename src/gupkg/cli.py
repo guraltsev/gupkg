@@ -1,8 +1,8 @@
 """Run the public ``gupkg`` command line: one grammar, one machine interface and the pass-through commands to the separate programs.
 
 Every command takes explicit targets (names or paths, design section 10.1) and options after the command. The lifecycle
-commands (``check-updates``, ``install``, ``update``, ``switch``, ``uninstall``, ``check``, ``cleanup``, ``link`` and the
-``self`` aliases) call ``gupkg.engine.lifecycle``; ``list``, ``info``, ``search``, ``logs`` and ``shell`` query the catalog;
+commands (``install``, ``update``, ``switch``, ``uninstall``, ``verify``, ``cleanup``, ``link`` and the ``self`` aliases)
+call ``gupkg.engine.lifecycle``; ``list``, ``info``, ``search``, ``logs`` and ``shell`` query the catalog;
 ``registry``, ``settings`` and ``pkg`` work on registries, settings files and package definitions; ``tui`` and ``manager``
 start the separate programs of the same gupkg tree and pass their exit code through. The command line has no
 interactive screen and no ``--all`` (decisions D11, D12): batches and interactive use belong to ``gupkg-manager``.
@@ -11,7 +11,7 @@ Usage and API
 -------------
 Call ``main(argv)`` from the console script or ``python -m gupkg``; it returns the exit code: 0 success, 2 user or
 configuration error, 3 the operation failed, 4 internal error, 5 declined or input needed, 6 the package needs a newer gupkg.
-``--json`` prints one result document on standard output (``"api": 2``) and sends human output to standard error;
+``--json`` prints one result document on standard output (``"api": 3``) and sends human output to standard error;
 ``--plan`` plans without changing anything; ``--events-file NAME`` writes the event stream as JSON lines into the log
 directories; ``--no-input`` never asks (a needed answer is exit code 5); ``--yes`` answers the consequential questions.
 
@@ -40,7 +40,6 @@ from .catalog.catalog import Catalog, CatalogError, ListFilter, parse_selector
 from .catalog.local import canonical_path
 from .catalog.registry import cache_state, registry_cache_dir, sync_registry
 from .engine import lifecycle
-from .engine.checkupdates import asked_sources
 from .engine.context import Engine, stop_marker
 from .engine.errors import describe
 from .engine.receipts import read_receipt, receipt_checksum
@@ -70,7 +69,20 @@ from .viewdata import info_document, list_row, list_views, package_data, registr
 PASS_THROUGH = {"tui": "gupkg-tui.cmd", "manager": "gupkg-manager.cmd"}
 
 # The lifecycle commands, which run through ``gupkg.engine.lifecycle`` inside one session.
-_ENGINE_COMMANDS = ("check-updates", "install", "update", "switch", "uninstall", "check", "cleanup", "link")
+_ENGINE_COMMANDS = ("install", "update", "switch", "uninstall", "verify", "cleanup", "link")
+
+# Spellings that issue 038 removed, with the words that name their replacement: each is a usage error that prints it.
+_REMOVED_COMMANDS = {
+    "check-updates": "`gupkg check-updates` was removed: `gupkg update NAME --download-only` prepares the vendor's newest "
+                     "version, `gupkg update NAME --check-only` only reports it, and `gupkg update NAME` also switches to it",
+    "check": "`gupkg check` was renamed: use `gupkg verify [NAME] [--fix]`",
+}
+_REMOVED_OPTIONS = {
+    "--check-registry": "--check-registry was removed: `gupkg update` always asks the vendor with the registry's recipe",
+    "--check-upstream": "--check-upstream was removed: `gupkg update` always asks the vendor with the registry's recipe",
+    "--no-download": "--no-download was removed: `gupkg update NAME --check-only` reports without writing, "
+                     "`--download-only` prepares without switching",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -143,12 +155,15 @@ def main(
     if passed is not None:
         return _forward(passed[0], passed[1], passed[2], machine, where)
 
+    # A removed spelling is a usage error that names its replacement, never an alias (issue 038 Q2).
+    removed = _removed_spelling(tokens)
+    if removed is not None:
+        return _usage_error(tokens, removed)
+
     # Parse once; a usage error is exit code 2, with a JSON document when the caller asked for one.
     parser = _build_parser()
     try:
         args = parser.parse_args(_normalise(tokens))
-        if getattr(args, "check_registry", None) is False and getattr(args, "check_upstream", None) is False:
-            parser.error("--check-registry=false and --check-upstream=false leave nothing to check")
     except UsageError as error:
         return _usage_error(tokens, str(error))
     except SystemExit as stop:
@@ -158,6 +173,31 @@ def main(
         parser.print_help(sys.stderr)
         return EXIT_USER
     return _run(args, tokens, machine, environment, where)
+
+
+def _removed_spelling(tokens: Sequence[str]) -> str | None:
+    """Return the message for a command or option that issue 038 removed, or ``None`` when the command line has none.
+
+    The command word (also after ``self``) and every option before a bare ``--`` are looked at; a target is never one.
+    """
+    # The command word decides first: ``check-updates`` and ``check`` (also ``self check-updates``).
+    word = _command_word(tokens)
+    if word in _REMOVED_COMMANDS:
+        return _REMOVED_COMMANDS[word]
+    if word == "self":
+        rest = list(tokens[list(tokens).index("self") + 1:])
+        following = next((token for token in rest if not token.startswith("-")), None)
+        if following == "check-updates":
+            return "`gupkg self check-updates` was removed: use `gupkg self update --download-only` or `--check-only`"
+
+    # Then the options; ``--name=value`` counts as its name.
+    for token in tokens:
+        if token == "--":
+            break
+        name = token.split("=", 1)[0]
+        if name in _REMOVED_OPTIONS:
+            return _REMOVED_OPTIONS[name]
+    return None
 
 
 def _configure_streams() -> None:
@@ -345,6 +385,14 @@ def _start_menu_subfolder(text: str) -> str:
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def _at_terminal() -> bool:
+    """Return whether a person can answer on this process's console: standard input is a terminal."""
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (OSError, ValueError):
+        return False
+
+
 def _ask(question: str) -> bool:
     """Ask a yes-or-no question on the terminal (the question itself was already shown as a prompt event); no answer is no."""
     sys.stderr.write("[y/N] ")
@@ -359,7 +407,7 @@ def _ask(question: str) -> bool:
 
 
 def _engine_command(run: _Run) -> int:
-    """Run ``check-updates``, ``install``, ``update``, ``switch``, ``uninstall``, ``check``, ``cleanup`` or ``link``."""
+    """Run ``install``, ``update``, ``switch``, ``uninstall``, ``verify``, ``cleanup`` or ``link``."""
     args, command = run.args, run.args.command
     return _lifecycle(run, command, _targets(run), _requests(args, command), sweep=_is_sweep(args))
 
@@ -404,7 +452,8 @@ def _execute(
     args = run.args
 
     # Consequential: a plan with several targets is confirmed once (decision D25); --yes answers, --no-input is exit code 5.
-    changes = command != "check" or getattr(args, "fix", False)
+    # A verify without --fix and an update --check-only change nothing, so they ask nothing.
+    changes = not (command == "verify" and not getattr(args, "fix", False)) and not getattr(args, "check_only", False)
     if changes and len(targets) > 1 and not args.yes:
         question = f"{command} {len(targets)} packages ({', '.join(targets[:5])}{', ...' if len(targets) > 5 else ''})?"
         if args.no_input:
@@ -413,8 +462,9 @@ def _execute(
         if not _ask(question):
             return _declined(command, "Declined. Nothing was changed.")
 
-    # A registry that is asked for updates is synchronised first, so the answer is not an old one.
-    if command == "check-updates" and asked_sources(args.check_registry, args.check_upstream, run.scope.settings["check_updates.sources"]).registry:
+    # update and install read recipes and pins from the registry: it is synchronised once per run, so they are not old ones.
+    # A call that names only folders reads no registry entry.
+    if command in ("update", "install") and any(parse_selector(item).kind != "path" for item in targets):
         _refresh_registries(run)
 
     # Run the batch and build the machine document; a root-wide cleanup also prunes the root's logs and registry trees.
@@ -447,15 +497,12 @@ def _declined(command: str, message: str) -> tuple[int, dict[str, Any], str]:
 def _requests(args: argparse.Namespace, command: str) -> Callable[[str], Request]:
     """Return the function that turns one target into the ``Request`` of *command* from the parsed options."""
     # One request shape per command, each carrying only the options that command has.
-    if command == "check-updates":
-        return lambda target: Request(
-            "check-updates", target, no_download=args.no_download, check_registry=args.check_registry,
-            check_upstream=args.check_upstream, check_only=args.check_only,
-        )
     if command == "install":
         return lambda target: Request("install", target, refresh=args.refresh, overwrite=args.overwrite)
     if command == "update":
-        return lambda target: Request("update", target, overwrite=args.overwrite)
+        return lambda target: Request(
+            "update", target, overwrite=args.overwrite, check_only=args.check_only, download_only=args.download_only,
+        )
     if command == "switch":
         return lambda target: Request("switch", target, version=args.version, overwrite=args.overwrite)
     # Commands that remove or tidy up.
@@ -463,18 +510,18 @@ def _requests(args: argparse.Namespace, command: str) -> Callable[[str], Request
         return lambda target: Request("uninstall", target, purge=args.purge)
     if command == "cleanup":
         return lambda target: Request("cleanup", target, keep=args.keep, bundled=args.bundled, sweep=not args.targets)
-    if command == "check":
-        return lambda target: Request("check", target, fix=args.fix)
+    if command == "verify":
+        return lambda target: Request("verify", target, fix=args.fix)
     if command == "repair":
         return lambda target: Request("repair", target, overwrite=args.overwrite)
     return lambda target: Request("link", target, link_to=args.entry, unlink=args.unlink)
 
 
 def _targets(run: _Run) -> list[str]:
-    """Return the targets of the call; ``check`` and ``cleanup`` without targets act on every package of the run's root."""
+    """Return the targets of the call; ``verify`` and ``cleanup`` without targets act on every package of the run's root."""
     args = run.args
     named = list(getattr(args, "targets", None) or ([args.target] if getattr(args, "target", None) else []))
-    if named or args.command not in ("check", "cleanup"):
+    if named or args.command not in ("verify", "cleanup"):
         return named
     return [view.name for view in _catalog(run).list(ListFilter()).views]
 
@@ -563,6 +610,7 @@ def _engine(run: _Run, session: RunSession, stop_path: Path | None) -> Engine:
     # The engine gets the machine, the answers to questions (--yes, --no-input) and the cancel hook.
     return Engine(
         system=run.system, env=run.env, scope=run.scope, confirm=_ask, yes=bool(args.yes), no_input=bool(args.no_input),
+        terminal=_at_terminal(),
         allow_downgrade=bool(getattr(args, "allow_downgrade", False)),
         allow_other_broken_versions=bool(getattr(args, "allow_other_broken_versions", False)),
         cancel=stop_marker(stop_path) if stop_path is not None else (lambda: False), log_path=_log_path,
@@ -999,8 +1047,10 @@ def _sandbox_install(run: _Run, version_dir: Path) -> dict[str, Any]:
     with run.system.scratch_directory("gupkg-pkgcheck-") as scratch:
         scratch = Path(scratch)
         roots = {name: scratch / name for name in ("system", "user")}
+        # A download with no hash is refused here whatever the author's own setting says, so the check shows it
+        # (``--skip-checksum`` still lets it through).
         text = (
-            'schema = 4\nregistry = []\n'
+            'schema = 5\nregistry = []\n[checksum]\nmissing = "refuse"\n'
             f"[roots]\nsystem = '{roots['system']}'\nuser = '{roots['user']}'\n"
             f"[integration]\nbin = '{scratch / 'bin'}'\nstart_menu = '{scratch / 'menu'}'\n"
         )
@@ -1106,7 +1156,7 @@ def _pkg_bundle(run: _Run) -> int:
 
 
 def _cmd_self(run: _Run) -> int:
-    """Run ``self status|repair|check-updates|update``; the last three are the lifecycle commands applied to ``gupkg``."""
+    """Run ``self status|repair|update``; the last two are the lifecycle commands applied to ``gupkg``."""
     args = run.args
     action = args.self_command
 
@@ -1128,7 +1178,7 @@ def _cmd_self(run: _Run) -> int:
         return EXIT_OK if status.ok else EXIT_FAILED
 
     # The aliases are exactly the lifecycle commands on the package ``gupkg``, in the scope of this run.
-    command = {"repair": "repair", "check-updates": "check-updates", "update": "update"}[action]
+    command = {"repair": "repair", "update": "update"}[action]
     root, scope = run.location.root, run.scope
 
     # Refuse when this gupkg is installed in a different root than the run's: the alias would look for it in the wrong place.
@@ -1253,41 +1303,22 @@ class _Parser(argparse.ArgumentParser):
 def _normalise(tokens: Sequence[str]) -> list[str]:
     """Spell a bare ``--skip-checksum`` as ``--skip-checksum=`` so that it never takes the next word (a target) as its reason.
 
-    A bare ``--overwrite`` becomes ``--overwrite=`` the same way, so that its usage error names the valid kinds. A bare
-    ``--check-registry`` or ``--check-upstream`` means ``=true`` and never takes a target as its value; only a following
-    ``true`` or ``false`` is its value.
+    A bare ``--overwrite`` becomes ``--overwrite=`` the same way, so that its usage error names the valid kinds.
     """
     spelled = {"--skip-checksum": "--skip-checksum=", "--overwrite": "--overwrite="}
-    switches = {"--check-registry": "--check-registry=true", "--check-upstream": "--check-upstream=true"}
-    result = []
-    for token, following in zip(tokens, [*tokens[1:], ""]):
-        valued = following.casefold() in ("true", "false")
-        result.append(spelled.get(token, token) if valued else {**spelled, **switches}.get(token, token))
-    return result
+    return [spelled.get(token, token) for token in tokens]
 
 
-def _switch(text: str) -> bool:
-    """Read the value of a ``--check-registry=`` or ``--check-upstream=`` option; anything but true or false is a usage error."""
-    value = {"true": True, "false": False}.get(text.casefold())
-    if value is None:
-        raise argparse.ArgumentTypeError(f"expected true or false, not {text!r}")
-    return value
-
-
-def _check_options(parser: argparse.ArgumentParser) -> None:
-    """Add the options of ``check-updates``; of ``--check-registry`` and ``--check-upstream`` the last one given counts."""
-    parser.add_argument("--no-download", action="store_true", help="write the version directory only; download nothing")
-    parser.add_argument("--check-only", action="store_true", help="report what the sources offer; write no version directory")
-    parser.add_argument(
-        "--check-registry", type=_switch, default=None, metavar="true|false",
-        help="ask the followed registry, synchronised first (default: the setting check_updates.sources, which is registry "
-             "unless the root says otherwise; a bare --check-registry means true)",
+def _update_options(parser: argparse.ArgumentParser) -> None:
+    """Add ``--check-only`` and ``--download-only``, the two ways an ``update`` stops early (one at most)."""
+    stops = parser.add_mutually_exclusive_group()
+    stops.add_argument(
+        "--check-only", action="store_true",
+        help="ask the vendor and report what is newer (status update-available or up-to-date); write nothing",
     )
-    parser.add_argument(
-        "--check-upstream", type=_switch, default=None, metavar="true|false",
-        help="run the tracker (default: the setting check_updates.sources, and always when the registry pins nothing; a bare "
-             "--check-upstream means true); if both "
-             "sources offer different versions you are asked, and --no-input or --yes takes the registry's",
+    stops.add_argument(
+        "--download-only", action="store_true",
+        help="ask the vendor, download, verify and prepare the newer version; switch nothing (`gupkg update NAME` later switches)",
     )
 
 
@@ -1319,8 +1350,8 @@ def _options(
     if skip:
         parser.add_argument(
             "--skip-checksum", nargs="?", const="", default=None, metavar="REASON",
-            help="install a download that has no SHA-256 (https:// URLs only); the manager relays --skip-checksum=setting "
-                 "or =user-approved",
+            help="install a download whose version has no known SHA-256 this once, whatever the setting checksum.missing says "
+                 "(https:// URLs only); the manager relays --skip-checksum=user-approved",
         )
     # ``--events-file`` is offered only where the command writes an event stream.
     if events:
@@ -1333,16 +1364,16 @@ def _options(
 # The command overview shown at the end of ``gupkg --help``.
 HELP_EPILOG = """\
 commands, in the order of a task:
-  check-updates  find new versions and prepare them (activates nothing)
   install        install or repair a package
-  update         activate the newest known version
+  update         ask the vendor for the newest version, download, verify and switch to it
+                 (--check-only reports, --download-only prepares without switching)
   list           show the packages and their status
   info           show everything known about a package
 
 maintenance:
   switch         activate another local version (rollback)
   uninstall      remove the integration (--purge deletes the package too)
-  check          health check: drift, App fingerprint, registry fingerprint (--fix repairs)
+  verify         health check: drift, App fingerprint, registry fingerprint (--fix repairs)
   cleanup        remove old Apps, receipts, work folders and logs
   link           follow another registry entry, or none
   logs           list, print or open the logs of a package
@@ -1355,7 +1386,7 @@ authoring:
   pkg            new | adopt | check | pin | launchers | bundle | export
 
 gupkg itself:
-  self           status | repair | check-updates | update
+  self           status | repair | update
 
 separate programs of this gupkg:
   tui            gupkg tui PATH starts gupkg-tui
@@ -1395,14 +1426,7 @@ def _build_parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name, description=text, epilog=f"example:\n  {example}", **options)
         return command
 
-    # The lifecycle commands, in the order of a task.
-    sub = _add("check-updates", "Ask the registry (and upstream, with --check-upstream) for new versions and write (and by default populate) them.",
-              "gupkg check-updates firefox --check-upstream --no-download")
-    sub.add_argument("targets", nargs="+", metavar="TARGET")
-    _check_options(sub)
-    _options(sub, mutating=True, plan=True, skip=True, events=True)
-
-    # Install and update share the questions about the package's other versions.
+    # The lifecycle commands, in the order of a task. Install and update share the questions about the package's other versions.
     sub = _add("install", "Install (or repair) packages: download App if missing, then create shortcuts, PATH entries and shims.",
               "gupkg install firefox")
     sub.add_argument("targets", nargs="+", metavar="TARGET")
@@ -1411,10 +1435,16 @@ def _build_parser() -> argparse.ArgumentParser:
     _overwrite_option(sub)
     _options(sub, mutating=True, plan=True, skip=True, events=True)
 
-    # Update activates already-known versions and never runs a tracker.
-    sub = _add("update", "Activate the newest known version of each installed package; never runs a tracker.",
-              "gupkg update firefox")
+    # Update asks the vendor (with the registry's recipe), downloads, verifies and switches; NAME@VERSION switches to a local one.
+    sub = _add(
+        "update",
+        "Ask each package's vendor for its newest version, with the registry's recipe (or the package's own copy of it), "
+        "download and verify it, and switch to it. The old version stays; `gupkg switch` goes back. NAME@VERSION switches "
+        "to that local version without asking the vendor.",
+        "gupkg update firefox --check-only",
+    )
     sub.add_argument("targets", nargs="+", metavar="TARGET")
+    _update_options(sub)
     _version_questions(sub)
     _overwrite_option(sub)
     _options(sub, mutating=True, plan=True, skip=True, events=True)
@@ -1434,10 +1464,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--purge", action="store_true", help="also delete the package folder, including its data")
     _options(sub, mutating=True, plan=True, events=True)
 
-    # Check is the health check; ``--fix`` is its only change.
-    sub = _add("check", "Health check: drift, App and registry fingerprints, unverified installs. Changes nothing without --fix.",
-              "gupkg check firefox --fix")
-    sub.add_argument("targets", nargs="*", metavar="TARGET", help="packages to check (default: every package)")
+    # Verify is the health check; ``--fix`` is its only change.
+    sub = _add("verify", "Health check: drift, App and registry fingerprints, unverified installs. Changes nothing without --fix.",
+              "gupkg verify firefox --fix")
+    sub.add_argument("targets", nargs="*", metavar="TARGET", help="packages to verify (default: every package)")
     sub.add_argument("--fix", action="store_true", help="re-apply the integration and rebuild a missing App")
     _options(sub, mutating=True, events=True)
 
@@ -1584,25 +1614,21 @@ def _build_parser() -> argparse.ArgumentParser:
     _options(leaf)
 
     # The ``self`` aliases for gupkg's own maintenance.
-    sub = _add("self", "Check and maintain gupkg itself; check-updates and update are `gupkg check-updates gupkg` and `gupkg update gupkg`.",
+    sub = _add("self", "Check and maintain gupkg itself; repair and update are `gupkg install gupkg` and `gupkg update gupkg`.",
               "gupkg self status")
     actions = sub.add_subparsers(dest="self_command", required=True, metavar="<action>", parser_class=_Parser)
     # Status reports the interpreter and the manifest check.
     leaf = actions.add_parser("status", help="report the interpreter and the MANIFEST.sha256 check", description="Report the interpreter and the MANIFEST.sha256 check.", epilog="example:\n  gupkg self status")
     _options(leaf)
-    # Repair, check-updates and update are the lifecycle commands on the package ``gupkg``.
-    for name, text in (("repair", "re-apply gupkg's own integration"), ("check-updates", "look for a new gupkg release"),
-                       ("update", "activate the newest known gupkg")):
+    # Repair and update are the lifecycle commands on the package ``gupkg``; update takes its two ways to stop early.
+    for name, text in (("repair", "re-apply gupkg's own integration"),
+                       ("update", "look for a new gupkg release, download, verify and switch to it")):
         leaf = actions.add_parser(name, help=text, description=text.capitalize() + ".", epilog=f"example:\n  gupkg self {name}")
-        if name == "check-updates":
-            _check_options(leaf)
-        if name != "check-updates":
-            _overwrite_option(leaf)
-        # Only ``check-updates`` takes its own options; the others take ``--overwrite``.
+        if name == "update":
+            _update_options(leaf)
+        _overwrite_option(leaf)
         _options(leaf, mutating=True, plan=True, skip=name != "repair", events=True)
-        if name != "check-updates":
-            leaf.set_defaults(no_download=False)
-        leaf.set_defaults(targets=None)
+        leaf.set_defaults(targets=None, check_only=False, download_only=False)
 
     # The separate programs appear in the help and are started before argparse sees their arguments.
     for word, program in PASS_THROUGH.items():

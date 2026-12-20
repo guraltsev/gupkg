@@ -1,7 +1,9 @@
-"""Cover the lifecycle of one package end to end on a ``FakeSystem``: install, repair, check-updates, update, switch, uninstall, cleanup.
+"""Cover the lifecycle of one package end to end on a ``FakeSystem``: install, repair, update, switch, uninstall, cleanup.
 
 Behaviour covered: the resulting machine state of every operation (``current``, ``App``, shortcuts, shims, environment values,
-``PATH``, receipt, install record), that install never runs a tracker, that nothing runs ``cleanup`` unless asked, that a
+``PATH``, receipt, install record), that install never runs a tracker while update asks the vendor (``--download-only``
+prepares without switching; a package without a tracker updates to its newer local versions; a tracker that fails falls back
+to the registry's newer pin), that nothing runs ``cleanup`` unless asked, that a
 version which drops a shortcut and a shim removes both on update, that a failed population leaves the previous version
 active and the machine unchanged, and that only the URLs written in ``pkg.toml`` are fetched.
 
@@ -122,8 +124,11 @@ def test_install_again_is_a_repair_that_downloads_nothing(world: World) -> None:
     assert launchers(world) == ["tool.exe"]
 
 
-def test_check_updates_prepares_a_version_and_activates_nothing(world: World) -> None:
-    """check-updates writes the version directory, downloads and populates it, and leaves `current` and integration unchanged."""
+def test_a_download_only_update_asks_the_vendor_and_activates_nothing(world: World) -> None:
+    """update --download-only writes, downloads and verifies the vendor's newer version; current and integration stay unchanged.
+
+    The plain update that follows switches to that prepared version without downloading it again.
+    """
     # Arrange: an installed package with a tracker, and a snapshot of the machine.
     world.publish("tool", "1.0.0", tables=FULL)
     world.tracker("tool", tables=FULL)
@@ -131,36 +136,27 @@ def test_check_updates_prepares_a_version_and_activates_nothing(world: World) ->
     shortcuts, env, path = dict(world.fake.shortcuts()), dict(world.fake.env_values(Mode.USER)), user_path(world)
     world.announce("tool", "1.1.0")
 
-    # Act: check for updates.
-    result = world.one("check-updates", "tool")
+    # Act: prepare the vendor's version only.
+    result = world.one("update", "tool", download_only=True)
 
     # Assert: the new version is prepared, nothing is activated and the machine is unchanged.
     package = world.user / "tool"
-    assert result.ok and result.status == "new-version" and result.version == "1.1.0"
+    assert result.ok and result.status == "prepared" and result.version == "1.1.0"
     assert (package / "1.1.0" / "pkg.toml").is_file() and (package / "1.1.0" / "App" / "app.exe").is_file()
     assert current_version(package) == "1.0.0"
     assert (dict(world.fake.shortcuts()), dict(world.fake.env_values(Mode.USER)), user_path(world)) == (shortcuts, env, path)
     assert read_receipt(package, "1.1.0").data["checksum"]["decision"] == "verified"
 
-
-def test_update_activates_a_prepared_version_without_downloading(world: World) -> None:
-    """A version that check-updates populated is activated by update with an empty fetch log."""
-    world.publish("tool", "1.0.0", tables=FULL)
-    world.tracker("tool", tables=FULL)
-    world.one("install", "tool")
-    world.announce("tool", "1.1.0")
-    world.one("check-updates", "tool")
+    # Act again: a plain update switches to the prepared version and downloads nothing.
     world.fake.fetch_log.clear()
+    updated = world.one("update", "tool")
 
-    result = world.one("update", "tool")
-
-    assert result.ok and result.status == "updated" and (result.version, result.previous) == ("1.1.0", "1.0.0")
-    assert world.fake.fetch_log == [] and current_version(world.user / "tool") == "1.1.0"
-    assert "run" not in read_receipt(world.user / "tool", "1.1.0").data
+    assert updated.ok and updated.status == "updated" and (updated.version, updated.previous) == ("1.1.0", "1.0.0")
+    assert f"{BASE_URL}/tool-1.1.0.zip" not in world.fake.fetch_log and current_version(package) == "1.1.0"
 
 
-def test_check_updates_without_download_then_update_populates_and_activates(world: World) -> None:
-    """check-updates --no-download writes only pkg.toml; update then downloads, populates and activates."""
+def test_update_asks_the_vendor_downloads_verifies_and_switches_in_one_call(world: World) -> None:
+    """A plain update finds the vendor's newer version, downloads it once, verifies it and activates it with its effects."""
     # Arrange: an installed package with a tracker and a newer version at the vendor.
     world.publish("tool", "1.0.0", tables=FULL)
     world.tracker("tool", tables=FULL)
@@ -168,22 +164,22 @@ def test_check_updates_without_download_then_update_populates_and_activates(worl
     world.announce("tool", "1.1.0")
     world.fake.fetch_log.clear()
 
-    # Act: check for updates without downloading.
-    checked = world.one("check-updates", "tool", no_download=True)
-
-    # Assert: only ``pkg.toml`` was written and nothing was downloaded.
-    package = world.user / "tool"
-    assert checked.ok and checked.status == "new-version"
-    assert not (package / "1.1.0" / "App").exists() and f"{BASE_URL}/tool-1.1.0.zip" not in world.fake.fetch_log
-    # Update then downloads, populates and activates the version.
+    # Act: update the package.
     updated = world.one("update", "tool")
-    assert updated.ok and current_version(package) == "1.1.0" and (package / "1.1.0" / "App" / "app.exe").is_file()
+
+    # Assert: the vendor's version was downloaded once, verified and activated.
+    package = world.user / "tool"
+    assert updated.ok and updated.status == "updated" and (updated.version, updated.previous) == ("1.1.0", "1.0.0")
+    assert current_version(package) == "1.1.0" and (package / "1.0.0" / "App").is_dir()
     assert world.fake.fetch_log.count(f"{BASE_URL}/tool-1.1.0.zip") == 1
+    assert read_receipt(package, "1.1.0").data["checksum"]["decision"] == "verified"
+    assert world.fake.env_values(Mode.USER)["TOOL_HOME"].value == str(package / "current" / "App")
 
 
-def test_update_via_the_registry_copies_in_the_newest_pinned_version(world: World) -> None:
-    """A newer pinned version of the followed registry is copied into the package root and activated."""
+def test_update_falls_back_to_the_registrys_newer_pin_when_the_vendor_cannot_be_asked(world: World) -> None:
+    """When the tracker fails, a newer version pinned by the followed registry is copied in and activated, with a warning naming the failure."""
     world.publish("tool", "1.0.0", tables=FULL)
+    world.tracker("tool", tables=FULL)
     world.one("install", "tool")
     world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "registry 1.2.0"}}, "tables": FULL}})
 
@@ -191,8 +187,9 @@ def test_update_via_the_registry_copies_in_the_newest_pinned_version(world: Worl
 
     package = world.user / "tool"
     assert result.ok and result.version == "1.2.0" and (package / "1.2.0" / "pkg.toml").is_file()
+    assert any("the vendor could not be asked" in warning and "tool-latest.json" in warning for warning in result.warnings)
     assert (package / "current" / "App" / "app.exe").read_text() == "registry 1.2.0"
-    assert read_receipt(package, "1.2.0").data["origin"]["kind"] == "registry"
+    assert result.details["look"]["source"] == "registry" and current_version(package) == "1.2.0"
 
 
 def test_switch_back_activates_the_older_version_and_its_effects(world: World) -> None:
@@ -364,18 +361,14 @@ def test_the_download_script_fetches_only_the_urls_written_in_pkg_toml(world: Wo
     assert folder.is_dir()
 
 
-def test_install_and_update_make_no_tracker_request(world: World) -> None:
-    """A package with only a _check_updates tracker makes no tracker request on install and update: the fetch log stays empty."""
+def test_install_never_asks_the_vendor(world: World) -> None:
+    """A package with only a _check_updates tracker is not installed by install, which makes no request and names `update --download-only`."""
     world.tracker("tool")
     world.fake.fetch_log.clear()
 
     refused = world.one("install", "tool")
 
-    assert not refused.ok and "check-updates" in refused.error["message"] and world.fake.fetch_log == []
-    world.publish("tool", "1.0.0", tables=ENV_ONLY)
-    world.one("install", "tool")
-    world.fake.fetch_log.clear()
-    assert world.one("update", "tool").status == "up-to-date" and world.fake.fetch_log == []
+    assert not refused.ok and "gupkg update tool --download-only" in refused.error["message"] and world.fake.fetch_log == []
 
 
 def test_a_failed_population_leaves_the_previous_version_and_the_machine_unchanged(world: World) -> None:
@@ -405,8 +398,11 @@ def test_a_failed_population_leaves_the_previous_version_and_the_machine_unchang
 
 
 def test_a_download_only_update_prepares_the_version_and_changes_no_integration(world: World) -> None:
-    """update --download-only populates the newest known version and stops: current, effects and install record are as before."""
-    # Arrange: an installed package and a newer version.
+    """Without a recipe, update --download-only populates the newest local version and stops; a plain update then switches to it.
+
+    Current, effects and install record are unchanged by the first call; the switch downloads nothing again.
+    """
+    # Arrange: an installed package with no tracker and a newer local version.
     world.publish("tool", "1.0.0", tables=FULL)
     world.one("install", "tool")
     world.publish("tool", "1.1.0", tables=ENV_ONLY)
@@ -421,8 +417,9 @@ def test_a_download_only_update_prepares_the_version_and_changes_no_integration(
     assert result.ok and result.status == "prepared" and current_version(package) == "1.0.0"
     assert (package / "1.1.0" / "App" / "app.exe").is_file() and (package / ".gupkg" / "package.toml").read_text() == record
     assert dict(world.fake.shortcuts()) == shortcuts
-    # A plain update then activates it.
-    assert world.one("update", "tool").status == "updated"
+    # A plain update then activates it without downloading it again.
+    world.fake.fetch_log.clear()
+    assert world.one("update", "tool").status == "updated" and world.fake.fetch_log == []
 
 
 def test_switching_to_a_version_without_an_app_rebuilds_it_from_its_source(world: World) -> None:
@@ -571,7 +568,8 @@ def test_every_result_and_plan_is_json_ready(world: World) -> None:
     # Run every operation and keep its document.
     documents = []
     for operation, options in (
-        ("install", {}), ("check", {}), ("check-updates", {}), ("update", {}), ("cleanup", {"keep": 0}), ("switch", {"version": "1.0.0"}),
+        ("install", {}), ("verify", {}), ("update", {"download_only": True}), ("update", {}), ("cleanup", {"keep": 0}),
+        ("switch", {"version": "1.0.0"}),
         ("uninstall", {}),
     ):
         batch = world.run(operation, "tool", **options)
@@ -593,7 +591,8 @@ def test_the_typed_readers_accept_what_the_engine_makes(world: World) -> None:
     world.announce("tool", "1.1.0")
     # Run every operation and read its document back.
     for operation, options in (
-        ("install", {}), ("check", {}), ("check-updates", {}), ("update", {}), ("cleanup", {"keep": 0}), ("switch", {"version": "1.0.0"}),
+        ("install", {}), ("verify", {}), ("update", {"download_only": True}), ("update", {}), ("cleanup", {"keep": 0}),
+        ("switch", {"version": "1.0.0"}),
         ("uninstall", {}),
     ):
         # The typed reader accepts the document of the operation.

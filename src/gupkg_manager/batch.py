@@ -1,29 +1,36 @@
-"""The manager's own batch logic: the inventory of every package, which packages an ``--all`` batch acts on, and the batch commands.
+"""The manager's own batch logic: the inventory of every package, which packages a command acts on, and the batch commands.
 
-``gupkg-manager`` reads the inventory in-process (the core functions behind ``gupkg list --json``) and selects the packages an ``--all`` batch acts on (``update``: those with a newer known
-version; ``check-updates``: those that are installed or local; ``repair``: those that are installed; ``check``: every package of the root). The plan, the confirmation, the checksum policy and the
+``gupkg-manager`` reads the inventory in-process (the core functions behind ``gupkg list --json``) and selects the packages a command acts on: the
+named ones, or with ``--all`` (``update``: every installed package that is not broken; ``repair``: every installed package;
+``verify``: every package of the root). The confirmation and the
 execution (one call of the CLI, in the run's scope) are the shared flows of ``gupkg_ui.flows``, which the batch functions here apply to the selection.
 
 Usage and API
 -------------
-``await load_inventory(env)`` returns the ``PackageRow`` list (``available=True`` adds the registry's packages that are not installed). ``pick(rows, command)``
-selects the rows. ``await update_all``, ``await check_updates_all``, ``await repair_all`` and ``await check_all`` run the batch commands and return a
-``BatchOutcome``.
+``await load_inventory(env)`` returns the ``PackageRow`` list (``available=True`` adds the registry's packages that are not installed).
+``pick(rows, command)`` selects the rows of ``--all``; ``named(rows, names)`` the rows of named packages. ``await update_all``, ``await repair_all``
+and ``await verify_all`` run the batch commands and return a ``BatchOutcome``.
 
 Implementation Approach
 -----------------------
 Selection is a pure function of the inventory, so the browser, the non-interactive commands and the tests agree on which packages a batch holds.
+A name that the inventory does not know is still passed on: the CLI is the one that says why it cannot act on it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
-from gupkg_ui.flows import run_check_updates, run_operation, run_update
+from gupkg_ui.flows import run_operation, run_update
 from gupkg_ui.interaction import Interaction
 from gupkg_ui.plans import PackageRow
 from gupkg_ui.session import BatchOutcome, BatchSession, Sink
 from gupkg_ui.startup import UiEnvironment
+
+# The list statuses of an installed package: what ``repair --all`` acts on.
+INSTALLED = frozenset({"installed", "outdated", "broken"})
+# What ``update --all`` (and the browser's U and C) act on: installed packages that are not broken (a broken one needs repair first).
+UPDATABLE = frozenset({"installed", "outdated"})
 
 
 async def load_inventory(env: UiEnvironment, *, available: bool = False) -> list[PackageRow]:
@@ -57,32 +64,65 @@ async def load_inventory(env: UiEnvironment, *, available: bool = False) -> list
 def pick(rows: Sequence[PackageRow], command: str) -> list[PackageRow]:
     """Return the rows an ``--all`` batch of *command* acts on.
 
-    ``update`` takes the packages that have a newer known version; ``check-updates`` takes every package that is installed or local (a package
-    with no tracker simply reports that); ``repair`` takes every installed package; any other command takes every package that is in a root.
+    ``update`` takes every installed package that is not broken (an update asks each one's vendor; a broken package needs repair first),
+    ``repair`` every installed package, and any other command every package that is in a root.
 
     Parameters
     ----------
     rows : Sequence of PackageRow
         The whole inventory.
     command : str
-        ``update``, ``check-updates``, ``repair`` or any other command name.
+        ``update``, ``repair`` or any other command name.
 
     Returns
     -------
     list of PackageRow
         The rows the batch acts on, in inventory order.
+
+    Examples
+    --------
+    >>> rows = [PackageRow("a", "installed", "1", None, None, None), PackageRow("b", "local", None, "1", None, None)]
+    >>> [row.name for row in pick(rows, "update")], [row.name for row in pick(rows, "verify")]
+    (['a'], ['a', 'b'])
     """
-    # Map each command to the statuses it acts on; an unknown command takes every package in a root.
-    statuses = {
-        "update": {"outdated"}, "check-updates": {"installed", "outdated", "local", "broken"}, "repair": {"installed", "outdated", "broken"},
-    }.get(command)
-    return [row for row in rows if (row.status in statuses if statuses is not None else row.status != "available")]
+    if command == "update":
+        return [row for row in rows if row.status in UPDATABLE]
+    if command == "repair":
+        return [row for row in rows if row.status in INSTALLED]
+    return [row for row in rows if row.status != "available"]
+
+
+def named(rows: Sequence[PackageRow], names: Sequence[str]) -> list[PackageRow]:
+    """Return one row per name, in the order given: the inventory's row, or a bare row the CLI will judge.
+
+    Parameters
+    ----------
+    rows : Sequence of PackageRow
+        The inventory (with the registry's packages, for ``install``).
+    names : Sequence of str
+        The names the person gave; a repeated name is kept once.
+
+    Returns
+    -------
+    list of PackageRow
+        The rows to act on.
+
+    Examples
+    --------
+    >>> [(row.name, row.status) for row in named([PackageRow("a", "installed", "1", None, None, None)], ["a", "zz", "a"])]
+    [('a', 'installed'), ('zz', 'unknown')]
+    """
+    by_name = {row.name.casefold(): row for row in rows}
+    chosen: dict[str, PackageRow] = {}
+    for name in names:
+        chosen.setdefault(name.casefold(), by_name.get(name.casefold()) or PackageRow(name, "unknown", None, None, None, None))
+    return list(chosen.values())
 
 
 async def update_all(
-    env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession, sink: Sink, interaction: Interaction,
+    env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession, sink: Sink, interaction: Interaction, mode: str = "switch",
 ) -> BatchOutcome:
-    """Plan, confirm once and run the update of *rows*, ending with a cleanup when ``[cleanup] auto`` is on.
+    """Confirm once and run the update of *rows*, ending with a cleanup when ``[cleanup] auto`` is on and something was switched.
 
     Parameters
     ----------
@@ -95,40 +135,16 @@ async def update_all(
     sink : Sink
         Where the batch writes its log lines.
     interaction : Interaction
-        How the plan is confirmed and missing checksums are asked about.
+        How the batch is confirmed and missing checksums are asked about.
+    mode : str
+        ``switch``, ``download-only`` or ``check-only`` (see ``gupkg_ui.flows.run_update``).
 
     Returns
     -------
     BatchOutcome
         The exit code and the per-package results.
     """
-    return await run_update(env, rows, session=session, sink=sink, interaction=interaction)
-
-
-async def check_updates_all(
-    env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession, interaction: Interaction, options: Sequence[str] = (),
-) -> BatchOutcome:
-    """Run ``check-updates`` on *rows*: new versions are written and populated, nothing is activated.
-
-    Parameters
-    ----------
-    env : UiEnvironment
-        The run's environment: client, scope and settings.
-    rows : Sequence of PackageRow
-        The packages to act on.
-    session : BatchSession
-        The batch session that runs the calls and reports to its sink.
-    interaction : Interaction
-        How missing checksums are asked about.
-    options : Sequence of str
-        Extra options relayed to ``gupkg check-updates``.
-
-    Returns
-    -------
-    BatchOutcome
-        The exit code and the per-package results.
-    """
-    return await run_check_updates(env, rows, session=session, interaction=interaction, options=options)
+    return await run_update(env, rows, session=session, sink=sink, interaction=interaction, mode=mode)
 
 
 async def repair_all(env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession) -> BatchOutcome:
@@ -153,8 +169,8 @@ async def repair_all(env: UiEnvironment, rows: Sequence[PackageRow], *, session:
     return await run_operation(env, "install", rows, session=session, options=["--yes"])
 
 
-async def check_all(env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession, fix: bool = False) -> BatchOutcome:
-    """Run the health check on *rows* (``fix`` also repairs them, which the caller confirmed: it passes ``--yes``).
+async def verify_all(env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession, fix: bool = False) -> BatchOutcome:
+    """Verify *rows* (``fix`` also repairs what is wrong, which the caller confirmed: it passes ``--yes``).
 
     Parameters
     ----------
@@ -165,7 +181,7 @@ async def check_all(env: UiEnvironment, rows: Sequence[PackageRow], *, session: 
     session : BatchSession
         The batch session that runs the calls and reports to its sink.
     fix : bool
-        Also repair what the check finds.
+        Also repair what the verification finds.
 
     Returns
     -------
@@ -173,4 +189,4 @@ async def check_all(env: UiEnvironment, rows: Sequence[PackageRow], *, session: 
         The exit code and the per-package results.
     """
     options = ["--fix", "--yes"] if fix else []
-    return await run_operation(env, "check", rows, session=session, options=options)
+    return await run_operation(env, "verify", rows, session=session, options=options)

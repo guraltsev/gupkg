@@ -763,7 +763,7 @@ def known_candidates(view: PackageView) -> tuple[Candidate, ...]:
     -------
     tuple of Candidate
         The valid local version directories (including those written by earlier
-        ``check-updates`` runs) and the pinned versions of the followed registry entry.
+        ``update`` runs) and the pinned versions of the followed registry entry.
         A registry version is left out when a local directory of the same name exists,
         because a copy never overwrites. For an installed package only versions newer than
         ``current`` are listed. Every pinned version the registry holds is offered (D36).

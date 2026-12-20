@@ -1,12 +1,12 @@
 {
-  "api": 2,
-  "command": "check",
+  "api": 3,
+  "command": "verify",
   "ok": true,
   "exit_code": 0,
   "results": [
     {
       "package": "alpha",
-      "operation": "check",
+      "operation": "verify",
       "ok": true,
       "status": "healthy",
       "version": "1.0.0",

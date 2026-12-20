@@ -11,8 +11,8 @@ repair a machine.
 
 ```bat
 gupkg install pandoc                   :: download, verify, install, wire up Windows
-gupkg check-updates pandoc             :: look for a new release and prepare it; nothing is activated
-gupkg update pandoc                    :: activate the newest prepared release; the old one stays
+gupkg update pandoc --check-only       :: ask the vendor whether there is a newer release; change nothing
+gupkg update pandoc                    :: ask the vendor, download and verify the new release, switch to it; the old one stays
 gupkg switch pandoc 3.6.1              :: roll back
 gupkg-manager update --all --yes       :: the same for every package you manage (the separate manager program)
 ```
@@ -21,12 +21,13 @@ gupkg-manager update --all --yes       :: the same for every package you manage 
 
 - **Minimal friction.** One folder per program, one readable file per folder.
   No installers to click through, no registry archaeology.
-- **Safe by construction.** A declared SHA-256 is always verified, a download with none is
-  refused unless you say `--skip-checksum`, and every version is built in a separate
-  folder; the working version is never modified in place. A failed update
-  changes nothing.
+- **Safe by construction.** Every SHA-256 that names a version is checked, and a vendor that
+  replaced a file without changing its version is refused loudly. A download that nothing
+  vouches for is installed and recorded as unverified, or asked about, or refused, as the
+  setting `checksum.missing` says. Every version is built in a separate folder; the working
+  version is never modified in place. A failed update changes nothing.
 - **Repairable.** `install` re-applies shortcuts, PATH, and wrappers without
-  re-downloading. `check` finds drift and `check --fix` repairs it.
+  re-downloading. `verify` finds drift and `verify --fix` repairs it.
 - **Built for administration.** `--plan` shows what a call would do, `--yes` and
   `--no-input` for unattended runs, stable exit codes, and `--json` for
   scripts. A failing package never blocks the others.
@@ -125,7 +126,7 @@ entries and command-line shims. It can fetch the application's files when they a
 and prepares new versions when you ask it to.
 
 The model is repair-friendly: running `install` again re-applies the declared Windows integration without downloading an
-application whose files are already there, and `check` finds what drifted.
+application whose files are already there, and `verify` finds what drifted.
 
 ## At a glance
 
@@ -138,10 +139,13 @@ application whose files are already there, and `check` finds what drifted.
   (`modes = ["portable"]`, state kept in the package folder) is its own package and installs for a single user only.
 - **Format 2 `pkg.toml`.** One `[source]` per version, a separate `[track]` table in a tracker folder, built-in services
   instead of scripts (version discovery, unpacking, checksum discovery, post-unpack steps), and `snake_case` everywhere.
-- **Checking and installing are separate.** `check-updates` asks the registry (and, on request, upstream through the package's
-  tracker) and writes (and by default prepares) a new pinned version; `update` activates it. Nothing is ever activated by a check.
-- **Checksums.** A declared SHA-256 is always verified, and a mismatch is always fatal. A download with no declared hash is
-  refused unless the call carries `--skip-checksum` (https only, never for vendor installers).
+- **One `update`.** `update NAME` asks the package's vendor (through its recipe, the tracker), writes the new version as a
+  pinned directory, downloads and verifies it, and switches to it. `--check-only` only reports, `--download-only` prepares and
+  switches nothing. The old version stays, and `switch` goes back to it.
+- **Checksums.** Every hash that names the version being downloaded is checked: the one the vendor publishes, the registry's
+  pin and the local version's `pkg.toml`. If they disagree, or the download matches none, the install is refused with
+  `checksum-changed`. A download that nothing vouches for follows `checksum.missing` (`install`, the default, records it as
+  unverified; `ask`; `refuse`). A plain `http://` download and a vendor installer are never installed unverified.
 - **One command line, three programs.** `gupkg` (no screens, no `--all`), `gupkg-tui` (one package) and `gupkg-manager`
   (every package, batches, schedules); the last two only ever call `gupkg`.
 - Everything gupkg owns lives in the root: settings, logs, state, the registry cache and `gupkg-location` are in
@@ -181,13 +185,13 @@ is never repeated inside `pkg.toml`. Population is atomic: `App` is built in `.g
 normally point at files beneath `App`. How `App` is filled is the version's `[source]` (see below): **downloaded**
 (recoverable at any time), **script-populated**, or **shipped** (already in the folder; gupkg never drops or replaces it,
 and `uninstall --purge` is the only thing that deletes it). Every install records the SHA-256 of every file of `App` in the
-receipt, and `gupkg check` reports modified, missing and extra files.
+receipt, and `gupkg verify` reports modified, missing and extra files.
 
 You may give `gupkg` a package name, a version directory, a package folder or its `current` junction. A package folder
 without `current` is accepted when it holds exactly one version.
 
 **Package launchers.** Each version directory holds `install.cmd` and `manage.cmd` (a tracker folder holds
-`check-updates.cmd`), so that a double-click works without gupkg on `PATH`. A launcher runs the first gupkg it finds, in this
+`check-updates.cmd`, which runs `gupkg update NAME --download-only`), so that a double-click works without gupkg on `PATH`. A launcher runs the first gupkg it finds, in this
 order: the gupkg bundled in its own version directory (`gupkg\`); the folder named by the one-line file
 `<root>\.gupkg\gupkg-location` (written when the `gupkg` package is installed into the root, removed when it is uninstalled,
 and ignored when it is missing, empty or names a folder without `gupkg.cmd`); `gupkg.cmd` or `gupkg.exe` on the `PATH` of the
@@ -205,12 +209,12 @@ before it are `--version`, `--help`, `--settings PATH`, `--root DIR` and `--sand
 no `--all` and no interactive screen: `gupkg-manager` is the program for batches and interactive use.
 
 ```text
-gupkg check-updates <target>... [--check-registry[=true|false]] [--check-upstream[=true|false]] [--check-only] [--no-download] [--skip-checksum]   ask the sources; write and prepare new versions; activate nothing
 gupkg install  <target>... [--skip-checksum] [--refresh] [--yes] [--allow-downgrade] [--allow-other-broken-versions]
-gupkg update   <target>... [--skip-checksum] [--yes] [--allow-downgrade] [--allow-other-broken-versions]   activate the newest KNOWN version; never runs a tracker
+gupkg update   <target>... [--check-only | --download-only] [--skip-checksum] [--yes] [--allow-downgrade] [--allow-other-broken-versions]
+                                                        ask the vendor, download and verify the new version, switch to it
 gupkg switch   <target> <version>                       activate another local version (rollback)
 gupkg uninstall <target>... [--purge] [--yes]           remove the integration; --purge also deletes the package folder and its data
-gupkg check    [<target>...] [--fix]                    health: drift, App fingerprint, registry fingerprint, unverified installs
+gupkg verify   [<target>...] [--fix]                    drift, App fingerprint, registry fingerprint, unverified installs
 gupkg list     [--installed|--available|--outdated|--broken|--local] [--details] [--names]
 gupkg info     <target>...
 gupkg search   <query> [--registry R] [--offline]
@@ -221,37 +225,29 @@ gupkg shell                                             the PATH line of a root 
 gupkg registry sync|status|list|add|remove
 gupkg settings show|path|init|set KEY VALUE
 gupkg pkg new|adopt|check|pin|launchers|bundle|export
-gupkg self status|repair|check-updates|update
+gupkg self status|repair|update [--check-only | --download-only]
 gupkg tui <target> | gupkg manager ...     start gupkg-tui, gupkg-manager of this gupkg
 ```
 
-Checking and installing are separate operations. `check-updates` asks the package's sources and writes the new
-version as a pinned directory (`<root>\<name>\<version>\`), by default with its `App` downloaded, verified and
-unpacked; it never activates anything. `update` then activates the newest version that is already known, locally or in
-the followed registry, and prepares its `App` first if it has none. `install` and `update` never run a tracker, so
-`update` of a package with nothing newer says "up to date" and makes no request.
+`gupkg update NAME` runs these steps for each package:
 
-A package has two sources of new versions, and each is compared with the local version directories only:
+1. **Recipe.** The registries are synchronised once per run (offline, the last synchronised copy is used, with a warning).
+   The recipe is the registry entry's tracker, or the package's own `_check_updates` folder when no registry has one or it
+   was edited locally. The result says which (`recipe from main/firefox`).
+2. **Ask the vendor.** The tracker runs and its version is compared with the installed one and the local version directories.
+3. **Pick** the newest of the vendor's version and any newer local version that is already prepared (one left by
+   `--download-only`, or a version directory you added by hand).
+4. **Write and prepare** the version directory (`<root>\<name>\<version>\`): download, verify (see Checksums) and unpack.
+5. **Switch** `current` and re-apply the integration. The old version stays; `gupkg switch NAME OLD` goes back.
 
-- **The registry** (`--check-registry`, on by default) is authoritative. It is synchronised first; if that fails, a warning says
-  so and the cached copy is used. Its newest pinned version is copied into the package root.
-- **Upstream** (`--check-upstream`, off by default) is what the package's tracker finds. A package with nothing pinned in the
-  registry, gupkg itself for one, uses its tracker anyway, unless `--check-upstream=false` is given.
+`--check-only` stops after step 3 and writes nothing (status `update-available` or `up-to-date`). `--download-only` stops
+after step 4 (status `prepared`); a later `gupkg update NAME` switches to the prepared version. A package with no recipe
+only considers local versions, and says so. When the vendor cannot be asked (offline, a tracker error) and the registry pins a
+version newer than the installed one, that version is installed, verified by the registry's hash, with a warning that names the
+tracker's error; otherwise the package fails with that error. `NAME@VERSION` switches to that local version without asking the
+vendor.
 
-Each root chooses its default with the setting `check_updates.sources` (`registry`, the default, `upstream` or `both`), for
-example `gupkg settings set check_updates.sources both`. It also applies to `gupkg-manager check-updates --all` and the TUI.
-
-Both options override that setting, take `=true` or `=false`, a bare option means `=true`, and the last one given counts.
-Switching one source off leaves the other on; switching both off is a usage error. When both sources are on and offer different
-versions, gupkg asks which to use. With `--no-input` or `--yes` it asks nothing and takes the registry's.
-
-`check-updates` never leaves a package root without a version directory and reports success: that run fails with
-`no-version-known`. The exception is `--check-only`, which reports what each source offers (status `update-available`), asks
-nothing and writes no version directory.
-
-A version whose download failed, was refused or was skipped with `--no-download` stays written without its `App`. When nothing
-newer is on offer, the next `check-updates` downloads it (and fails if it still cannot); under `--check-only` or `--no-download` it
-warns that the version has no `App`.
+A version whose download failed or was refused stays written without its `App`; the next `update` downloads it again.
 
 Every command takes `--json`. Every mutating command takes `--yes`. The mode comes from the process and from nothing
 else: an elevated process is in `system` mode and works on the system root, any other process is in `user` mode and works on
@@ -273,7 +269,7 @@ is refused as "not inside this scope's root".
 
 | Mode | Root (default) | Start Menu | Environment and `PATH` | Shims |
 | --- | --- | --- | --- | --- |
-| `user` | `%USERPROFILE%\opt` | `%APPDATA%\Microsoft\Windows\Start Menu\opt` | `HKCU\Environment` | `%USERPROFILE%\bin` |
+| `user` | `%USERPROFILE%\opt` | `%APPDATA%\Microsoft\Windows\Start Menu\opt` | `HKCU\Environment` | `%APPDATA%\bin` |
 | `system` | `C:\opt` (admin-only) | `%ProgramData%\Microsoft\Windows\Start Menu\opt` | `HKLM` environment | `C:\bin` |
 
 `gupkg install firefox` and `gupkg install %USERPROFILE%\opt\firefox` put the same shortcuts, shims and `PATH` entries in place. A
@@ -285,7 +281,7 @@ to `<root>\bin`, and `gupkg shell` prints the line that puts `<root>\bin` on `PA
 (`--root E:\opt`).
 
 A package says which modes it allows with `modes`. A package that does not allow the run's mode is refused before any work, and
-the message says "This package installs only for a single user. Run gupkg without administrator rights." or "This package installs only system-wide. Run gupkg as administrator: use the Start Menu entry "gupkg manager (administrator)", or run in an administrator shell: gupkg <command> <name>" and names nothing of the other mode. An `update` of a package that is already installed in the user root, to a version that allows only the system, says "<name> <version> installs only system-wide, so it cannot be installed in this user root. The installed version <installed> keeps working." and gives no administrator advice. `uninstall`, `check` and `cleanup` are never refused this way. `list --available`
+the message says "This package installs only for a single user. Run gupkg without administrator rights." or "This package installs only system-wide. Run gupkg as administrator: use the Start Menu entry "gupkg manager (administrator)", or run in an administrator shell: gupkg <command> <name>" and names nothing of the other mode. An `update` of a package that is already installed in the user root, to a version that allows only the system, says "<name> <version> installs only system-wide, so it cannot be installed in this user root. The installed version <installed> keeps working." and gives no administrator advice. `uninstall`, `verify` and `cleanup` are never refused this way. `list --available`
 also shows packages the mode cannot install, marked `system only` or `user only`. A package folder whose install record names the
 other mode is `broken` ("moved between scopes") and is repaired by reinstalling it.
 
@@ -296,15 +292,15 @@ either question is exit code 5 and nothing is changed. `switch` (the explicit wa
 
 ### The machine interface
 
-The documents and options below are a public, versioned contract (`"api": 2`); `gupkg-manager` and scripts rely on them. `list`, `list --names`, `info` and `search` documents carry `mode` and `root` once, at the top.
+The documents and options below are a public, versioned contract (`"api": 3`); `gupkg-manager` and scripts rely on them. `list`, `list --names`, `info` and `search` documents carry `mode` and `root` once, at the top.
 
 | Option | Meaning |
 | --- | --- |
 | `--json` | One result document on standard output (`api`, `command`, `ok`, `exit_code`, then `results` with one entry per target: `package`, `operation`, `ok`, `status`, `version`, `previous`, `mode`, `exit_code`, `receipt`, `log`, `warnings`, `details` for what the operation did, and, on failure, `error` with `code`, `message`, `hint` (only when there is one) and what it carries (`invalid-checksum` carries the `version` and the `field`), such as the `url` of `checksum-missing`). Human output goes to standard error. |
-| `--plan` | `check-updates`, `install`, `update`, `uninstall`, `switch`, `cleanup`, `link` and `self ...` resolve and plan without changing anything (except the run's log files). The plan document has one entry per target with the chosen version, the mode, `sha256` (`present` or `missing`; a malformed declared hash makes the version invalid, so that target has no plan: it is a failed entry with the stable error code `invalid-checksum` (plus `version` and `field`), exit code 2, which `--skip-checksum` never overrides), the source `url` and the `effects` to add or remove. |
+| `--plan` | `install`, `update`, `uninstall`, `switch`, `cleanup`, `link` and `self ...` resolve and plan without changing anything (except the run's log files). The plan document has one entry per target with the chosen version, the mode, `sha256` (`present` or `missing`; a malformed declared hash makes the version invalid, so that target has no plan: it is a failed entry with the stable error code `invalid-checksum` (plus `version` and `field`), exit code 2, which `--skip-checksum` never overrides), the source `url` and the `effects` to add or remove. |
 | `--events-file NAME` | The run's event stream as JSON lines, flushed per event, under the plain file name `NAME` in the log directories: `<root>\.gupkg\logs\NAME` (global events) and `<root>\<name>\.gupkg\logs\NAME` (one package's events). `run_start` names the run's stop marker; the last line, `run_end`, carries the result document. `NAME` with a separator, `..`, a drive or a device name is a usage error. |
-| `--no-input` | Never asks. A question that would be asked (`uninstall --purge`, a call with several targets) is exit code 5 with a structured error and nothing changed. `--yes` answers those questions. The command line never asks about checksums. |
-| `--skip-checksum[=REASON]` | Installs a download that has no declared SHA-256, over `https://` only. Bare, the receipt records `skipped-cli`; the manager relays `=setting` or `=user-approved`; any other value is a usage error. |
+| `--no-input` | Never asks. A question that would be asked (`uninstall --purge`, a call with several targets) is exit code 5 with a structured error and nothing changed. `--yes` answers those questions. Under `checksum.missing = "ask"` the package whose download nothing vouches for is reported `skipped` (code `checksum-missing`). |
+| `--skip-checksum[=REASON]` | Installs a download that nothing vouches for, this once, whatever `checksum.missing` says, over `https://` only. Bare, the receipt records `skipped-cli`; the manager relays `=user-approved`; any other value is a usage error. |
 
 A stop request is a file: `run_start.stop_file` is the path of a marker that is unique to the run; creating a file there
 makes the run finish the package it is working on and skip the rest (exit code 5).
@@ -312,6 +308,12 @@ makes the run finish the package it is working on and skip the rest (exit code 5
 Exit status: `0` success, `2` user or configuration error (including usage errors), `3` the operation failed,
 `4` internal error, `5` declined or input needed, `6` the package needs a newer gupkg (an unknown `pkg.toml` `format`, or an
 unmet `requires_gupkg`: a package launcher then runs its bundled gupkg).
+
+The spellings removed in issue 038 are usage errors (exit code 2) that print the new spelling: `check-updates` (use
+`update NAME --download-only` or `--check-only`), `check` (use `verify`), `self check-updates`, `--check-registry`, `--check-upstream`
+and `--no-download`. The setting `check_updates.sources` and `[manager] checksum_missing` are gone: a settings file with
+`schema = 4` is refused with a message that names the change (write `schema = 5`, remove those keys, and set `[checksum] missing`
+if the default `install` is not what you want).
 
 0.17 spellings are not aliases: `config-check`, `config-fix`, `doctor`, `repair-deps` and `update-deps` are unknown
 commands, and every other 0.17 option is an unrecognized argument. `gupkg tui` and `gupkg manager` are pass-through commands: they
@@ -331,23 +333,35 @@ prompt that switches scope, and the programs never ask for administrator rights.
 ```text
 gupkg-tui PATH|NAME                        the package view of one package (versions, link, data folder, receipt, log)
 gupkg-manager [tui]                        the browser over every package
-gupkg-manager check-updates --all [--check-registry[=true|false]] [--check-upstream[=true|false]] [--no-download] [--yes] [--json]
-gupkg-manager update --all [--yes] [--json]
-gupkg-manager repair --all [--yes] [--json]
-gupkg-manager check [--fix] [--yes] [--json]
+gupkg-manager status [--json]                                  one line per package, from what is known here; asks no vendor
+gupkg-manager update  <names>|--all [--check-only|--download-only] [--yes] [--json]
+gupkg-manager verify  <names>|--all [--fix] [--yes] [--json]
+gupkg-manager repair  <names>|--all [--yes] [--json]
+gupkg-manager install <names> [--yes] [--json]                  from the registry
+gupkg-manager uninstall <names> [--purge] [--yes] [--json]
+gupkg-manager sync                                             refresh the registry's recipes
 ```
 
-Every screen has a key-hint line on top and a status line at the bottom. Browser keys: `Enter` open, `/` filter, `c` check
-for updates (`C` all), `u` update (`U` all outdated), `i` install or repair, `x` uninstall, `h` health check, `l` log, `a` registry
-packages (those this mode cannot install are marked `system only` or `user only`), `s` synchronise the registry, `r` reload, `?` help. The package view has `c u r s x h l` (`s` switches version, `X` purges, `H` fixes, `g` reloads). The hint line names the main keys only; `?` lists them all. While something
-runs, Escape asks "Cancel after the current package?"; yes asks the CLI to stop after the package it is working on and skips the rest.
+`update --all`, `verify --all` and `repair --all` act on every installed package (`verify --all` on every package of the root).
+`gupkg-manager check-updates` and `gupkg-manager check` are usage errors that print the new spelling.
 
-`update --all` plans with `gupkg update <targets> --plan --json`, shows the plan and asks **once** (`--yes` answers; with no terminal
-and no `--yes`, or with `--json`, it asks nothing and exits 5 with nothing changed). `[manager] checksum_missing` decides a package
-whose download has no checksum: `ask` (default) asks once per package at a terminal and behaves as `refuse` in a schedule, `refuse`
-never runs it, `skip` runs it with `--skip-checksum=setting`; a malformed declared checksum and a plain `http://` URL are never
-skippable; in a system-mode run `--settings` is refused, so only the system root's settings count. With `[cleanup] auto = true`
-an update ends with `gupkg cleanup` for the root it updated. `check-updates --all` needs no confirmation (it activates nothing). Exit codes follow the CLI: the highest code of a target, where a
+Every screen has a key-hint line on top and a status line at the bottom. Browser keys: `Enter` open, `/` filter, `u` update
+(ask the vendor, download, switch; `U` every listed installed package), `c` look for updates and change nothing (`C` every listed
+installed package), `v` verify, `i` install or repair, `x` uninstall, `l` log, `a` registry packages (those this mode cannot install
+are marked `system only` or `user only`), `s` synchronise the registry, `r` reload, `?` help. The package view has `u c v r s x l`
+(`V` verifies and repairs, `s` switches version, `X` purges, `g` reloads). Statuses read `update available` and `needs repair`. The
+hint line names the main keys only; `?` lists them all with what each changes. After a run the status line says what happened
+(`Finished: 2 updated, 1 already current`). While something runs, Escape asks "Cancel after the current package?"; yes asks the
+CLI to stop after the package it is working on and skips the rest.
+
+A command that changes something says in plain words what will happen to how many packages, what stays and how to undo it
+("Look for new versions of 12 packages at their vendors, download them and switch to them. Old versions stay: switch (s in the
+package view) goes back to one."), then asks **once** (`--yes` answers; with no terminal and no `--yes`, or with `--json`, it asks
+nothing and exits 5 with nothing changed). `update --check-only` and `verify` without `--fix` change nothing and ask nothing. The
+CLI applies `checksum.missing` itself; under `ask` a person at a terminal is asked once per package that nothing vouches for, and an
+approved package runs again with `--skip-checksum=user-approved`; in a schedule `ask` behaves as `refuse`. A malformed declared
+checksum and a plain `http://` URL are never installed unverified; in a system-mode run `--settings` is refused, so only the system
+root's settings count. With `[cleanup] auto = true` an update that switched something ends with `gupkg cleanup` for the root. Exit codes follow the CLI: the highest code of a target, where a
 refused package counts 3 and a skipped or declined one 5. `--json` prints one document (the CLI's head, one entry per target and the
 calls made) and sends the text to standard error. When a program closes, the summary of the last run and the log path are printed
 (`[manager] keep_screen`). `--settings PATH`, `--root DIR` and `--sandbox DIR` (before the command) are relayed to every call; `--root` is the root of the run (the status line shows it).
@@ -390,7 +404,8 @@ running gupkg's verified bundle into a version directory.
 `gupkg pkg adopt [VERSION-DIR] [--shortcuts FOLDER] [--prefix FOLDER] [--force] [--no-install]` turns a program that an
 installer already unpacked into `<root>\<name>\<version>\App` into a package: it reads the `.lnk` files in
 `<version>\shortcuts` (default; the Start Menu shortcuts the installer made, moved there), writes a format 2 `pkg.toml`
-(`[source] shipped = true`, `record_manifest = false`, one `[[shortcut]]` per link, named after the link) and writes the launchers `install.cmd` and `manage.cmd` the folder lacks, and installs it where it stands. The shortcuts go into the root's
+(`[source] shipped = true`, `record_manifest = false`, one `[[shortcut]]` per link, named after the link; every other key of
+the format is listed too, commented out with its explanation and an example, so the file documents what can be added) and writes the launchers `install.cmd` and `manage.cmd` the folder lacks, and installs it where it stands. The shortcuts go into the root's
 `integration.start_menu` folder (`...\Start Menu\opt` by default; a root can set its own in `<root>\.gupkg\settings.toml`). A
 folder put before each name comes from the setting `adopt.shortcut_prefix` (empty by default) or `--prefix FOLDER` for one call;
 it is relative to `integration.start_menu`, `--prefix ""` means none, and a full path or `..` is refused. Targets, working directory (the program's folder when the link had none), icon and description
@@ -427,7 +442,7 @@ Details that scripts and maintainers may rely on:
 - **Text from packages is cleaned for display.** Escape sequences and control characters in step, warning, error and
   child-process text are removed on the console and in the text log. The JSONL logs keep step, warning and error text verbatim
   (JSON escapes it); child-process lines are cleaned where they are captured.
-- **Event contract.** Each `.jsonl` line is `{"event": <name>, <fields>, "ts": <UTC>}` (`"api": 2` in `run_start`), plus the
+- **Event contract.** Each `.jsonl` line is `{"event": <name>, <fields>, "ts": <UTC>}` (`"api": 3` in `run_start`), plus the
   `log_link` record in run logs. `subprocess_line.stream` is always `"output"` in this release.
 - **Events file names.** `--events-file` accepts ASCII letters, digits and `._+-` only. A name that ends in `.log`, starts with
   `latest.`, or looks like a run's own file is refused, and an existing hard link, link or directory under the name is never
@@ -480,7 +495,7 @@ and no `$Data` variable.
 
 Three URLs, three names. `project_url` is for people and is never fetched. `[source] download_url` is the artifact of
 *this* version. `[track] check_url` (and `repo`/`repo_url` for `github`, `gitlab` and `git`) is the page that is read to
-discover newer versions, and only `gupkg check-updates` reads it.
+discover newer versions, and only `gupkg update` (which asks the vendor) reads it.
 
 ### `[source]`: how a version's `App` is filled
 
@@ -588,11 +603,11 @@ module = "pkg.local/fix.py"                                 # escape hatch (hook
 
 In `content` shims an unbraced token such as `%NAME%` stays literal; elsewhere an unknown `$NAME` is an error.
 
-## Trackers and checking for updates
+## Trackers: how `update` asks the vendor
 
-A package that can discover newer versions has a `_check_updates` folder holding a tracker: a `pkg.toml` that is a template
-for new versions plus a `[track]` table. A tracker is never installed. `gupkg check-updates NAME --check-upstream` runs it, and
-so does a plain `gupkg check-updates NAME` when the registry pins nothing for the package:
+A package that can discover newer versions has a recipe: a `_check_updates` folder holding a tracker, a `pkg.toml` that is a
+template for new versions plus a `[track]` table. A tracker is never installed. `gupkg update NAME` runs it (the registry entry's
+copy, or the package's own when no registry has one or it was edited locally):
 
 ```toml
 format = 2
@@ -617,21 +632,20 @@ name = "pandoc"
 target = "$App\\pandoc.exe"
 ```
 
-1. **Check.** The `[track]` provider returns a version and captures (for example the asset URL and its digest).
+1. **Ask.** The `[track]` provider returns a version and captures (for example the asset URL and its digest).
 2. **Compare.** gupkg compares the version with the local versions, not with the registry's; a hook never decides whether
    something is current.
 3. **Write the version directory** `<package>\<version>\`: the support files are copied (never update-check code), `pkg.toml`
    is rendered with every template expanded and `[track]` removed, `sha256` is filled only from a hash the tracker
    *discovered* (`sha256_from` says how), and the version's own `install.cmd` and `manage.cmd` launchers are written.
-4. **Populate it** (unless `--no-download`): download, verify, unpack and prepare, with the same checksum rules as `install`.
-   When the rules refuse the download (no hash and no `--skip-checksum`) the directory stays without `App` and the refusal is
-   reported.
-5. **Report and stop.** The package shows as `outdated`; `current`, shortcuts, shims and the environment are unchanged.
+4. **Populate it**: download, verify, unpack and prepare, with the checksum rules below. When they refuse the download the
+   directory stays without `App` and the refusal is reported.
+5. **Switch** to it, unless `--download-only` (then the package shows as `update available` and `current`, shortcuts, shims and
+   the environment are unchanged until the next `gupkg update NAME`).
 
 gupkg never computes a hash after a download and writes it into `pkg.toml`; the hash it observed goes into the receipt only
-(`gupkg pkg pin` copies it into `pkg.toml` on request, after showing where it came from). A later and separate `gupkg
-update NAME` activates the new version. `check-updates` writes into the run's own root, so for a system package it runs
-from an administrator shell.
+(`gupkg pkg pin` copies it into `pkg.toml` on request, after showing where it came from). `update` writes into the run's own
+root, so for a system package it runs from an administrator shell.
 
 **Providers** (`[track].provider`):
 
@@ -655,13 +669,27 @@ is an error, never "no version found".
 
 ## Checksums
 
-When a download has a `sha256`, it is verified and a mismatch always fails. When it has none, the call decides:
+For the version \(V\) that is about to be downloaded, the **known hashes** are those that name \(V\) itself: the checksum
+the tracker discovered for \(V\), the registry's pin of \(V\), and the `sha256` of an existing local version directory \(V\).
+A hash of another version is never used.
 
-- the **`gupkg` command line** refuses, unless the call carries `--skip-checksum`, which covers only this call, only missing
-  hashes and only `https://` addresses; the receipt records `skipped-cli` and `check` and `list --details` flag the install;
-- **`gupkg-manager`** follows `[manager] checksum_missing` (`ask`, `refuse`, `skip`), reads the plan, and calls the CLI with
-  `--skip-checksum=user-approved` or `=setting` for the packages it lets through;
-- a version with `[source.installer]` is never skippable; a git source is verified by its pinned commit.
+| Situation | Result |
+| --- | --- |
+| At least one known hash, and the download matches it | Verified; the receipt names where the hash came from. |
+| Two known hashes disagree, or the download matches none | Refused: "the vendor changed the file of version \(V\) without changing its version". Nothing is installed; exit code 3, error code `checksum-changed`. A repair of an old version whose file was replaced adds how to get the vendor's current version. |
+| No known hash | The setting `checksum.missing` decides. |
+
+`checksum.missing` (in `[checksum]`, schema 5) applies to `gupkg`, `gupkg-tui` and `gupkg-manager` alike:
+
+- `install` (the default): install it and record it as unverified (`skipped-setting`, with the observed SHA-256); `verify`,
+  `info` and `list --details` show it;
+- `ask`: ask once per package at a terminal; with no terminal or `--no-input` it acts as `refuse` and the package is reported
+  `skipped`;
+- `refuse`: never install it.
+
+`--skip-checksum` overrides the setting for one call (`skipped-cli` in the receipt). A download over plain `http://`, a version
+with `[source.installer]` and a malformed declared hash are never installed unverified; a git source is verified by its pinned
+commit.
 
 `gupkg pkg pin NAME@VERSION` copies the hash that a skipped install observed into `pkg.toml`, after showing the URL, the final
 URL, the size and the date. Installs with no download at all are labelled "origin not verified" unless a registry

@@ -330,13 +330,13 @@ Following `_docs/tests.md`:
 - **Package hooks** run as trusted package-local code. Since 1.0 (design 8.6, D19) an elevated run refuses a
   version directory or `pkg.local` that is not admin-only before importing or starting anything; install
   system packages under the admin-only system root.
-- **Self-update.** gupkg is an ordinary package of itself: `gupkg self check-updates` and `gupkg self update`
-  prepare and activate a new release, and the populate script copies the verified bundled tree into `App`
+- **Self-update.** gupkg is an ordinary package of itself: `gupkg self update` (the same as `gupkg update gupkg`;
+  `--download-only` prepares and switches nothing) asks for, prepares and activates a new release, and the populate script copies the verified bundled tree into `App`
   (nothing of the old runtime is carried over).
 - **Lockfile provenance.** The shipped `gupkg-deps.lock` was resolved from PyPI
   for CPython 3.12 on Windows (amd64). Review it as you would any dependency
   change.
-- **Settings.** The layered `settings.toml` (design section 11, schema 4) has the layers defaults, `$App`, the
+- **Settings.** The layered `settings.toml` (design section 11, schema 5 since issue 038) has the layers defaults, `$App`, the
   run's root and `--settings`. An elevated run is in system mode: it has no user layer to ignore, it refuses
   `--settings`, and it refuses a root layer whose folder is not admin-only.
 - **Registry source.** The package registry is its own repository (`gupkg-registry`). It is cloned only with a

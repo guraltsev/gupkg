@@ -1,4 +1,4 @@
-"""Define the typed shape of the documents the ``--json`` option of gupkg commands writes (``"api": 2``) and parse them back into typed rows.
+"""Define the typed shape of the documents the ``--json`` option of gupkg commands writes (``"api": 3``) and parse them back into typed rows.
 
 The CLI builds its ``list``, ``info`` and ``registry status`` documents from the dataclasses of this module (``ListRow``, ``InfoRow``,
 ``RegistryRow`` and the documents that hold them), and the manager and any other program consume the same documents with ``read_list``,
@@ -540,7 +540,7 @@ class InfoRow:
     receipts : tuple of str
         The versions that have a receipt.
     last_check : mapping, optional
-        The last ``check-updates`` as recorded.
+        The last look of ``update`` as recorded.
     """
 
     row: ListRow

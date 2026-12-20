@@ -1,4 +1,4 @@
-"""Cover ``gupkg check`` (the health check): drift of integration effects, ``--fix`` and unverified installs.
+"""Cover ``gupkg verify`` (the health check): drift of integration effects, ``--fix`` and unverified installs.
 
 Behaviour covered: a deleted shim and a missing ``PATH`` entry are reported and ``--fix`` restores both; a changed shortcut and
 a lost environment value are drift too; a dangling ``current`` and a missing ``App`` are reported; unverified installs
@@ -40,18 +40,18 @@ def world_with_tool_installed(tmp_path: Path) -> World:
 
 
 def kinds(result) -> list[str]:
-    """Return the kinds of the problems of a check result."""
+    """Return the kinds of the problems of a verify result."""
     return [item["kind"] for item in result.details["problems"]]
 
 
 def test_a_healthy_install_has_no_problems(world_with_tool_installed: World) -> None:
     """Right after an install nothing is reported as a problem."""
-    result = world_with_tool_installed.one("check", "tool")
+    result = world_with_tool_installed.one("verify", "tool")
 
     assert result.ok and result.status == "healthy" and result.details["problems"] == []
 
 
-def test_check_reports_a_deleted_shim_and_a_missing_path_entry_and_fix_restores_both(world_with_tool_installed: World) -> None:
+def test_verify_reports_a_deleted_shim_and_a_missing_path_entry_and_fix_restores_both(world_with_tool_installed: World) -> None:
     """Drift is reported for the shim and the PATH entry; --fix applies both again and the package is healthy."""
     # Arrange: delete the shim and remove the PATH entry.
     shim = world_with_tool_installed.fake.scope_folders(Mode.USER).bin_dir / "tool.exe"
@@ -59,20 +59,20 @@ def test_check_reports_a_deleted_shim_and_a_missing_path_entry_and_fix_restores_
     shim.unlink()
     world_with_tool_installed.fake.set_path(Mode.USER, [item for item in world_with_tool_installed.fake.get_path(Mode.USER) if item != package_dir])
 
-    # Act: check the package.
-    result = world_with_tool_installed.one("check", "tool")
+    # Act: verify the package.
+    result = world_with_tool_installed.one("verify", "tool")
 
     # Assert: both drifts are reported.
     assert not result.ok and kinds(result).count("drift") == 2
     messages = " ".join(item["message"] for item in result.details["problems"])
     assert "shim missing" in messages and "PATH entry missing" in messages
 
-    # Fix the drift and check again.
-    fixed = world_with_tool_installed.one("check", "tool", fix=True)
+    # Fix the drift and verify again.
+    fixed = world_with_tool_installed.one("verify", "tool", fix=True)
 
     assert fixed.ok and len(fixed.details["fixed"]) == 2
     assert shim.is_file() and package_dir in world_with_tool_installed.fake.get_path(Mode.USER)
-    assert world_with_tool_installed.one("check", "tool").status == "healthy"
+    assert world_with_tool_installed.one("verify", "tool").status == "healthy"
 
 
 def test_a_changed_shortcut_and_a_lost_environment_value_are_drift_too(world_with_tool_installed: World) -> None:
@@ -82,10 +82,10 @@ def test_a_changed_shortcut_and_a_lost_environment_value_are_drift_too(world_wit
     world_with_tool_installed.fake.write_shortcut(link, type(spec)(target_path="C:\\elsewhere.exe"))
     world_with_tool_installed.fake.delete_env(Mode.USER, "TOOL_HOME")
 
-    result = world_with_tool_installed.one("check", "tool")
+    result = world_with_tool_installed.one("verify", "tool")
     assert kinds(result).count("drift") == 2
 
-    assert world_with_tool_installed.one("check", "tool", fix=True).ok
+    assert world_with_tool_installed.one("verify", "tool", fix=True).ok
     assert world_with_tool_installed.fake.read_shortcut(link).target_path.endswith("app.exe")
     assert world_with_tool_installed.fake.env_values(Mode.USER)["TOOL_HOME"].value.endswith("App")
 
@@ -102,14 +102,14 @@ def test_install_again_repairs_drift(world_with_tool_installed: World) -> None:
 
 @pytest.mark.parametrize("operation", [pytest.param("repair", id="repair"), pytest.param("install", id="install-again")])
 def test_a_repair_rewrites_every_owned_effect_even_one_that_is_not_drift(world_with_tool_installed: World, operation: str) -> None:
-    """A shim launcher from an older gupkg is not drift (check calls the package healthy), yet a repair replaces it with this gupkg's launcher.
+    """A shim launcher from an older gupkg is not drift (verify calls the package healthy), yet a repair replaces it with this gupkg's launcher.
 
     `install` of the installed version is the manager's "install or repair", which promises that shims are re-applied.
     """
     shim = world_with_tool_installed.fake.scope_folders(Mode.USER).bin_dir / "tool.exe"
     bundled = shim.read_bytes()
     shim.write_bytes(b"an older launcher")
-    assert world_with_tool_installed.one("check", "tool").status == "healthy"
+    assert world_with_tool_installed.one("verify", "tool").status == "healthy"
 
     result = world_with_tool_installed.one(operation, "tool")
 
@@ -123,30 +123,38 @@ def test_a_dangling_current_and_a_missing_app_are_reported(world_with_tool_insta
         item.unlink()
     (package / "1.0.0" / "App").rmdir()
 
-    result = world_with_tool_installed.one("check", "tool")
+    result = world_with_tool_installed.one("verify", "tool")
 
     assert not result.ok and "app-missing" in kinds(result) and result.details["problems"][0]["fixable"] is True
 
 
 def test_a_package_that_is_not_installed_is_not_unhealthy(world_with_tool_installed: World) -> None:
-    """A local package with no current has nothing to check: it is reported as not installed, healthy."""
+    """A local package with no current has nothing to verify: it is reported as not installed, healthy."""
     world_with_tool_installed.publish("other", "1.0.0")
 
-    result = world_with_tool_installed.one("check", "other")
+    result = world_with_tool_installed.one("verify", "other")
 
     assert result.ok and result.status == "not-installed"
 
 
 def test_a_skipped_checksum_is_listed_as_unverified(world: World) -> None:
-    """An install that skipped a missing checksum is flagged in check with the way it was allowed."""
+    """A download nothing vouched for, installed under the default `checksum.missing`, is flagged by verify with that reason."""
     world.publish("tool", "1.0.0", hashed=False)
-    assert not world.one("install", "tool").ok
-    assert world.one("install", "tool", skip=parse_skip_flag("setting")).ok
+    assert world.one("install", "tool").ok
 
-    result = world.one("check", "tool")
+    result = world.one("verify", "tool")
 
     notes = [note["message"] for note in result.details["notes"] if note["kind"] == "unverified"]
-    assert notes == ["installed without a checksum (the manager's checksum_missing = skip)"]
+    assert notes == ['installed without a checksum (checksum.missing = "install")']
+
+
+def test_an_unverified_install_says_so_in_its_own_result(world: World) -> None:
+    """The install's result (what `--json` prints) names the unverified download, not only the console."""
+    world.publish("tool", "1.0.0", hashed=False)
+
+    result = world.one("install", "tool")
+
+    assert result.ok and result.warnings == ('tool 1.0.0: installed without a checksum (checksum.missing = "install")',)
 
 
 def test_a_skipped_checksum_is_shown_in_the_verify_phase_of_the_run(world: World) -> None:
@@ -182,7 +190,7 @@ def test_a_skipped_checksum_is_shown_in_the_verify_phase_of_the_run(world: World
 
 def test_a_stored_verified_is_shown_as_a_self_report_in_user_mode(world_with_tool_installed: World) -> None:
     """In user mode the receipt can be edited, so a recorded `verified` is reported as the install's own claim."""
-    result = world_with_tool_installed.one("check", "tool")
+    result = world_with_tool_installed.one("verify", "tool")
 
     assert [note["kind"] for note in result.details["notes"]] == ["self-reported"]
     assert "not proof" in result.details["notes"][0]["message"]
@@ -192,7 +200,7 @@ def test_a_changed_app_file_is_reported_whatever_the_receipt_claims(world_with_t
     """A file changed after the install is reported even though the receipt still says `verified`."""
     (world_with_tool_installed.user / "tool" / "1.0.0" / "App" / "app.exe").write_text("changed", encoding="utf-8")
 
-    result = world_with_tool_installed.one("check", "tool")
+    result = world_with_tool_installed.one("verify", "tool")
 
     assert not result.ok and "app-modified" in kinds(result)
 
@@ -209,21 +217,21 @@ def test_an_app_with_too_many_files_to_list_is_still_checked_by_its_digest(world
     # Assert: the receipt omits the file list, keeps the count and stays small.
     section = read_receipt(world.user / "big", "1.0.0").data["app"]
     assert section["files_omitted"] is True and "files" not in section and section["count"] == 6
-    assert receipt.stat().st_size < MAX_RECEIPT_BYTES and world.one("check", "big").status == "healthy"
+    assert receipt.stat().st_size < MAX_RECEIPT_BYTES and world.one("verify", "big").status == "healthy"
 
-    # Change one file and check again.
+    # Change one file and verify again.
     (world.user / "big" / "1.0.0" / "App" / "lib" / "file00007.dat").write_text("changed", encoding="utf-8")
-    result = world.one("check", "big")
+    result = world.one("verify", "big")
 
     assert not result.ok and "app-modified" in kinds(result) and "too many files" in result.details["problems"][0]["message"]
 
 
-def test_an_elevated_check_does_not_read_the_users_environment(elevated_world: World) -> None:
+def test_an_elevated_verify_does_not_read_the_users_environment(elevated_world: World) -> None:
     """An elevated run verifies system-scope effects only and never asks the user's environment."""
     elevated_world.publish("tool", "1.0.0", mode="system", tables=FULL)
     assert elevated_world.one("install", "tool").ok
     elevated_world.fake.registry_log.clear()
 
-    result = elevated_world.one("check", "tool")
+    result = elevated_world.one("verify", "tool")
 
     assert result.ok and {access.scope for access in elevated_world.fake.registry_log} == {"system"}

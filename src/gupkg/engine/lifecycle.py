@@ -1,24 +1,26 @@
-"""The public entry points of the engine: check-updates, install, update, switch, uninstall, cleanup, check and repair.
+"""The public entry points of the engine: install, update, switch, uninstall, cleanup, verify and repair.
 
-Each entry point takes explicit targets, resolves every target once (install mode, root, package, registry entry),
-runs the targets one after another, continues past a failure and returns
-typed results. Nothing here prints or asks: a front end renders the results and the events, supplies a ``confirm``
-callable for the questions the design allows (``uninstall --purge``), and may stop the run
+``update`` of a bare name first asks the package's vendor with its recipe and writes and prepares a newer version
+(``gupkg.engine.lookup``), then switches to the newest prepared local version like an install. Each entry point takes
+explicit targets, resolves every target once (install mode, root, package, registry entry), runs the targets one after
+another, continues past a failure and returns typed results. Nothing here prints: a front end renders the results and the
+events, supplies a ``confirm`` callable for the questions the design allows (``uninstall --purge``, several targets, a
+download nothing vouches for under ``checksum.missing = "ask"``), and may stop the run
 between packages (decision D37: the package that is running finishes cleanly, the rest are reported as skipped).
 ``plan`` resolves and plans without changing anything and returns the data of ``--plan --json``.
 
 Usage and API
 -------------
 Build an ``Engine`` and call ``run_batch(engine, requests)`` with ``Request`` objects, or one of the named wrappers
-(``check_updates``, ``install``, ``update``, ``switch``, ``uninstall``, ``cleanup``, ``check``, ``repair``). The result is
-a ``BatchResult``; ``plan(engine, requests)`` returns plans (and failures) instead. ``cleanup_root`` prunes what belongs
+(``install``, ``update``, ``switch``, ``uninstall``, ``cleanup``, ``verify``, ``repair``). The result is a
+``BatchResult``; ``plan(engine, requests)`` returns plans (and failures) instead. ``cleanup_root`` prunes what belongs
 to a whole root: logs beyond the retention and registry trees that are not the active one.
 
 Implementation Approach
 -----------------------
 A target is resolved inside the scope of the run by ``gupkg.targets.resolve_target`` (which applies the admission rules of
-an elevated run), the catalog decides which version is chosen (never running a tracker, decision D11), the planner turns
-the choice into data, and the executor runs it. Every exception of one target becomes that target's failed result, so a
+an elevated run), the catalog decides which local version is chosen (the tracker runs only in the look of ``update``), the
+planner turns the choice into data, and the executor runs it. Every exception of one target becomes that target's failed result, so a
 batch never stops half way because of one package.
 """
 
@@ -32,7 +34,16 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
-from ..catalog.catalog import Candidate, Catalog, CatalogError, NoValidVersion, NoVersionKnown, NotFound, NotInstalled
+from ..catalog.catalog import (
+    Candidate,
+    Catalog,
+    CatalogError,
+    NeedsRepair,
+    NoValidVersion,
+    NoVersionKnown,
+    NotFound,
+    NotInstalled,
+)
 from ..catalog.local import DATA_DIR_NAME, is_inside
 from ..catalog.record import read_install_record, write_install_record
 from ..catalog.registry import cache_state, registry_cache_dir
@@ -68,10 +79,10 @@ from ..targets import ResolvedTarget, TargetRequest, resolve_target
 from ..report.events import Diagnostic, Error, Prompt, Step, Warning, emit, package_scope
 from ..report.logfile import prune_logs
 from ..services.safepath import remove_tree
-from .checkupdates import check_updates_one, plan_check
 from .context import Engine
+from .lookup import look_one, plan_one
 from .effects import desired_effects, effect_context, find_unowned, verify_each
-from .errors import failure
+from .errors import failure, with_details
 from .effects import launchers_find_gupkg
 from .executor import (
     ExecutionInput,
@@ -109,41 +120,6 @@ WORK_MIN_AGE = timedelta(hours=24)
 # ---------------------------------------------------------------------------
 
 
-def check_updates(
-    engine: Engine, selectors: Sequence[str], *, no_download: bool = False, skip: str | None = None,
-    check_registry: bool | None = None, check_upstream: bool | None = None, check_only: bool = False,
-) -> BatchResult:
-    """Ask the sources of the named packages and write (and by default populate) their new versions; activate nothing.
-
-    Parameters
-    ----------
-    engine : Engine
-        The machine and the callbacks of the run.
-    selectors : sequence of str
-        The package names, paths or ``name@version`` selectors to act on.
-    no_download : bool
-        Write the new version directory but do not populate it.
-    skip : str or None
-        The checksum-skip option of the command line.
-    check_registry : bool or None
-        Whether the followed registry is a source (``None``: yes).
-    check_upstream : bool or None
-        Whether the tracker is a source (``None``: only when the registry is not one).
-    check_only : bool
-        Report what the sources offer and write no version.
-
-    Returns
-    -------
-    BatchResult
-        One ``PackageResult`` per target, in order.
-    """
-    return run_batch(engine, [
-        Request("check-updates", item, no_download=no_download, skip=skip, check_registry=check_registry,
-                check_upstream=check_upstream, check_only=check_only)
-        for item in selectors
-    ])
-
-
 def install(
     engine: Engine, selectors: Sequence[str], *, refresh: bool = False, skip: str | None = None, overwrite: Sequence[str] = (),
 ) -> BatchResult:
@@ -173,10 +149,12 @@ def install(
 
 
 def update(
-    engine: Engine, selectors: Sequence[str], *, skip: str | None = None, download_only: bool = False,
-    overwrite: Sequence[str] = (),
+    engine: Engine, selectors: Sequence[str], *, skip: str | None = None, check_only: bool = False,
+    download_only: bool = False, overwrite: Sequence[str] = (),
 ) -> BatchResult:
-    """Activate the newest known version of each installed package; ``download_only`` prepares it and stops.
+    """Ask each package's vendor for its newest version, download and verify it, and switch to it (issue 038 §3.1).
+
+    ``name@version`` switches to that local version without asking the vendor.
 
     Parameters
     ----------
@@ -186,8 +164,10 @@ def update(
         The package names, paths or ``name@version`` selectors to act on.
     skip : str or None
         The checksum-skip option of the command line.
+    check_only : bool
+        Ask the vendor and report what is newer; write nothing.
     download_only : bool
-        Prepare the new version without activating or integrating it.
+        Write and prepare the newer version without switching to it.
     overwrite : sequence of str
         The kinds of unowned file that may be replaced (``--overwrite=KINDS``).
 
@@ -197,7 +177,8 @@ def update(
         One ``PackageResult`` per target, in order.
     """
     return run_batch(engine, [
-        Request("update", item, skip=skip, download_only=download_only, overwrite=tuple(overwrite)) for item in selectors
+        Request("update", item, skip=skip, check_only=check_only, download_only=download_only, overwrite=tuple(overwrite))
+        for item in selectors
     ])
 
 
@@ -272,7 +253,7 @@ def cleanup(
     return run_batch(engine, [Request("cleanup", item, keep=keep, bundled=bundled, sweep=sweep) for item in selectors])
 
 
-def check(engine: Engine, selectors: Sequence[str], *, fix: bool = False) -> BatchResult:
+def verify(engine: Engine, selectors: Sequence[str], *, fix: bool = False) -> BatchResult:
     """Report the health of the named packages; ``fix`` re-applies integration and rebuilds a missing ``App``.
 
     Parameters
@@ -289,7 +270,7 @@ def check(engine: Engine, selectors: Sequence[str], *, fix: bool = False) -> Bat
     BatchResult
         One ``PackageResult`` per target, in order.
     """
-    return run_batch(engine, [Request("check", item, fix=fix) for item in selectors])
+    return run_batch(engine, [Request("verify", item, fix=fix) for item in selectors])
 
 
 def link(engine: Engine, selector: str, entry: str | None = None, *, unlink: bool = False) -> BatchResult:
@@ -616,8 +597,8 @@ def _run_one(engine: Engine, target: _Target, sole: bool) -> PackageResult:
 
 
 def _held(engine: Engine, request: Request, context: Scope, name: str, path: Path):
-    """Return the lock one operation holds on one package: every operation that changes it, never a read-only check."""
-    changes = request.operation != "check" or request.fix
+    """Return the lock one operation holds on one package: every operation that changes it, never a read-only verify."""
+    changes = request.operation != "verify" or request.fix
     if not changes or not _safe_name(name) or path == context.root:
         return nullcontext()
     return package_lock(engine.system, path, request.operation, engine.now, scope=context)
@@ -630,10 +611,11 @@ def _safe_name(name: str) -> bool:
 
 def _dispatch(engine: Engine, target: _Target) -> PackageResult:
     """Run the operation of the request on its resolved target."""
-    # Route the request to the handler of its operation; ``check`` is the default.
+    # Route the request to the handler of its operation; ``verify`` is the default. An update of a bare name asks the vendor
+    # first; ``name@version`` switches to that local version.
     operation = target.request.operation
-    if operation == "check-updates":
-        return check_updates_one(engine, target.request, target.resolved, target.catalog, target.resolved.settings)
+    if operation == "update" and not _names_version(target):
+        return _update(engine, target)
     # The remaining operations each have their own handler.
     if operation in ("install", "update", "switch", "repair"):
         return _install_like(engine, target)
@@ -643,18 +625,18 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
         return _cleanup(engine, target)
     if operation == "link":
         return _link(engine, target)
-    return _check(engine, target)
+    return _verify(engine, target)
 
 
 def _plan_one(engine: Engine, target: _Target) -> InstallPlan:
     """Plan one resolved target for ``--plan`` (nothing is changed)."""
-    # Operations with their own planner delegate to it.
+    # An update of a bare name asks the vendor, which a plan never does: it plans the look; the others plan the install.
     request, context = target.request, target.resolved.scope
+    if request.operation == "update" and not _names_version(target):
+        _require_updatable(target)
+        return plan_one(engine, request, target.resolved, target.catalog)
     if request.operation in ("install", "update", "switch", "repair"):
         return _prepare_install(engine, target, execute=False).plan
-    # A tracker run is planned by the check-updates module.
-    if request.operation == "check-updates":
-        return plan_check(engine, request, target.resolved, target.catalog)
     # The remaining operations get a one-phase plan carrying their own details.
     view = _view(target)
     if request.operation == "uninstall":
@@ -695,6 +677,72 @@ def _install_like(engine: Engine, target: _Target) -> PackageResult:
         for step in reversed(undo):
             step()
         raise
+
+
+def _update(engine: Engine, target: _Target) -> PackageResult:
+    """Run ``update`` of one package: ask its vendor, write and prepare a newer version, then switch to it (issue 038 §3.1).
+
+    ``--check-only`` and ``--download-only`` stop after the look; they also work on a local package that is not installed. The
+    switch is the install-like update of the newest prepared local version, so it keeps the old version and ``switch`` rolls back.
+    """
+    request = target.request
+    view = _require_updatable(target)
+
+    # Look: the vendor's newest version is written and prepared; a refusal, --check-only and --download-only stop here.
+    looked = look_one(engine, request, target.resolved, target.catalog, target.resolved.settings)
+    if not looked.ok or looked.status != "prepared" or request.check_only or request.download_only:
+        return looked
+
+    # Switch: read the package again (it has a new version now), check its mode, and activate the newest prepared version.
+    fresh = _Target(request, replace(target.resolved, resolved=target.catalog.resolve(view.name)), target.catalog)
+    fresh.names = target.names
+    _require_supported_mode(fresh)
+    switched = _install_like(engine, fresh)
+    return with_details(
+        replace(switched, warnings=(*looked.warnings, *switched.warnings)),
+        {"look": {key: value for key, value in looked.details.items() if key != "notes"}},
+    )
+
+
+def _require_updatable(target: _Target) -> PackageView:
+    """Return the package view of an update of a bare name, after checking what a full update needs (the run and ``--plan`` agree).
+
+    A full update needs a healthy installed package before anything is downloaded; ``--check-only`` and ``--download-only`` need only
+    a package root.
+
+    Raises
+    ------
+    NotInstalled
+        If the target is not a local package, or a full update names a package that is not installed.
+    NeedsRepair
+        If a full update names a broken package.
+    """
+    request = target.request
+    view = _view(target)
+    if not (request.check_only or request.download_only):
+        if view.broken_reasons:
+            raise NeedsRepair(
+                f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); run `gupkg verify {view.name} --fix` or "
+                f"`gupkg install {view.name}`"
+            )
+        if view.installed is None:
+            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {view.name}`")
+    return view
+
+
+def _names_version(target: _Target) -> bool:
+    """Return whether the target names one version (``name@version``): an update then switches to it without asking the vendor.
+
+    Raises
+    ------
+    PlanError
+        For ``update name@version --check-only``: a named version is never looked up at the vendor.
+    """
+    selection = target.resolved.resolved
+    named = selection is not None and selection.named_version
+    if named and target.request.operation == "update" and target.request.check_only:
+        raise PlanError(f"--check-only asks the vendor for the newest version, so it takes a name, not {target.request.selector}")
+    return named
 
 
 def _drop_copy(catalog: Catalog, name: str, context: Scope, copied: CopyResult) -> None:
@@ -1170,13 +1218,13 @@ def cleanup_root(engine: Engine, context: Scope, settings: Settings) -> dict[str
 
 
 # ---------------------------------------------------------------------------
-# Check
+# Verify
 # ---------------------------------------------------------------------------
 
 
-def _check(engine: Engine, target: _Target) -> PackageResult:
+def _verify(engine: Engine, target: _Target) -> PackageResult:
     """Diagnose one package; with ``--fix`` run the repair plan for what can be repaired, then diagnose again."""
-    # A check needs a package to diagnose.
+    # A verify needs a package to diagnose.
     request, resolved = target.request, target.resolved
     context, settings = resolved.scope, resolved.settings
     selection = resolved.resolved
@@ -1199,11 +1247,11 @@ def _check(engine: Engine, target: _Target) -> PackageResult:
         # Diagnose the repaired package again so the result shows what is left.
         view = target.catalog.describe(view.name)
         diagnosis = diagnose(engine.system, view, mode=context.mode, record_manifest=record_manifest, owners=owners)
-    return _check_result(view, context, diagnosis, fixed)
+    return _verify_result(view, context, diagnosis, fixed)
 
 
 def _repair(engine: Engine, target: _Target, diagnosis: Diagnosis) -> PackageResult:
-    """Run the install repair plan for ``check --fix``: it writes every effect the package owns again, the drifted ones among them."""
+    """Run the install repair plan for ``verify --fix``: it writes every effect the package owns again, the drifted ones among them."""
     # The active version must be a valid version directory to be repaired.
     view = target.resolved.resolved.view
     context = target.resolved.scope
@@ -1240,8 +1288,8 @@ def _repair(engine: Engine, target: _Target, diagnosis: Diagnosis) -> PackageRes
     return execute_install(engine, run)
 
 
-def _check_result(view: PackageView, context: Scope, diagnosis: Diagnosis, fixed: Sequence[str]) -> PackageResult:
-    """Build the result of ``check``: healthy or not, with every problem and note."""
+def _verify_result(view: PackageView, context: Scope, diagnosis: Diagnosis, fixed: Sequence[str]) -> PackageResult:
+    """Build the result of ``verify``: healthy or not, with every problem and note."""
     # Describe the findings in the result and show each one on screen.
     healthy = diagnosis.healthy
     details = {
@@ -1260,7 +1308,7 @@ def _check_result(view: PackageView, context: Scope, diagnosis: Diagnosis, fixed
     if not diagnosis.installed and healthy:
         status = "not-installed"
     return PackageResult(
-        view.name, "check", healthy, status, view.installed.version if view.installed else None, None, context.mode,
+        view.name, "verify", healthy, status, view.installed.version if view.installed else None, None, context.mode,
         0 if healthy else 3,
         None if healthy else {"code": "unhealthy", "message": "; ".join(item.message for item in diagnosis.problems)},
         None, None, (), details,

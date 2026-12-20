@@ -1,7 +1,8 @@
 """Cover the per-package lock: a second run is refused, a stale lock is reclaimed, cleanup leaves a run in flight alone.
 
-Behaviour covered: an install, update, uninstall or ``check --fix`` of a package held by a living run fails with exit
-status 3 naming the holder and changes nothing, and the holder's lock stays; ``check`` and ``list`` only observe and take none;
+Behaviour covered: an install, update (also ``--download-only``), uninstall or ``verify --fix`` of a package held by a living
+run fails with exit status 3 naming the holder and changes nothing, and the holder's lock stays; ``verify`` and ``list`` only
+observe and take none;
 a lock whose process is gone, one older than a day and an unreadable old one are reclaimed; an unreadable brand-new one and
 one of another host with a living-looking age are respected; ``cleanup`` of a package the user NAMES that is locked fails
 with ``package-busy`` (exit 3), while a root-wide sweep (``sweep=True``) leaves it alone as ``locked`` without failing, and
@@ -75,12 +76,15 @@ def test_a_second_install_is_refused_naming_the_holder_and_the_holders_lock_stay
     assert (package / "current").resolve() == before and "othertoken" in lock.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("operation", ["install", "uninstall", "cleanup", "check-updates"])
-def test_every_operation_that_changes_a_package_takes_the_lock(world_with_tool_update: World, operation: str) -> None:
-    """Install, uninstall, cleanup and check-updates see a living holder and fail with `package-busy` (exit 3), naming it."""
+@pytest.mark.parametrize("operation, options", [
+    pytest.param("install", {}, id="install"), pytest.param("uninstall", {}, id="uninstall"),
+    pytest.param("cleanup", {}, id="cleanup"), pytest.param("update", {"download_only": True}, id="update-download-only"),
+])
+def test_every_operation_that_changes_a_package_takes_the_lock(world_with_tool_update: World, operation: str, options: dict) -> None:
+    """Install, uninstall, cleanup and update --download-only see a living holder and fail with `package-busy` (exit 3), naming it."""
     hold(world_with_tool_update, world_with_tool_update.user / "tool")
 
-    result = world_with_tool_update.one(operation, "tool")
+    result = world_with_tool_update.one(operation, "tool", **options)
 
     assert not result.ok and result.exit_code == 3 and result.error["code"] == "package-busy" and str(OTHER_PID) in result.error["message"]
 
@@ -98,12 +102,12 @@ def test_a_cleanup_sweep_leaves_a_busy_package_alone_without_failing(world_with_
     assert "Left alone (in use by another run): tool" in batch.summary() and "after cancel" not in batch.summary()
 
 
-def test_check_reads_only_but_check_fix_takes_the_lock(world_with_tool_update: World) -> None:
-    """A plain check works while another run holds the package; --fix is refused."""
+def test_verify_reads_only_but_verify_fix_takes_the_lock(world_with_tool_update: World) -> None:
+    """A plain verify works while another run holds the package; --fix is refused."""
     hold(world_with_tool_update, world_with_tool_update.user / "tool")
 
-    assert world_with_tool_update.one("check", "tool").ok
-    refused = world_with_tool_update.one("check", "tool", fix=True)
+    assert world_with_tool_update.one("verify", "tool").ok
+    refused = world_with_tool_update.one("verify", "tool", fix=True)
 
     assert not refused.ok and refused.error["code"] == "package-busy"
 
@@ -186,6 +190,7 @@ def test_the_lock_is_released_after_a_failure_an_exception_and_a_cancel(world_wi
     # Arrange: an installed package with a tracker.
     package = world_with_tool_update.user / "tool"
     # A refused install leaves no lock.
+    world_with_tool_update.write_app_settings(tables='[checksum]\nmissing = "refuse"\n')
     world_with_tool_update.publish("other", "1.0.0", hashed=False)
     refused = world_with_tool_update.one("install", "other")
     assert not refused.ok and not lock_path(world_with_tool_update.user / "other").exists()
@@ -237,6 +242,7 @@ def test_a_package_folder_made_for_the_lock_is_removed_when_nothing_came_to_live
 
 def test_a_refused_first_install_from_a_distribution_leaves_no_lock_behind(world_with_tool_update: World) -> None:
     """A distribution install that the checksum rules refuse releases its lock, in a package that did not exist."""
+    world_with_tool_update.write_app_settings(tables='[checksum]\nmissing = "refuse"\n')
     world_with_tool_update.publish("fresh", "1.0.0", hashed=False, root=world_with_tool_update.base / "downloads")
 
     result = world_with_tool_update.one("install", str(world_with_tool_update.base / "downloads" / "fresh" / "1.0.0"))

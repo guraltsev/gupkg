@@ -2,8 +2,8 @@
 
 Behaviour covered: ``uninstall --purge`` with a file that another program holds open names the file, says the package is already
 uninstalled and its folder left, and gives the command to run again (which then succeeds); an ``update`` that fails after ``current``
-moved says which step failed and what ``current`` points to; ``check`` and ``check --fix`` report a package that has versions and a
-shim but no ``current``, and a package with nothing left stays ``not-installed``; ``check --fix`` of a missing shipped App says how to
+moved says which step failed and what ``current`` points to; ``verify`` and ``verify --fix`` report a package that has versions and a
+shim but no ``current``, and a package with nothing left stays ``not-installed``; ``verify --fix`` of a missing shipped App says how to
 reinstall; ``self status`` reports a gupkg package without ``current``.
 
 Real: the engine, the catalog, real folders and junctions, and (on Windows) a file held open with no sharing. Mocked: ``FakeSystem``.
@@ -114,7 +114,7 @@ def test_an_update_that_fails_after_current_moved_says_which_step_failed_and_whe
     message = failed.error["message"]
     assert message.startswith("the Finish step failed:")
     assert "The package is now on 1.1.0: `current` points to 1.1.0; version 1.0.0 is kept." in message
-    assert "`gupkg check tool` shows its state" in message and "`gupkg switch tool 1.0.0` returns to the old version" in message
+    assert "`gupkg verify tool` shows its state" in message and "`gupkg switch tool 1.0.0` returns to the old version" in message
     assert Path(os.path.realpath(world_with_shipped_tool.user / "tool" / "current")).name == "1.1.0" and shim_file(world_with_shipped_tool).is_file()
 
 
@@ -129,18 +129,18 @@ def test_a_failure_before_current_moves_keeps_its_own_message(world_with_shipped
     assert Path(os.path.realpath(world_with_shipped_tool.user / "tool" / "current")).name == "1.0.0"
 
 
-# -- 3. check with current missing ------------------------------------------------------------------------------------
+# -- 3. verify with current missing -----------------------------------------------------------------------------------
 
 
-def test_check_reports_a_package_whose_current_is_missing_and_check_fix_changes_nothing(world_with_shipped_tool: World) -> None:
+def test_verify_reports_a_package_whose_current_is_missing_and_fix_changes_nothing(world_with_shipped_tool: World) -> None:
     """A package with a version and a shim but no `current` is a problem of that package, with the command that fixes it."""
     # Arrange: an installed package whose ``current`` folder is gone.
     package = world_with_shipped_tool.user / "tool"
     os.rmdir(package / "current")
 
-    # Check with and without ``--fix``: both report the problem and neither changes anything.
+    # Verify with and without ``--fix``: both report the problem and neither changes anything.
     for fix in (False, True):
-        result = world_with_shipped_tool.one("check", "tool", fix=fix)
+        result = world_with_shipped_tool.one("verify", "tool", fix=fix)
 
         assert not result.ok and result.status == "unhealthy" and result.exit_code == 3
         kinds = [item["kind"] for item in result.details["problems"]]
@@ -153,14 +153,14 @@ def test_check_reports_a_package_whose_current_is_missing_and_check_fix_changes_
 
     # Reinstalling repairs it.
     assert world_with_shipped_tool.one("install", "tool").ok
-    assert world_with_shipped_tool.one("check", "tool").status == "healthy"
+    assert world_with_shipped_tool.one("verify", "tool").status == "healthy"
 
 
 def test_a_package_with_versions_and_no_integration_left_stays_not_installed(world_with_shipped_tool: World) -> None:
-    """After a plain uninstall (no shim, no `current`) check says not-installed, as before."""
+    """After a plain uninstall (no shim, no `current`) verify says not-installed."""
     assert world_with_shipped_tool.one("uninstall", "tool").ok
 
-    result = world_with_shipped_tool.one("check", "tool")
+    result = world_with_shipped_tool.one("verify", "tool")
 
     assert result.ok and result.status == "not-installed" and result.details["problems"] == []
 
@@ -196,17 +196,17 @@ def test_self_status_of_a_source_checkout_does_not_look_for_current(tmp_path: Pa
     assert isinstance(world.location, RunningGupkg) and world.location.kind == "source"
 
 
-# -- 5. check --fix with a missing shipped App ------------------------------------------------------------------------
+# -- 5. verify --fix with a missing shipped App -----------------------------------------------------------------------
 
 
-def test_check_fix_of_a_missing_shipped_app_says_how_to_restore_it(world_with_shipped_tool: World) -> None:
+def test_verify_fix_of_a_missing_shipped_app_says_how_to_restore_it(world_with_shipped_tool: World) -> None:
     """With the App gone and the shim deleted, --fix cannot rebuild a shipped App: the line says so and names the reinstall command."""
     import shutil
 
     shutil.rmtree(world_with_shipped_tool.user / "tool" / "1.0.0" / "App")
     shim_file(world_with_shipped_tool).unlink()
 
-    result = world_with_shipped_tool.one("check", "tool", fix=True)
+    result = world_with_shipped_tool.one("verify", "tool", fix=True)
 
     assert not result.ok and result.exit_code == 2
     assert result.error["message"] == (

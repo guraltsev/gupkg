@@ -2,7 +2,7 @@
 
 Behaviour covered: a distribution folder with no registry fingerprint is installed and labelled *origin not verified*; with a
 matching fingerprint it is labelled *verified against registry main*; with a mismatching one the install is refused and the
-machine is unchanged; after an install, changing a file of the version directory makes ``check`` report the mismatch; the copy
+machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch; the copy
 never overwrites a diverging directory; the Mark of the Web is not copied and the receipt records it; a registry-only package is copied in with its tracker; a registry that has only a tracker is
 copied and the install stops with a hint.
 
@@ -47,7 +47,7 @@ def test_a_distribution_without_a_registry_fingerprint_is_labelled_origin_not_ve
     package = world.user / "tool"
     assert result.ok and (package / "1.0.0" / "App" / "app.exe").is_file() and (package / "current").is_dir()
     assert read_receipt(package, "1.0.0").data["checksum"] == {"decision": "origin-not-verified"}
-    assert [note["message"] for note in world.one("check", "tool").details["notes"] if note["kind"] == "unverified"] == ["origin not verified"]
+    assert [note["message"] for note in world.one("verify", "tool").details["notes"] if note["kind"] == "unverified"] == ["origin not verified"]
     assert folder.is_dir()
 
 
@@ -60,17 +60,18 @@ def test_a_distribution_with_a_matching_fingerprint_is_verified_against_the_regi
 
     record = read_receipt(world.user / "tool", "1.0.0").data["checksum"]
     assert result.ok and record == {"decision": "registry-fingerprint", "registry": "main"}
-    assert not [note for note in world.one("check", "tool").details["notes"] if note["kind"] == "unverified"]
+    assert not [note for note in world.one("verify", "tool").details["notes"] if note["kind"] == "unverified"]
 
 
 def test_a_published_fingerprint_is_accepted_for_a_version_without_a_hash_and_one_changed_byte_is_refused(world: World) -> None:
     """A registry version that has no sha256, with the fingerprint the registry published for it.
 
     The engine computes the same value (`gupkg.services.fingerprint`, one implementation): the copy passes verification (the install
-    then stops at the checksum rules, because this version is unpinned and has no sha256), and a copy with one byte changed is refused,
+    then stops at the checksum rules, because this version is unpinned, has no sha256 and `checksum.missing` refuses it), and a copy with one byte changed is refused,
     naming the file, with nothing left in the root.
     """
-    # Arrange: a registry version that publishes a fingerprint instead of a hash, and a copy of it.
+    # Arrange: a root that refuses unhashed downloads, a registry version that publishes a fingerprint instead of a hash, and a copy of it.
+    world.write_app_settings(tables='[checksum]\nmissing = "refuse"\n')
     version = world.publish("tool", "1.0.0", hashed=False, root=world.base / "registry-src", tables=SHIM)
     write_launchers(version)
     world.registry({"tool": {"versions": {"1.0.0": version}}}, published_raw={"tool/1.0.0": fingerprint_directory(version)})
@@ -112,8 +113,8 @@ def test_a_bundled_install_verifies_a_registry_copy_before_it_adds_the_bundled_g
     world.publish("tool", "1.1.0", tables=SHIM, root=world.base / "registry-src")
     world.registry({"tool": {"versions": {"1.1.0": world.base / "registry-src" / "tool" / "1.1.0"}}}, fingerprints=[("tool", "1.1.0")])
 
-    # Act: update the package.
-    result = world.one("update", "tool")
+    # Act: update the package to the registry's version.
+    result = world.one("update", "tool@1.1.0")
 
     # Assert: the bundled gupkg moves to the new version, and the registry copy is verified.
     assert result.ok and result.version == "1.1.0"
@@ -137,7 +138,7 @@ def test_a_shipped_app_is_labelled_as_not_covered_by_the_registry_fingerprint(wo
     receipt = read_receipt(world.user / "tool", "1.0.0").data
     assert result.ok and receipt["checksum"]["decision"] == "registry-fingerprint" and receipt["origin"]["app_covered"] is False
     assert any("verified (App not covered)" in warning for warning in result.warnings)
-    notes = world.one("check", "tool").details["notes"]
+    notes = world.one("verify", "tool").details["notes"]
     assert [note["kind"] for note in notes if note["kind"] == "verified-partly"] == ["verified-partly"]
     assert "verified (App not covered)" in next(note["message"] for note in notes if note["kind"] == "verified-partly")
 
@@ -180,7 +181,7 @@ def test_a_version_without_a_shipped_app_has_no_such_label(world: World) -> None
     world.one("install", str(folder))
 
     assert "app_covered" not in read_receipt(world.user / "tool", "1.0.0").data.get("origin", {})
-    assert not [note for note in world.one("check", "tool").details["notes"] if note["kind"] == "verified-partly"]
+    assert not [note for note in world.one("verify", "tool").details["notes"] if note["kind"] == "verified-partly"]
 
 
 def test_a_distribution_with_a_mismatching_fingerprint_is_refused_and_nothing_changes(world: World) -> None:
@@ -203,15 +204,15 @@ def test_a_distribution_with_a_mismatching_fingerprint_is_refused_and_nothing_ch
     assert world.fake.shortcuts() == {} and world.fake.broadcasts == 0
 
 
-def test_check_reports_a_changed_file_of_the_version_directory_against_the_registry(world: World) -> None:
-    """After a verified install, editing the version directory makes `check` report the fingerprint mismatch and the file."""
+def test_verify_reports_a_changed_file_of_the_version_directory_against_the_registry(world: World) -> None:
+    """After a verified install, editing the version directory makes `verify` report the fingerprint mismatch and the file."""
     folder = distribution(world)
     world.registry({"tool": {"versions": {"1.0.0": folder}}}, fingerprints=[("tool", "1.0.0")])
     world.one("install", str(folder))
-    assert world.one("check", "tool").ok
+    assert world.one("verify", "tool").ok
     (world.user / "tool" / "1.0.0" / "pkg.local" / "populate.cmd").write_text("rem edited\n", encoding="utf-8")
 
-    result = world.one("check", "tool")
+    result = world.one("verify", "tool")
 
     problems = {item["kind"]: item["message"] for item in result.details["problems"]}
     assert not result.ok and "populate.cmd" in problems["registry-fingerprint"]
@@ -317,8 +318,8 @@ def test_a_registry_version_copied_into_a_bundled_install_carries_the_packages_o
     # A newer version appears in the registry.
     world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "new"}}, "tables": SHIM}})
 
-    # Act: update the package.
-    result = world.one("update", "tool")
+    # Act: update the package to the registry's version.
+    result = world.one("update", "tool@1.2.0")
 
     # Assert: the new version carries the package's own gupkg exactly when no root gupkg exists.
     new = world.user / "tool" / "1.2.0"
@@ -327,14 +328,14 @@ def test_a_registry_version_copied_into_a_bundled_install_carries_the_packages_o
 
 
 def test_a_registry_with_only_a_tracker_copies_it_and_stops_with_a_hint(world: World) -> None:
-    """Case R with no pinned version: the tracker is copied in and the install says to run check-updates first."""
+    """Case R with no pinned version: the tracker is copied in and the install says to run `update --download-only` first."""
     tracker = world.tracker("tool", root=world.base / "scratch").joinpath("pkg.toml").read_text(encoding="utf-8")
     world.registry({"tool": {"versions": {}, "tracker": tracker}})
     world.fake.fetch_log.clear()
 
     result = world.one("install", "tool")
 
-    assert not result.ok and "check-updates tool" in result.error["message"] and world.fake.fetch_log == []
+    assert not result.ok and "update tool --download-only" in result.error["message"] and world.fake.fetch_log == []
     assert (world.user / "tool" / "_check_updates" / "pkg.toml").is_file() and not (world.user / "tool" / "current").exists()
 
 

@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "command": "install",
   "ok": false,
   "exit_code": 2,

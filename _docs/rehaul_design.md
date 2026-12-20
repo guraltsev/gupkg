@@ -9,6 +9,21 @@ win.
 Tracking issue: `_issues/_closed/issue020-rehaul-epic.md`.
 Supersedes: the manager-mode and `_bootstrap` parts of issues 012 and 013.
 
+> **Superseded in part by issue 038** (`_issues/issue038-direct-updates-and-plain-commands.md`, section 3). This record
+> is kept as written; where it differs, issue 038 and the code win. What changed: `gupkg check-updates` is gone and
+> `gupkg update NAME` asks the vendor (runs the tracker), writes, downloads, verifies and switches (`--check-only` reports,
+> `--download-only` prepares and switches nothing), so D11, D21 (the update-discovery part) and D23 no longer hold. The
+> registries are synchronised once per run by `update` and `install`. The health check `gupkg check [--fix]` is
+> `gupkg verify [--fix]`, and `self check-updates` is `self update --download-only|--check-only`. `--check-registry`,
+> `--check-upstream`, `--no-download`, the setting `check_updates.sources` and the registry-or-upstream question are
+> removed (D56 no longer holds). Hashes belong to one version (the tracker's, the registry's pin of that version and the
+> local version's `sha256`; a disagreement or no match is `checksum-changed`), and a download that nothing vouches for
+> follows `[checksum] missing = install | ask | refuse` for every program; `[manager] checksum_missing` and
+> `model/manager_policy.py` are gone. Settings are schema 5 (schema 4 is refused), the machine interface is `"api": 3`, and
+> removed spellings are usage errors (exit 2) that print the new spelling. `gupkg-manager` has `status`, `update`,
+> `verify`, `repair`, `install`, `uninstall` and `sync`. The tracker launcher keeps the file name `check-updates.cmd` and
+> runs `gupkg update NAME --download-only`.
+
 Issues 016–019 were filed separately on the same day. They cover how gupkg
 itself is built, shipped and started:
 
@@ -428,6 +443,12 @@ One status is derived for display and filtering:
 
 ### 5.3 The cases the manager must handle
 
+> **Superseded in part by issue 038.** The `check-updates <name>` column is now `update <name> --download-only` (and
+> `--check-only` to report): it always runs the recipe (the registry entry's tracker, or the package's own edited copy)
+> and asks no registry-or-upstream question. A full `update <name>` asks the vendor, writes, verifies and switches; it no
+> longer installs only already-known versions. When the vendor cannot be asked and the registry pins a newer version,
+> that pin is installed with a warning.
+
 The owner listed four cases (registry-only, local versions only, local
 tracker, registry plus local), each installed or not. Every combination has
 one defined behaviour. A local package follows the registry entry with the
@@ -544,7 +565,7 @@ This section is the model of issue 035. The owner confirmed D47–D55 on 2026-10
   | Requires elevation | yes | no |
   | Start Menu | `%ProgramData%\Microsoft\Windows\Start Menu\opt` | `%APPDATA%\Microsoft\Windows\Start Menu\opt` |
   | Environment / PATH | `HKLM\…\Session Manager\Environment` | `HKCU\Environment` |
-  | Bin (shims) | `C:\bin` (configurable) | `%USERPROFILE%\bin` (configurable) |
+  | Bin (shims) | `C:\bin` (configurable) | `%APPDATA%\bin` (configurable) |
   | App settings live | where the app puts them (normally per-user profile) | same |
   | gupkg's data (settings, logs, registry cache, state) | `C:\opt\.gupkg\` (admin-only) | `<user root>\.gupkg\` |
 
@@ -739,6 +760,10 @@ target = "$App\\firefox.exe"
 ```
 
 ### 7.4 From tracker to version: `gupkg check-updates`
+
+> **Superseded by issue 038.** These steps are now the first steps of `gupkg update NAME` (engine `lookup.py`, which
+> replaced `checkupdates.py`); `--download-only` stops after them, `--check-only` writes nothing, and a plain `update`
+> goes on to switch. `--no-download` is removed.
 
 `gupkg check-updates firefox` runs these steps, and only these (D21–D23):
 
@@ -1060,6 +1085,12 @@ its `App` is then as verified as the package (section 9.2).
 
 ### 9.1 Verification rule
 
+> **Superseded in part by issue 038.** The known hashes of a version \(V\) are the tracker's discovered hash of \(V\), the
+> registry's pin of \(V\) and the `sha256` of a local version directory \(V\); two that disagree, or a download that
+> matches none, is `checksum-changed` (exit 3). A download with no known hash follows `[checksum] missing`
+> (`install`, the default, records it as unverified with `skipped-setting`; `ask`; `refuse`) in the CLI, `gupkg-tui`
+> and `gupkg-manager` alike. The CLI no longer refuses by default, and `[manager] checksum_missing` is gone.
+
 When the built-in download script downloads a source artifact, during
 `check-updates`, `install` or `update`:
 
@@ -1164,6 +1195,9 @@ gupkg never writes an observed hash into `pkg.toml` automatically.
 `pkg.toml` with `sha256_from = "manual"`. It is a deliberate, reviewable act.
 
 ### 9.3 Update discovery lives only in `_check_updates`
+
+> **Superseded in part by issue 038.** Discovery still lives only in the tracker, but the command that runs it is
+> `gupkg update` (with `--check-only` or `--download-only` to stop early), not `check-updates`.
 
 The owner decided on 2026-10-22 that **a version directory never contains
 update-check functionality** (D10). What a version installs is fixed in its
@@ -1374,6 +1408,11 @@ the **root data directory** `<root>\.gupkg\` of the root they belong to:
 
 ### 10.2 Commands (`gupkg`)
 
+> **Superseded in part by issue 038.** `check-updates` and `self check-updates` are removed (`update
+> [--check-only|--download-only]`, `self update [--check-only|--download-only]`), `check` is `verify`, and
+> `--no-download` is removed; each removed spelling is a usage error (exit 2) that prints the new one. The README's
+> command reference is current.
+
 ```text
 gupkg check-updates <target>... [--no-download] [--skip-checksum]   # run trackers; write and populate new version dirs; activate nothing
 gupkg install  <target>... [--skip-checksum] [--refresh] [--yes]
@@ -1443,7 +1482,7 @@ Removed by issue 035 (D54): the table of 0.17 spellings and their 1.0 replacemen
 The UI programs may import gupkg core for reading and reference (D44, D53), but
 they perform every operation by running `gupkg` as a subprocess through this
 interface. Scripts and any other tool use it the same way, so it is a
-public, versioned contract (`"api": 2`).
+public, versioned contract (`"api": 3` since issue 038; it was 2).
 
 | Option | Meaning |
 | --- | --- |
@@ -1520,6 +1559,11 @@ and every event type.
 
 ## 11. Settings file
 
+> **Superseded in part by issue 038.** The schema is 5. It removes `[check_updates] sources` and
+> `[manager] checksum_missing` and adds `[checksum] missing = "install" | "ask" | "refuse"` (default `install`). A file
+> of schema 4 is refused with a message; the fix is `schema = 5`, removing those two keys and, optionally, setting
+> `[checksum] missing`.
+
 There is one file format, `settings.toml`, with layered locations (schema 4, issue 035 §4.2). A file of schema 3
 is a settings error that names the key to change; there is no reader of old schemas (D54).
 
@@ -1550,7 +1594,7 @@ system = 'C:\opt'
 user = '%USERPROFILE%\opt'
 
 [integration]                 # one table; its defaults depend on the mode of the run
-bin = 'C:\bin'                # system default; user default: '%USERPROFILE%\bin'
+bin = 'C:\bin'                # system default; user default: '%APPDATA%\bin'
 start_menu = '%ProgramData%\Microsoft\Windows\Start Menu\opt'   # user default: '%APPDATA%\Microsoft\Windows\Start Menu\opt'
 integrate = "full"            # full | none ("none": shims in <root>\bin, nothing else written; section 6.1)
 
@@ -2031,6 +2075,14 @@ Rendering rules:
 
 ## 15. The UI programs (`gupkg-tui`, `gupkg-manager`)
 
+> **Superseded in part by issue 038.** `gupkg-manager` has the commands `status [--json]`, `update <names>|--all
+> [--check-only|--download-only]`, `verify <names>|--all [--fix]`, `repair`, `install <names>`, `uninstall <names>
+> [--purge]` and `sync`; `check-updates` and `check` are usage errors. The browser keys are `u`/`U` update, `c`/`C` look
+> for updates (changes nothing), `v` verify, `i`, `x`, `l`, `a`, `s`, `r`; the package view has `u c v V r s x X l g`. The
+> manager no longer decides about missing checksums itself (`model/manager_policy.py` is gone); the CLI applies
+> `[checksum] missing`. Schedules use `gupkg-manager update --all --download-only --yes` and
+> `gupkg-manager update --all --yes`.
+
 The owner decided on 2026-10-22 that the interactive programs are separate
 from the CLI (D12) and from each other (D34). Both ship in the same bundle,
 and both are specified in issue 030.
@@ -2252,6 +2304,10 @@ gupkg-registry/
 Removed by issue 035 (D54): the repository contains no migration code.
 
 ## 19. Decisions
+
+> **Issue 038** supersedes D11, D23 and D56, and the update-discovery name of D21 (`check-updates` is now
+> `update --download-only|--check-only`; the health check `check` is now `verify`). D14's aliases are now
+> `self update [--check-only|--download-only]` for `update gupkg`. See the note at the top.
 
 D1, D3, D4 and D10–D20 are the owner's decisions of 2026-10-22. D21–D46
 were taken by the owner in the review that followed job 07, on the same

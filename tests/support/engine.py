@@ -2,7 +2,7 @@
 
 ``World`` wraps the temporary machine of ``tests.support.mode`` (two roots, an app settings file, a ``FakeSystem``) and an
 ``Engine`` over the one scope of a run on it (user mode, or system mode when the fake machine is elevated). ``World.publish`` writes a pinned version directory into a root and serves its zip artifact from the
-fake's URL map, with the digest in ``pkg.toml`` when asked, so install, update, check-updates and repair run end to end on
+fake's URL map, with the digest in ``pkg.toml`` when asked, so install, update, verify and repair run end to end on
 real folders, real ``current`` junctions and the fake registry, shortcuts and ``PATH``.
 
 Usage and API

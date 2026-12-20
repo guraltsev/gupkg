@@ -76,7 +76,7 @@ def test_an_elevated_run_in_a_user_writable_gupkg_fails_at_start_with_exit_2_and
     world.publish("tool", "1.0.0", mode="system")
     before = tree_snapshot(tmp_path)
 
-    results = [world.cli("install", "tool", "--yes"), world.cli("list"), world.cli("settings", "show"), world.cli("check")]
+    results = [world.cli("install", "tool", "--yes"), world.cli("list"), world.cli("settings", "show"), world.cli("verify")]
 
     assert [item.code for item in results] == [2, 2, 2, 2], [item.err for item in results]
     assert all("admin-only root" in item.err for item in results)
@@ -179,7 +179,7 @@ def test_an_elevated_install_writes_the_events_file_into_the_system_root(cli_ele
     # The events file holds the run's records, ending with the result.
     records = [json.loads(line) for line in run_events.read_text(encoding="utf-8").splitlines()]
     assert records[-1]["event"] == "run_end" and records[-1]["exit_code"] == 0
-    assert records[-1]["result"]["api"] == 2 and records[-1]["result"]["results"][0]["package"] == "tool"
+    assert records[-1]["result"]["api"] == 3 and records[-1]["result"]["results"][0]["package"] == "tool"
     assert any(record["event"] == "log_link" for record in records)
 
 
@@ -216,9 +216,17 @@ def test_the_elevated_sweep_leaves_a_busy_system_package_alone(cli_elevated_worl
 
 
 def test_a_normal_run_cannot_install_a_system_only_package_and_starts_no_process(cli_world: CliWorld) -> None:
-    """No elevated copy of gupkg exists: the refusal names the Start Menu entry and the command, nothing runs, nothing is written."""
+    """No elevated copy of gupkg exists: the refusal names the Start Menu entry and the command, nothing runs, no package is written.
+
+    The install synchronises the root's registry before it resolves the name, so only the registry cache may change.
+    """
     cli_world.publish("tool", "1.0.0", top='modes = ["system"]')
-    before = (tree_snapshot(cli_world.user), tree_snapshot(cli_world.system_root))
+
+    def packages() -> tuple[dict, dict]:
+        """Return both roots without the registry cache that every install of a name refreshes."""
+        return tuple({name: value for name, value in tree_snapshot(root).items() if not name.startswith(".gupkg")} for root in (cli_world.user, cli_world.system_root))
+
+    before = packages()
 
     result = cli_world.cli("install", "tool", "--json")
 
@@ -226,7 +234,7 @@ def test_a_normal_run_cannot_install_a_system_only_package_and_starts_no_process
     assert result.document()["results"][0]["error"]["message"] == SYSTEM_ONLY_REFUSAL.replace("<command> <name>", "install tool")
     assert cli_world.fake.process_log == [] and cli_world.fake.foreground_log == []
     assert not (cli_world.user / "tool" / "current").exists() and not (cli_world.system_root / "tool" / "current").exists()
-    assert (tree_snapshot(cli_world.user), tree_snapshot(cli_world.system_root)) == before
+    assert packages() == before
 
 
 def test_purging_the_root_its_parent_or_a_drive_is_refused_before_anything_is_deleted(cli_world: CliWorld) -> None:

@@ -5,7 +5,7 @@ package of the scope's one root (and, on request, the registry entries that are 
 ``Catalog.resolve`` turns a selector of design 10.1 (``name``, ``name@version``,
 ``registry/name`` or a path) into a view; ``candidates``,
 ``install_candidate``, ``update_candidate``, ``tracker_sync`` and ``compare`` are the pure
-decisions that installs, updates and ``check-updates`` take from a view. The catalog reads
+decisions that installs and updates take from a view. The catalog reads
 disk and never changes it, prints nothing and asks nothing. A tracker is never run: only
 versions already on disk or already in the linked registry are known (decision D11).
 
@@ -93,7 +93,7 @@ class NoVersionKnown(CatalogError):
     def __init__(self, name: str, message: str | None = None) -> None:
         """Build the message of design 5.3 for package *name*, unless *message* says more."""
         self.name = name
-        super().__init__(message or f"no version known yet; run `gupkg check-updates {name}`")
+        super().__init__(message or f"no version known yet; run `gupkg update {name} --download-only`")
 
 
 class NoValidVersion(CatalogError):
@@ -258,7 +258,7 @@ class TrackerSync:
 
 @dataclass(frozen=True)
 class CheckPlan:
-    """What ``check-updates`` does for a package: ``not-local``, ``nothing`` (no tracker) or ``run`` (run the tracker).
+    """What the look of ``update`` does for a package: ``not-local``, ``nothing`` (no tracker) or ``run`` (run the tracker).
 
     Attributes
     ----------
@@ -407,7 +407,7 @@ class Catalog:
         Boundary used to read ``current`` junctions, to ask whether a folder is admin-only, and to verify effects.
     verify_effects : bool, default=False
         Whether ``describe`` compares the install record's effects with the system (it reads
-        the environment and shortcuts; ``check`` turns it on, ``list`` leaves it off).
+        the environment and shortcuts; ``verify`` turns it on, ``list`` leaves it off).
 
     Methods
     -------
@@ -436,7 +436,7 @@ class Catalog:
     tracker_sync
         Decide whether the registry's tracker is copied in, refreshed or kept (design 5.3 rule 2).
     check_updates_plan
-        Decide what ``check-updates`` does for a package (design 5.3, third column).
+        Decide what the look of ``update`` does for a package (design 5.3, third column).
     compare
         Decide whether a tracker result is newer than every known version (decision D21).
     """
@@ -547,7 +547,7 @@ class Catalog:
 
         This is who provides which shim, wrapper, shortcut and environment variable (name ownership): nothing outside the
         run's root is consulted. Only the folder names and the install records are loaded (no version scan, no registry join), and a
-        record that cannot be loaded provides nothing here (``check`` and ``list`` report it).
+        record that cannot be loaded provides nothing here (``verify`` and ``list`` report it).
 
         Returns
         -------
@@ -696,7 +696,7 @@ class Catalog:
         ------
         NoVersionKnown
             If there is no version at all (a package with only a tracker): the caller reports
-            ``no version known yet; run `gupkg check-updates <name>``` and makes no request.
+            ``no version known yet; run `gupkg update <name> --download-only``` and makes no request.
         NoValidVersion
             If the package has version directories and every one of them is invalid.
         """
@@ -730,27 +730,28 @@ class Catalog:
         Returns
         -------
         Candidate or None
-            The newest of the valid local versions and the followed registry's pinned versions
-            that is newer than ``current``, or ``None`` when the package is up to date.
+            The newest valid local version that is newer than ``current``, or ``None`` when there is none. The registry's
+            pinned versions vouch for hashes only (issue 038 §3.3): ``update`` writes the vendor's version into the package
+            root before it chooses.
 
         Raises
         ------
         NotInstalled
             If the package is not installed (decision D9).
         NeedsRepair
-            If the package is broken; the hint names ``check --fix`` and ``install``.
+            If the package is broken; the hint names ``verify --fix`` and ``install``.
         """
         # Only a healthy installed package can be updated.
         if view.broken_reasons:
             raise NeedsRepair(
                 f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); "
-                f"run `gupkg check --fix` or `gupkg install {view.name}`"
+                f"run `gupkg verify {view.name} --fix` or `gupkg install {view.name}`"
             )
         if view.installed is None:
             raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {view.name}`")
 
-        # Candidates are newest first, so the first one is the update, if any.
-        found = self.candidates(view)
+        # Candidates are newest first and only newer than ``current``, so the first local one is the update, if any.
+        found = [item for item in self.candidates(view) if item.source == "local"]
         return found[0] if found else None
 
     def pick_version(self, view: PackageView, version: str) -> Candidate:
@@ -823,7 +824,7 @@ class Catalog:
         return TrackerSync("refresh", "the registry's tracker changed and the local copy is unedited", registry_tracker)
 
     def check_updates_plan(self, view: PackageView) -> CheckPlan:
-        """Decide what ``check-updates`` does for a package (design 5.3, third column).
+        """Decide what the look of ``update`` does for a package (design 5.3, third column).
 
         Parameters
         ----------

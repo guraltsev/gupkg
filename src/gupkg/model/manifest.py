@@ -1516,7 +1516,7 @@ def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKi
         if track is None and "track" not in data:
             collector.error("track", f"a tracker ({TRACKER_DIR_NAME}) needs a [track] table")
         if source.sha256 is not None or source.sha256_from is not None:
-            collector.error("source", "a tracker has no sha256 or sha256_from: check-updates sets them from a discovered checksum")
+            collector.error("source", "a tracker has no sha256 or sha256_from: update sets them from a discovered checksum")
     elif source.checksum is not None:
         collector.error(
             "source.checksum",

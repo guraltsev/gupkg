@@ -3,7 +3,7 @@ description = "gupkg package manager"
 project_url = "https://github.com/guraltsev/gupkg"
 modes = ["system", "user"]
 
-# `gupkg check-updates gupkg` (also `gupkg self check-updates`) runs pkg.local/track.py, which reads the newest
+# `gupkg update gupkg` (also `gupkg self update`) runs pkg.local/track.py, which reads the newest
 # release from RELEASES.md. The tracker is never copied into a version directory (decision D10).
 [track]
 provider = "module"

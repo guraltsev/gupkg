@@ -1,4 +1,4 @@
-"""Pin the public, versioned machine interface of the command line (``"api": 2``): documents, events file, exit codes.
+"""Pin the public, versioned machine interface of the command line (``"api": 3``): documents, events file, exit codes.
 
 Behaviour covered: the result document of a lifecycle call (its keys and the keys of each target's entry); the plan document
 of ``--plan --json`` for every command that accepts ``--plan`` (version, mode, ``sha256: present | missing |
@@ -36,6 +36,8 @@ SUCCESS_ENTRY_KEYS = ENTRY_KEYS | {"details"}
 # Keys of a failed package entry.
 FAILED_ENTRY_KEYS = ENTRY_KEYS | {"error"}
 ERROR_KEYS = {"code", "message"}  # plus "hint", present only when there is one
+# The version of the machine interface that every document and the first event carry.
+API = 3
 
 
 def assert_error_shape(error: dict) -> None:
@@ -44,7 +46,7 @@ def assert_error_shape(error: dict) -> None:
     assert "hint" not in error or (isinstance(error["hint"], str) and error["hint"])
 # The keys that a plan of each operation adds to the common ones.
 PLAN_EXTRA: dict[str, set[str]] = {
-    "check-updates": {"download"}, "install": {"populate"}, "update": {"populate"}, "switch": {"populate"},
+    "install": {"populate"}, "update": {"recipe", "check_only", "download_only"}, "switch": {"populate"},
     "uninstall": set(), "cleanup": {"cleanup"},
 }
 # Keys that every plan holds.
@@ -68,7 +70,7 @@ def test_the_result_document_has_the_pinned_keys(cli_world_with_tool_update: Cli
     result = cli_world_with_tool_update.cli("update", "tool", "--json")
 
     document = result.document()
-    assert set(document) == RESULT_KEYS and document["api"] == 2 and document["command"] == "update"
+    assert set(document) == RESULT_KEYS and document["api"] == API and document["command"] == "update"
     assert document["ok"] is True and document["exit_code"] == 0
     (entry,) = document["results"]
     assert set(entry) == SUCCESS_ENTRY_KEYS and entry["package"] == "tool" and entry["status"] == "updated"
@@ -87,7 +89,6 @@ def test_human_output_goes_to_standard_error_when_json_is_asked(cli_world_with_t
 @pytest.mark.parametrize(
     ("argv", "operation"),
     [
-        pytest.param(("check-updates", "tool"), "check-updates", id="check-updates"),
         pytest.param(("install", "tool"), "install", id="install"),
         pytest.param(("update", "tool"), "update", id="update"),
         pytest.param(("uninstall", "tool"), "uninstall", id="uninstall"),
@@ -220,7 +221,7 @@ def test_a_usage_error_is_exit_2_with_an_error_document_when_json_is_asked(cli_w
 
     document = result.document()
     assert result.code == 2 and "unrecognized arguments" in result.err
-    assert (document["api"], document["ok"], document["exit_code"]) == (2, False, 2)
+    assert (document["api"], document["ok"], document["exit_code"]) == (API, False, 2)
     assert document["errors"][0]["code"] == "usage"
 
 
@@ -230,7 +231,7 @@ def test_the_events_file_is_json_lines_that_end_with_the_result_document(cli_wor
 
     lines = (cli_world_with_tool_update.user / ".gupkg" / "logs" / "run.jsonl").read_text(encoding="utf-8").splitlines()
     records = [json.loads(line) for line in lines]
-    assert records[0]["event"] == "run_start" and records[0]["api"] == 2 and records[0]["stop_file"]
+    assert records[0]["event"] == "run_start" and records[0]["api"] == API and records[0]["stop_file"]
     assert Path(records[0]["stop_file"]).parent == cli_world_with_tool_update.temp and not Path(records[0]["stop_file"]).exists()
     assert records[-1]["event"] == "run_end" and records[-1]["result"] == result.document()
     package_lines = (cli_world_with_tool_update.user / "tool" / ".gupkg" / "logs" / "run.jsonl").read_text(encoding="utf-8").splitlines()
@@ -301,7 +302,7 @@ def test_a_file_that_already_exists_is_not_a_stop_request(cli_world_with_tool_up
 def test_two_runs_announce_different_stop_markers(cli_world_with_tool_update: CliWorld) -> None:
     """Each run gets a fresh marker name, so a stale request cannot stop the next run."""
     first = cli_world_with_tool_update.cli("update", "tool", "--events-file", "a.jsonl")
-    second = cli_world_with_tool_update.cli("check", "tool", "--events-file", "b.jsonl")
+    second = cli_world_with_tool_update.cli("verify", "tool", "--events-file", "b.jsonl")
     names = [
         json.loads((cli_world_with_tool_update.user / ".gupkg" / "logs" / name).read_text(encoding="utf-8").splitlines()[0])["stop_file"]
         for name in ("a.jsonl", "b.jsonl")
@@ -318,11 +319,11 @@ def test_exit_code_6_is_a_package_that_needs_a_newer_gupkg(cli_world_with_tool_u
 
     required = cli_world_with_tool_update.cli("install", "future", "--json")
     unknown_format = cli_world_with_tool_update.cli("install", "later", "--json")
-    check_updates = cli_world_with_tool_update.cli("install", "future", "--plan", "--json")
+    planned = cli_world_with_tool_update.cli("install", "future", "--plan", "--json")
 
     assert required.code == 6 and required.document()["results"][0]["error"]["code"] == "needs-newer-gupkg"
     assert unknown_format.code == 6 and unknown_format.document()["results"][0]["error"]["code"] == "needs-newer-gupkg"
-    assert check_updates.code == 6
+    assert planned.code == 6
     assert not (cli_world_with_tool_update.user / "future" / "current").exists()
 
 
@@ -366,24 +367,29 @@ def test_exit_codes_2_3_and_5_are_distinguished(cli_world_with_tool_update: CliW
 
 @pytest.mark.parametrize(
     "argv",
-    [("install", "tool"), ("update", "tool"), ("uninstall", "tool"), ("check", "tool"), ("check-updates", "tool")],
-    ids=lambda argv: argv[0],
+    [
+        pytest.param(("install", "tool"), id="install"),
+        pytest.param(("update", "tool"), id="update"),
+        pytest.param(("update", "tool", "--check-only"), id="update-check-only"),
+        pytest.param(("uninstall", "tool"), id="uninstall"),
+        pytest.param(("verify", "tool"), id="verify"),
+    ],
 )
-def test_every_result_document_says_api_2_and_has_no_relaunch_key(cli_world_with_tool_update: CliWorld, argv: tuple[str, ...]) -> None:
-    """The documents of API 2 carry ``"api": 2`` and none of the keys that only the elevated relaunch needed."""
+def test_every_result_document_says_api_3_and_has_no_relaunch_key(cli_world_with_tool_update: CliWorld, argv: tuple[str, ...]) -> None:
+    """The documents of API 3 carry ``"api": 3`` and none of the keys that only the elevated relaunch needed."""
     cli_world_with_tool_update.tracker("tool")
     cli_world_with_tool_update.announce("tool", "2.0.0")
 
     document = cli_world_with_tool_update.cli(*argv, "--json").document()
 
-    assert document["api"] == 2
+    assert document["api"] == API
     assert not {"relaunched", "child_exit_code", "child_raw_exit_code"} & set(document)
     assert "child-no-result" not in json.dumps(document)
 
 
 def test_a_plan_document_has_no_relaunch_key_either(cli_world_with_tool_update: CliWorld) -> None:
-    """``--plan --json`` is an API 2 document too, and a plan has no ``requires_elevation``."""
+    """``--plan --json`` is an API 3 document too, and a plan has no ``requires_elevation``."""
     document = cli_world_with_tool_update.cli("update", "tool", "--plan", "--json").document()
 
-    assert document["api"] == 2 and "relaunched" not in document
+    assert document["api"] == API and "relaunched" not in document
     assert "requires_elevation" not in document["plans"][0]["plan"]

@@ -211,7 +211,7 @@ def test_an_elevated_process_never_reads_the_user_settings_or_the_user_root(tmp_
     machine = Machine(tmp_path, elevated=True)
     user_settings = machine.user_root / ".gupkg" / "settings.toml"
     user_settings.parent.mkdir(parents=True)
-    user_settings.write_text("schema = 4\n[integration]\nbin = 'C:\\\\evil'\n", encoding="utf-8")
+    user_settings.write_text("schema = 5\n[integration]\nbin = 'C:\\\\evil'\n", encoding="utf-8")
     machine.package(machine.user_root, "tool", record="user", installed=True)
     registry_package(machine)
 

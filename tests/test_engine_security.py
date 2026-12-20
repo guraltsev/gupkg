@@ -1,7 +1,7 @@
 """Cover the engine under the threat model of design 9.6: an elevated run trusts only what only administrators can change.
 
 Behaviour covered: an elevated install refuses a cache or work folder that standard users can change before anything is
-fetched; an elevated ``check-updates`` refuses an interpreter or regex worker in an untrusted folder before launching any
+fetched; an elevated look for updates (``update --download-only``) refuses an interpreter or regex worker in an untrusted folder before launching any
 process; package code (a populate script, hooks) from an untrusted folder is never started; an elevated run does not consult a
 system root that is not admin-only; a hostile install record cannot make uninstall touch anything outside the mode's folders
 and does not block the uninstall; a ``.gupkg`` folder that is a junction elsewhere is never written through; ``git`` is found
@@ -62,7 +62,7 @@ def test_an_elevated_install_refuses_an_untrusted_work_folder_before_fetching(tm
     assert not result.ok and result.error["code"] == "untrusted-location" and world.fake.fetch_log == []
 
 
-def test_an_elevated_check_updates_launches_nothing_from_an_untrusted_interpreter_folder(tmp_path: Path) -> None:
+def test_an_elevated_look_for_updates_launches_nothing_from_an_untrusted_interpreter_folder(tmp_path: Path) -> None:
     """The interpreter that would start the regex worker is judged first: nothing is started and no request is made."""
     world = World(tmp_path, elevated=True, untrusted={Path(sys.executable).parent})
     world.publish("tool", "1.0.0", mode="system", tables=ENV)
@@ -70,7 +70,7 @@ def test_an_elevated_check_updates_launches_nothing_from_an_untrusted_interprete
     world.announce("tool", "1.1.0")
     world.fake.fetch_log.clear()
 
-    result = world.one("check-updates", "tool")
+    result = world.one("update", "tool", download_only=True)
 
     assert not result.ok and result.error["code"] == "untrusted-location"
     assert world.fake.process_log == [] and world.fake.regex_log == [] and world.fake.fetch_log == []

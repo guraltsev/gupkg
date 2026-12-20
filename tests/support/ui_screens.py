@@ -2,7 +2,7 @@
 
 ``run_app`` starts the manager (or ``gupkg-tui``) on a scripted ``gupkg`` double and runs an async scenario against it with
 Textual's pilot; ``screen_text`` returns the rows of the screen as the person sees them; ``wait_for`` pauses in small steps
-until something shows (never a fixed sleep); ``update_run`` schedules a plan and a successful ``update`` on the double.
+until something shows (never a fixed sleep); ``update_run`` schedules a successful ``update`` on the double.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from pathlib import Path
 
 from gupkg_manager.app.app import ManagerApp
 from gupkg_tui.app import TuiApp
-from tests.support.ui import FakeGupkg, entry, make_env, plan_doc, plan_entry, result
+from tests.support.ui import FakeGupkg, entry, make_env, result
 
 
 def screen_text(app) -> list[str]:
@@ -60,7 +60,7 @@ async def wait_for(pilot, condition: Callable[[], bool], what: str, timeout: flo
 
 
 def update_run(fake: FakeGupkg, tmp_path: Path, names=("alpha", "beta"), *, records=None, delay: float = 0.0, **extra) -> None:
-    """Schedule a plan and a successful ``update`` of *names* in the user root, with *records* as each package's own events (the call waits *delay* seconds first).
+    """Schedule a successful ``update`` of *names* in the user root, with *records* as each package's own events (the call waits *delay* seconds first).
 
     Parameters
     ----------
@@ -77,7 +77,6 @@ def update_run(fake: FakeGupkg, tmp_path: Path, names=("alpha", "beta"), *, reco
     **extra : object
         Further fields of the events file.
     """
-    fake.respond("update:plan", doc=plan_doc([plan_entry(f"{name}", name) for name in names]))
     doc = result("update", [entry(name) for name in names])
     packages = [{"name": name, "path": str(tmp_path / "home" / "opt" / name), "records": records or [{"event": "phase_start", "phase": "Resolve"}, {"event": "phase_end", "phase": "Resolve", "status": "ok", "elapsed": 0.1}]} for name in names]
     fake.respond("update", doc=doc, sleep=delay, events={"dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "result": doc, "packages": packages, **extra})

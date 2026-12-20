@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem Checks for a newer version of this package with gupkg; it installs nothing.
+rem Asks the vendor for a newer version of this package and prepares it (gupkg update --download-only); it switches nothing.
 rem Copied by gupkg from its templates folder (check-updates.cmd); do not edit.
 rem
 rem Which gupkg runs, in this order (design 21.3, decision D52):
@@ -57,7 +57,7 @@ if "%GUPKG_KIND%"=="location" (call :check_location) else (call :check_bundled)
 if errorlevel 1 goto :refuse_untrusted
 
 :run
-call "%GUPKG_RUN%" check-updates "%GUPKG_NAME%" %*
+call "%GUPKG_RUN%" update "%GUPKG_NAME%" --download-only %*
 set "GUPKG_EXIT=%ERRORLEVEL%"
 
 rem Exit code 6: this gupkg cannot handle the package. Try the next step.

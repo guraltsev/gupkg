@@ -30,9 +30,8 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.widgets import RichLog, Static
 
-from ..interaction import Interaction, Job
-from ..plans import PlannedTarget
-from ..render import literal
+from ..interaction import Interaction, Job, MissingChecksum
+from ..render import literal, outcome_words
 from ..session import EXIT_INTERNAL, BatchOutcome, BatchSession
 from .frame import FrameScreen
 from .modals import cancel_dialog, checksum_dialog, ConfirmScreen
@@ -244,7 +243,8 @@ class RunScreen(FrameScreen):
         # Record the verdict, show it in the status line and clear the live progress line.
         self.outcome = outcome
         self.app.last_outcome = outcome
-        self.set_state("Finished" if outcome.ok else f"Failed (exit code {outcome.exit_code})")
+        done = outcome_words(outcome.entries)
+        self.set_state(f"Finished: {done}" if outcome.ok else f"Failed (exit code {outcome.exit_code}): {done}")
         self.query_one("#progress", Static).update("")
         self.refresh_frame()
 
@@ -252,8 +252,8 @@ class RunScreen(FrameScreen):
         """Ask once for a whole plan in a dialog."""
         return bool(await self.app.push_screen_wait(ConfirmScreen(question, lines)))
 
-    async def _ask_checksum(self, item: PlannedTarget) -> bool:
-        """Ask in a dialog whether to install a package without a checksum once."""
+    async def _ask_checksum(self, item: MissingChecksum) -> bool:
+        """Ask in a dialog whether to install a package unverified once."""
         return bool(await self.app.push_screen_wait(checksum_dialog(item)))
 
     # -- keys ----------------------------------------------------------------------

@@ -20,7 +20,7 @@ import pytest
 
 from gupkg_ui import client as client_module
 from gupkg_ui.client import ClientError, StopRequest
-from tests.support.ui import FakeGupkg, GrandchildStub, entry, process_alive, result
+from tests.support.ui import FakeGupkg, GrandchildStub, entry, head, process_alive, result
 
 pytestmark = pytest.mark.process
 
@@ -152,10 +152,10 @@ def test_a_success_without_run_end_is_not_believed_but_a_failure_document_is_kep
     fake = FakeGupkg(tmp_path)
     fake.respond("update", doc=result("update", [entry("p")]))
     claimed = asyncio.run(fake.client().call(("update", "--", "user:p"), events_dir=tmp_path / "logs"))
-    failing = result("check", [entry("p", "check", ok=False, status="failed", code=3, error={"code": "x", "message": "broken"})])
-    fake.respond("check", doc=failing)
-    failed = asyncio.run(fake.client().call(("check", "--", "user:p"), events_dir=tmp_path / "logs"))
-    fake.respond("registry", doc={"api": 2, "command": "registry list", "ok": True, "exit_code": 0, "registries": []})
+    failing = result("verify", [entry("p", "verify", ok=False, status="failed", code=3, error={"code": "x", "message": "broken"})])
+    fake.respond("verify", doc=failing)
+    failed = asyncio.run(fake.client().call(("verify", "--", "user:p"), events_dir=tmp_path / "logs"))
+    fake.respond("registry", doc=head("registry list", registries=[]))
     listing = asyncio.run(fake.client().query(("registry", "list")))
 
     # Assert: a success without an events file is rejected, and a failure document is kept.

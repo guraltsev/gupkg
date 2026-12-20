@@ -1,7 +1,7 @@
 """Find the newest gupkg release listed in the repository's RELEASES.md (the tracker of gupkg's own package).
 
-``gupkg check-updates gupkg`` (also ``gupkg self check-updates``) runs ``track`` from the package's ``_check_updates``
-folder. It never installs anything: it only reports the newest listed version, and ``check-updates`` writes the new version
+``gupkg update gupkg`` (also ``gupkg self update``) runs ``track`` from the package's ``_check_updates``
+folder. It never installs anything: it only reports the newest listed version, and ``update`` writes the new version
 directory for it (decision D11). The populate script of that directory fetches and verifies the release ZIP itself.
 
 Usage and API

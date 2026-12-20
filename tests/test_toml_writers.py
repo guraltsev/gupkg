@@ -49,7 +49,7 @@ def test_the_install_record_round_trips_hostile_text(tmp_path: Path) -> None:
 
 
 def test_the_last_check_state_round_trips_hostile_text(tmp_path: Path) -> None:
-    """The result of the last check-updates keeps a message with quotes and line breaks."""
+    """The result of the last look for updates keeps a message with quotes and line breaks."""
     write_track_state(tmp_path / "tool", {"found": "1.0", "outcome": HOSTILE})
 
     assert read_track_state(tmp_path / "tool")["outcome"] == HOSTILE
@@ -76,4 +76,4 @@ def test_machine_documents_round_trip_hostile_text() -> None:
 
     parsed = json.loads(results.dumps(document))
 
-    assert parsed["api"] == 2 and parsed["errors"][0]["message"] == HOSTILE and parsed["errors"][0]["hint"] == HOSTILE
+    assert parsed["api"] == 3 and parsed["errors"][0]["message"] == HOSTILE and parsed["errors"][0]["hint"] == HOSTILE

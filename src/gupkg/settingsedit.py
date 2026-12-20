@@ -39,7 +39,7 @@ class SettingsEditError(ValueError):
 
 
 def init_settings(path: Path, layer: str, mode: str, *, force: bool = False) -> dict[str, Any]:
-    """Write a new settings file holding ``schema = 4`` and every setting as a commented entry, and return its data.
+    """Write a new settings file holding ``schema = 5`` and every setting as a commented entry, and return its data.
 
     Parameters
     ----------

@@ -37,11 +37,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .launchers import TRACKER_LAUNCHER, VERSION_LAUNCHERS, launcher_text, write_launchers
+from .model.manifestdoc import documented_manifest
 from .model.version import MANIFEST_NAME, TRACKER_DIR_NAME, is_version_name
 from .pkgcheck import check_directory
 from .services.safepath import is_reparse_point
 from .system.port import ShortcutSpec
-from .tomlio import dumps_tables
 
 # The time stored for every ZIP entry, so that an export is reproducible byte for byte.
 _ZIP_TIME = (2020, 1, 1, 0, 0, 0)
@@ -154,7 +154,7 @@ def _tracker_starter(name: str, repository: str) -> str:
         f'description = "{name}"\n'
         f'project_url = "https://github.com/{repository}"\n'
         "\n"
-        "# `gupkg check-updates` runs this tracker and writes each new version as a pinned directory.\n"
+        "# `gupkg update` runs this recipe, asks the vendor, and writes each new version as a pinned directory.\n"
         # The [track] table names the provider and the release asset to follow.
         "[track]\n"
         'provider = "github"\n'
@@ -343,8 +343,9 @@ def adopt_version(
     data: dict[str, object] = {"format": 2, "description": package, "record_manifest": False, "source": {"shipped": True}}
     if rows:
         data["shortcut"] = rows
+    # The file names every other key of the format too, commented out, so it documents what can be added.
     origin = "the Start Menu links into App" if searched else f"the shortcuts in {folder.name}\\"
-    text = f"# Written by `gupkg pkg adopt` from {origin}.\n" + dumps_tables(data)
+    text = documented_manifest(data, f"# Written by `gupkg pkg adopt` from {origin}.")
 
     _write_checked_manifest(version_dir, text)
 

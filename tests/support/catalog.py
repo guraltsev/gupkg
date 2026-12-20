@@ -239,7 +239,7 @@ def make_settings(registries: tuple[str, ...] = ("main",), mode: str = "user"):
     layer = Layer(
         LAYER_APP,
         {
-            "schema": 4,
+            "schema": 5,
             "integration": {"integrate": "none"},
             "registry": [{"name": item, "source": f"https://example.org/{item}.zip"} for item in registries],
         },

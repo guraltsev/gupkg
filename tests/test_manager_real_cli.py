@@ -1,8 +1,9 @@
 """Cover the UI programs against the REAL command line: the real launchers, the real CLI behind them, real folders, a pretend machine.
 
-Behaviour covered: ``gupkg-manager update --all --yes`` updates every outdated package through the real ``gupkg`` (the version in ``current`` changes), with its events followed from the real
-log directories; without ``--yes`` and without a terminal nothing changes (exit 5); ``--json`` is one document; ``check`` is read-only; with ``[cleanup] auto = true`` an update ends with a
-cleanup call and without it none is made; a package
+Behaviour covered: ``gupkg-manager update --all --yes`` updates every installed package through the real ``gupkg`` (a package without a recipe moves to its
+newest local version, the version in ``current`` changes; one already at its newest stays), with its events followed from the real log directories; without
+``--yes`` and without a terminal nothing changes (exit 5); ``--json`` is one document; ``status`` and ``verify`` change nothing; with ``[cleanup] auto = true``
+an update ends with a cleanup call and without it none is made; a package
 folder named with shell characters is refused alone; ``gupkg manager`` and ``gupkg tui`` start the programs of the same tree through the real launchers and do not loop; both programs run under the
 bundled interpreter in isolated mode and write no bytecode.
 
@@ -41,13 +42,14 @@ def real_world_with_alpha_and_beta(tmp_path: Path) -> RealWorld:
 
 
 def test_update_all_updates_through_the_real_cli(real_world_with_alpha_and_beta: RealWorld) -> None:
-    """The outdated package moves to its newest known version; the up-to-date one is left alone; the output ends with the verdict and the summary."""
+    """A package without a recipe moves to its newest local version; one already at its newest stays; the output ends with the verdict and the summary."""
     done = real_world_with_alpha_and_beta.run("gupkg-manager", "update", "--all", "--yes")
 
     assert done.returncode == 0, done.stderr
     assert real_world_with_alpha_and_beta.active("alpha") == "3.0.0" and real_world_with_alpha_and_beta.active("beta") == "1.0.0"
     lines = done.stdout.rstrip().splitlines()
-    assert lines[-1] == "    ok alpha 3.0.0: updated (was 1.0.0)" and lines[-2].startswith("━━ Done")
+    assert lines[-3:] == ["━━ Done " + "━" * 56, "    ok alpha 3.0.0: updated (was 1.0.0)", "    ok beta 1.0.0: up-to-date"]
+    assert "no recipe: only local versions are considered" in done.stdout
     assert "━━ Activate" in done.stdout and "+ current -> 3.0.0" in done.stdout
 
 
@@ -64,17 +66,19 @@ def test_json_is_one_document_with_the_cli_head(real_world_with_alpha_and_beta: 
     done = real_world_with_alpha_and_beta.run("gupkg-manager", "update", "--all", "--yes", "--json")
 
     document = json.loads(done.stdout)
-    assert (document["api"], document["command"], document["ok"], document["exit_code"]) == (2, "update", True, 0)
-    assert [item["package"] for item in document["results"]] == ["alpha"] and document["results"][0]["status"] == "updated"
+    assert (document["api"], document["command"], document["ok"], document["exit_code"]) == (3, "update", True, 0)
+    assert [(item["package"], item["status"]) for item in document["results"]] == [("alpha", "updated"), ("beta", "up-to-date")]
     assert "━━ Done" in done.stderr and document["calls"][0]["exit_code"] == 0
 
 
-def test_check_reads_every_package_and_changes_nothing(real_world_with_alpha_and_beta: RealWorld) -> None:
-    """The health check is one call for all packages and reports each as healthy."""
-    done = real_world_with_alpha_and_beta.run("gupkg-manager", "check", "--json")
+def test_status_and_verify_report_every_package_and_change_nothing(real_world_with_alpha_and_beta: RealWorld) -> None:
+    """``status`` names the newer local version in plain words without starting the CLI; ``verify --all`` is one call that reports each package healthy."""
+    status = real_world_with_alpha_and_beta.run("gupkg-manager", "status")
+    done = real_world_with_alpha_and_beta.run("gupkg-manager", "verify", "--all", "--json")
 
+    assert status.returncode == 0 and status.stdout.splitlines()[1].split()[:5] == ["alpha", "1.0.0", "3.0.0", "update", "available"]
     document = json.loads(done.stdout)
-    assert done.returncode == 0 and sorted(item["package"] for item in document["results"]) == ["alpha", "beta"]
+    assert done.returncode == 0 and len(document["calls"]) == 1 and sorted(item["package"] for item in document["results"]) == ["alpha", "beta"]
     assert {item["status"] for item in document["results"]} == {"healthy"} and real_world_with_alpha_and_beta.active("alpha") == "1.0.0"
 
 
@@ -113,7 +117,7 @@ def test_gupkg_manager_forwards_to_the_manager_of_the_same_tree(real_world_with_
     """``gupkg manager --help`` starts the real ``gupkg-manager`` launcher of the same tree and passes its output and exit code through."""
     done = run_plain(real_world_with_alpha_and_beta, "gupkg", "manager", "--help")
 
-    assert done.returncode == 0 and "check-updates" in done.stdout and "Open the browser" in done.stdout
+    assert done.returncode == 0 and "verify" in done.stdout and "Open the browser" in done.stdout
 
 
 def test_gupkg_tui_forwards_to_the_package_program_and_does_not_loop(real_world_with_alpha_and_beta: RealWorld) -> None:

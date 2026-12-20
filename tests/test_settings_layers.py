@@ -1,10 +1,11 @@
-"""Cover the schema 4 settings file, the root fallback chain and the layers of one run.
+"""Cover the schema 5 settings file, the root fallback chain and the layers of one run.
 
 Behavior covered: each mode finds its root by a fixed chain of fallbacks (4 rows in system mode, 5 in user mode) and reports
 the source of the root it chose; every effective value reports the layer it came from; later layers override earlier
 ones; ``[roots]`` is refused in a root's own ``settings.toml``; ``--settings`` is refused in system mode; a system-mode run
 refuses a settings file in a folder that is not admin-only; a user run never reads anything under the system root; a
-``schema = 3`` file is refused with the migration message; nothing is ever loaded from AppData or ProgramData; invalid files
+``schema = 3`` file is refused with the migration message, and a ``schema = 4`` file with a message that names the keys schema 5
+changed (``[check_updates] sources`` removed, ``[manager] checksum_missing`` replaced by ``[checksum] missing``); nothing is ever loaded from AppData or ProgramData; invalid files
 are reported with every problem and a hint.
 
 Real: ``gupkg.settingsload.resolve_root``, ``load_mode_settings`` and the model, on settings files written under pytest's
@@ -52,7 +53,7 @@ class World:
 
     def app_file(self, extra: str = "") -> Path:
         """Write ``$App\\settings.toml``."""
-        return self.write(self.app / "settings.toml", "schema = 4\n" + extra)
+        return self.write(self.app / "settings.toml", "schema = 5\n" + extra)
 
     @staticmethod
     def write(path: Path, text: str) -> Path:
@@ -227,9 +228,9 @@ def test_defaults_alone_give_the_documented_values_and_say_so() -> None:
     system = merge_layers([default_layer("system")])
 
     assert user["roots.system"] == "C:\\opt"
-    assert (user["integration.integrate"], user["integration.bin"]) == ("full", "%USERPROFILE%\\bin")
+    assert (user["integration.integrate"], user["integration.bin"]) == ("full", "%APPDATA%\\bin")
     assert system["integration.bin"] == "C:\\bin"
-    assert user["manager.checksum_missing"] == "ask"
+    assert user["checksum.missing"] == "install"
     assert [(r.name, r.source) for r in user.registries] == [("main", "https://github.com/guraltsev/gupkg-registry.git")]
     assert {row.layer for row in user.effective()} == {"defaults"}
 
@@ -237,8 +238,8 @@ def test_defaults_alone_give_the_documented_values_and_say_so() -> None:
 def test_each_effective_value_reports_the_layer_it_came_from(settings_world: World) -> None:
     """Values set by the app, root and command-line layers are attributed to exactly those layers."""
     settings_world.app_file('[logs]\nkeep_runs = 7\nkeep_days = 5\n')
-    settings_world.user_file('schema = 4\n[logs]\nkeep_runs = 9\n[ui]\ncolor = "never"\n')
-    cli = settings_world.write(settings_world.base / "cli.toml", 'schema = 4\n[cleanup]\nauto = true\n')
+    settings_world.user_file('schema = 5\n[logs]\nkeep_runs = 9\n[ui]\ncolor = "never"\n')
+    cli = settings_world.write(settings_world.base / "cli.toml", 'schema = 5\n[cleanup]\nauto = true\n')
 
     loaded = settings_world.load(settings_path=cli)
     origin = sources(loaded)
@@ -254,7 +255,7 @@ def test_each_effective_value_reports_the_layer_it_came_from(settings_world: Wor
 
 def test_registry_array_is_replaced_by_the_highest_layer_that_sets_it(settings_world: World) -> None:
     """A `[[registry]]` array in a later layer replaces the earlier one entirely."""
-    settings_world.user_file('schema = 4\n[[registry]]\nname = "team"\nsource = "https://example.org/team.git"\n')
+    settings_world.user_file('schema = 5\n[[registry]]\nname = "team"\nsource = "https://example.org/team.git"\n')
 
     loaded = settings_world.load()
 
@@ -264,7 +265,7 @@ def test_registry_array_is_replaced_by_the_highest_layer_that_sets_it(settings_w
 
 def test_roots_in_a_root_layer_is_refused_and_names_the_file(settings_world: World) -> None:
     """``[roots]`` in ``<root>\\.gupkg\\settings.toml`` is an error that names the file and says where to set it."""
-    path = settings_world.user_file(f"schema = 4\n[roots]\nuser = '{settings_world.base / 'elsewhere'}'\n")
+    path = settings_world.user_file(f"schema = 5\n[roots]\nuser = '{settings_world.base / 'elsewhere'}'\n")
 
     with pytest.raises(SettingsError) as caught:
         settings_world.load()
@@ -277,7 +278,7 @@ def test_roots_in_a_root_layer_is_refused_and_names_the_file(settings_world: Wor
 def test_roots_in_the_app_and_settings_layers_are_accepted(settings_world: World) -> None:
     """``$App\\settings.toml`` and ``--settings`` may carry ``[roots]``."""
     settings_world.app_file(f"[roots]\nsystem = '{settings_world.system}'\n")
-    cli = settings_world.write(settings_world.base / "cli.toml", f"schema = 4\n[roots]\nuser = '{settings_world.user}'\n")
+    cli = settings_world.write(settings_world.base / "cli.toml", f"schema = 5\n[roots]\nuser = '{settings_world.user}'\n")
 
     loaded = settings_world.load(settings_path=cli)
 
@@ -286,7 +287,7 @@ def test_roots_in_the_app_and_settings_layers_are_accepted(settings_world: World
 
 def test_the_settings_option_is_refused_in_system_mode(settings_world: World) -> None:
     """The system mode takes no ``--settings`` file."""
-    extra = settings_world.write(settings_world.system / "extra.toml", "schema = 4\n")
+    extra = settings_world.write(settings_world.system / "extra.toml", "schema = 5\n")
 
     with pytest.raises(SettingsError, match="--settings is not accepted in system mode"):
         settings_world.load("system", settings_path=extra)
@@ -294,7 +295,7 @@ def test_the_settings_option_is_refused_in_system_mode(settings_world: World) ->
 
 def test_settings_file_anywhere_is_used_in_user_mode_and_must_exist(settings_world: World) -> None:
     """User mode takes `--settings` from any folder, and a missing file is an error rather than silence."""
-    elsewhere = settings_world.write(settings_world.base / "elsewhere.toml", 'schema = 4\n[ui]\ncolor = "never"\n')
+    elsewhere = settings_world.write(settings_world.base / "elsewhere.toml", 'schema = 5\n[ui]\ncolor = "never"\n')
 
     assert settings_world.load(settings_path=elsewhere, untrusted=True).settings["ui.color"] == "never"
     with pytest.raises(SettingsError, match="does not exist"):
@@ -303,9 +304,9 @@ def test_settings_file_anywhere_is_used_in_user_mode_and_must_exist(settings_wor
 
 def test_a_user_run_never_reads_the_system_root(settings_world: World) -> None:
     """Nothing under the system root is read or even asked for when the user mode loads its settings."""
-    settings_world.system_file('schema = 4\n[ui]\ncolor = "never"\n')
+    settings_world.system_file('schema = 5\n[ui]\ncolor = "never"\n')
     settings_world.app_file(f"[roots]\nsystem = '{settings_world.system}'\nuser = '{settings_world.user}'\n")
-    cli = settings_world.write(settings_world.base / "cli.toml", "schema = 4\n")
+    cli = settings_world.write(settings_world.base / "cli.toml", "schema = 5\n")
     choice = choose(settings_world, "user", app=roots_data(system=settings_world.system, user=settings_world.user), cli=roots_data())
 
     loaded = settings_world.load(root=choice.path, settings_path=cli)
@@ -316,7 +317,7 @@ def test_a_user_run_never_reads_the_system_root(settings_world: World) -> None:
 
 def test_a_system_run_refuses_a_layer_in_a_folder_that_is_not_admin_only(settings_world: World) -> None:
     """A settings file in a folder a standard user can change stops the system mode instead of being trusted."""
-    settings_world.system_file('schema = 4\n[ui]\ncolor = "never"\n')
+    settings_world.system_file('schema = 5\n[ui]\ncolor = "never"\n')
 
     with pytest.raises(SettingsError, match="Refusing the"):
         settings_world.load("system", untrusted=True)
@@ -334,7 +335,7 @@ def test_a_system_run_refuses_an_app_layer_that_is_not_admin_only(settings_world
 
 def test_a_user_run_does_not_need_admin_only_folders(settings_world: World) -> None:
     """A user-mode run reads layers from any folder without the admin-only check."""
-    settings_world.user_file('schema = 4\n[ui]\ncolor = "never"\n')
+    settings_world.user_file('schema = 5\n[ui]\ncolor = "never"\n')
 
     assert settings_world.load(untrusted=True).settings["ui.color"] == "never"
 
@@ -343,7 +344,7 @@ def test_nothing_is_read_from_appdata_or_programdata(settings_world: World) -> N
     """Settings files planted in AppData, LocalAppData and ProgramData are never read and never applied."""
     for variable in ("APPDATA", "LOCALAPPDATA", "ProgramData"):
         for relative in ("settings.toml", "gupkg/settings.toml", ".gupkg/settings.toml"):
-            settings_world.write(Path(settings_world.env[variable]) / relative, 'schema = 4\n[ui]\ncolor = "never"\n')
+            settings_world.write(Path(settings_world.env[variable]) / relative, 'schema = 5\n[ui]\ncolor = "never"\n')
 
     loaded = settings_world.load()
 
@@ -364,7 +365,7 @@ def test_missing_layers_are_skipped_and_reported(settings_world: World) -> None:
 def test_invalid_layer_lists_every_problem_with_hints(settings_world: World) -> None:
     """An invalid file reports all its problems at once and names the file and the likely key."""
     settings_world.user_file(
-        'schema = 4\nrotos = "user"\n[ui]\ncolor = "purple"\n[logs]\nkeep_runs = 0\n[[registry]]\nname = "a"\n'
+        'schema = 5\nrotos = "user"\n[ui]\ncolor = "purple"\n[logs]\nkeep_runs = 0\n[[registry]]\nname = "a"\n'
     )
 
     with pytest.raises(SettingsError) as caught:
@@ -381,8 +382,20 @@ def test_a_schema_3_file_is_refused_with_the_migration_message(settings_world: W
     """A schema 3 file is not converted; the error says what to change."""
     settings_world.user_file('schema = 3\n[logs]\nkeep_runs = 7\n')
 
-    with pytest.raises(SettingsError, match=r"settings schema 3 is no longer read; change it to schema = 4 \(see _docs/rehaul_design.md §11\)"):
+    with pytest.raises(SettingsError, match=r"settings schema 3 is no longer read; change it to schema = 5 \(see _docs/rehaul_design.md §11\)"):
         settings_world.load()
+
+
+def test_a_schema_4_file_is_refused_naming_the_keys_that_changed(settings_world: World) -> None:
+    """A schema 4 file is not converted; the error says to write schema = 5 and names the removed and the new checksum key."""
+    settings_world.user_file('schema = 4\n[manager]\nchecksum_missing = "skip"\n')
+
+    with pytest.raises(SettingsError) as caught:
+        settings_world.load()
+
+    text = str(caught.value)
+    assert "settings schema 4 is no longer read; change it to schema = 5" in text
+    assert "[check_updates] sources" in text and "[manager] checksum_missing" in text and "[checksum] missing" in text
 
 
 @pytest.mark.parametrize(
@@ -391,10 +404,11 @@ def test_a_schema_3_file_is_refused_with_the_migration_message(settings_world: W
         pytest.param("[ui]\ncolor = 'auto'\n", id="no-schema"),
         pytest.param("schema = 2\n", id="schema-2"),
         pytest.param('mode = "manager"\nschema_version = 2\n', id="manager-config"),
+        pytest.param('schema = 5\n[check_updates]\nsources = "both"\n', id="schema-5-with-a-removed-key"),
     ],
 )
-def test_files_that_are_not_schema_4_are_refused(settings_world: World, text: str) -> None:
-    """A settings file must say `schema = 4` and use only the schema 4 keys."""
+def test_files_that_are_not_schema_5_are_refused(settings_world: World, text: str) -> None:
+    """A settings file must say `schema = 5` and use only the schema 5 keys."""
     settings_world.user_file(text)
 
     with pytest.raises(SettingsError, match="schema|unknown key"):
@@ -403,7 +417,7 @@ def test_files_that_are_not_schema_4_are_refused(settings_world: World, text: st
 
 def test_the_folder_is_checked_before_the_file_is_read(settings_world: World) -> None:
     """In system mode a file in an untrusted folder is refused without having been read."""
-    system_file = settings_world.system_file('schema = 4\n[ui]\ncolor = "never"\n')
+    system_file = settings_world.system_file('schema = 5\n[ui]\ncolor = "never"\n')
 
     with pytest.raises(SettingsError, match="Refusing"):
         settings_world.load("system", untrusted=True)
@@ -419,7 +433,7 @@ def test_a_missing_layer_in_an_untrusted_folder_is_still_refused_in_system_mode(
 
 def test_a_folder_that_cannot_be_judged_stops_a_system_run_with_a_settings_error(settings_world: World) -> None:
     """When the boundary cannot say whether a folder is admin-only (it raises), the run is refused, not crashed or trusted."""
-    settings_world.system_file('schema = 4\n[ui]\ncolor = "never"\n')
+    settings_world.system_file('schema = 5\n[ui]\ncolor = "never"\n')
 
     class Unjudgeable(FakeSystem):
         """A machine whose permission check fails."""
@@ -434,7 +448,7 @@ def test_a_folder_that_cannot_be_judged_stops_a_system_run_with_a_settings_error
 
 def test_a_user_run_does_not_ask_whether_folders_are_admin_only(settings_world: World) -> None:
     """In user mode the permission check is never made (a failing boundary changes nothing)."""
-    settings_world.user_file('schema = 4\n[ui]\ncolor = "never"\n')
+    settings_world.user_file('schema = 5\n[ui]\ncolor = "never"\n')
 
     class Unjudgeable(FakeSystem):
         """A machine whose permission check fails."""
@@ -448,8 +462,8 @@ def test_a_user_run_does_not_ask_whether_folders_are_admin_only(settings_world: 
 
 def test_unreadable_and_undecodable_files_are_errors_not_skipped_layers(settings_world: World) -> None:
     """An OS error other than 'not found' and a file that is not UTF-8 both stop the run with a named error."""
-    settings_world.user_file("schema = 4\n")
-    settings_file(settings_world.user).write_bytes(b"schema = 4\n# \xff\xfe\n")
+    settings_world.user_file("schema = 5\n")
+    settings_file(settings_world.user).write_bytes(b"schema = 5\n# \xff\xfe\n")
 
     with pytest.raises(SettingsError, match="cannot read the root settings"):
         load_mode_settings("user", settings_world.user, app_dir=None, settings_path=None, system=settings_world.fake(), env=settings_world.env)
@@ -477,7 +491,7 @@ def test_invalid_toml_names_the_file(settings_world: World) -> None:
 @pytest.mark.skipif(os.name != "nt", reason="reads Windows access-control lists")
 def test_real_admin_only_check_refuses_a_user_writable_system_layer(settings_world: World) -> None:
     """With the real folder check, a system-mode run refuses a root layer in a folder the current user can write."""
-    settings_world.system_file('schema = 4\n[ui]\ncolor = "never"\n')
+    settings_world.system_file('schema = 5\n[ui]\ncolor = "never"\n')
 
     with pytest.raises(SettingsError, match="Refusing the root settings"):
         load_mode_settings("system", settings_world.system, app_dir=None, settings_path=None, system=WindowsSystem(), env=settings_world.env)

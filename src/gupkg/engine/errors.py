@@ -138,8 +138,10 @@ def failure(package: str, operation: str, error: BaseException, **fields: Any) -
     PackageResult
         A failed result carrying the exit code and error mapping from ``describe``.
     """
+    # A download the checksum setting did not allow is reported as skipped, still with its error and exit code.
     exit_code, data = describe(error)
-    return PackageResult(package, operation, False, "failed", exit_code=exit_code, error=data, **fields)
+    status = "skipped" if getattr(error, "skipped", False) else "failed"
+    return PackageResult(package, operation, False, status, exit_code=exit_code, error=data, **fields)
 
 
 def with_details(result: PackageResult, details: Mapping[str, Any]) -> PackageResult:

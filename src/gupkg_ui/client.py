@@ -5,13 +5,13 @@ The UI programs never change the machine themselves (decision D44): every operat
 as the running program (never one found on ``PATH``), builds the command line as an argument list that no shell parses, refuses
 an argument that holds a character the launcher could misread, runs the call without ever blocking the caller's event loop,
 follows the call's events file while it runs and returns one ``CallResult``. Everything that comes back from the call is untrusted:
-the result document must be one JSON object with ``"api": 2``, the output is capped, and a call whose result cannot be read, whose
+the result document must be one JSON object with ``"api": 3``, the output is capped, and a call whose result cannot be read, whose
 exit code disagrees with its document or whose events file has no ``run_end`` is a failure (``CallResult.problems``), never a success.
 
 Usage and API
 -------------
 ``sibling_launcher()`` returns the launcher of this gupkg tree. ``Client(command, root_options=...)`` is the handle that
-runs calls: ``await client.query(args)`` runs a short read-only call (``list``, ``info``, ``--plan``) and returns its document;
+runs calls: ``await client.query(args)`` runs a short read-only call (``list``, ``info``, ``registry list``) and returns its document;
 ``await client.call(args, events_name=..., events_dir=..., on_records=...)`` runs an operation, follows its events file and
 returns the ``CallResult``. ``StopRequest.request()`` creates the stop marker that the run announced. Arguments after the
 command word go through ``targets_after_options`` so that a target can never be mistaken for an option.
@@ -239,7 +239,7 @@ class CallResult:
 def check_document(value: Any) -> dict[str, Any]:
     """Return *value* when it is a result document of this interface version, else raise ``ClientError``.
 
-    A document is a JSON object with ``"api": 2``, a text ``command``, a boolean ``ok`` and an integer ``exit_code``; any other
+    A document is a JSON object with ``"api": 3``, a text ``command``, a boolean ``ok`` and an integer ``exit_code``; any other
     shape (or a newer ``api``) is refused, never guessed at.
 
     Parameters
@@ -519,9 +519,9 @@ class Client:
         return full
 
     async def query(self, args: Sequence[str], *, timeout: float = 120.0) -> dict[str, Any]:
-        """Run a short read-only call (``list``, ``info``, ``--plan``) and return its checked document.
+        """Run a short read-only call (``list``, ``info``, ``registry list``) and return its checked document.
 
-        The document is returned for every exit code that still produced one (a plan with a failed target is exit code 2);
+        The document is returned for every exit code that still produced one (such as a plan with a failed target, exit code 2);
         a call without a readable document raises.
 
         Parameters

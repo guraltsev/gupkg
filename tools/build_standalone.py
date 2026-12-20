@@ -363,7 +363,7 @@ def import_names(site_packages: Path, lock: Path) -> list[str]:
 PROBE_MODULES = (
     "gupkg.cli",
     "gupkg.services.track", "gupkg.services.unpack", "gupkg.services.prepare", "gupkg.hooklib",
-    "gupkg.services.artifact", "gupkg.model.manager_policy", "gupkg.pinning",
+    "gupkg.services.artifact", "gupkg.engine.lookup", "gupkg.pinning",
     "gupkg.engine.lifecycle", "gupkg.model.plan", "gupkg.engine.locks", "gupkg.engine.installer",
     "gupkg.redact", "gupkg.authoring", "gupkg.settingsedit", "gupkg.viewdata", "gupkg.report.results",
     "gupkg.selfmgmt.location", "gupkg.selfmgmt.status", "gupkg.services.registrysource", "gupkg.catalog.registry",

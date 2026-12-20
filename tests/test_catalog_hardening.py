@@ -189,7 +189,7 @@ def test_elevated_run_refuses_a_path_in_a_folder_that_users_can_modify(tmp_path:
         catalog.resolve(str(roots["system"] / "bad"))
 
 
-def test_package_with_only_invalid_versions_says_so_instead_of_asking_for_check_updates(system, tmp_path: Path) -> None:
+def test_package_with_only_invalid_versions_names_them_instead_of_saying_none_is_known(system, tmp_path: Path) -> None:
     """Install of a package whose every version is invalid names the invalid versions."""
     roots = make_catalog(system, tmp_path)[1]
     write_version(roots["user"] / "foo", "1.0", text="format = 1\n")

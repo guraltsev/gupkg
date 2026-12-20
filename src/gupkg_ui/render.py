@@ -232,6 +232,63 @@ def summarize_entries(entries: Sequence[Mapping[str, Any]]) -> list[str]:
     return lines
 
 
+# The words a person reads for the status of a result entry, in the order the counts are shown.
+RESULT_WORDS = {
+    "updated": "updated", "installed": "installed", "repaired": "repaired", "switched": "switched", "uninstalled": "uninstalled",
+    "prepared": "downloaded, not switched", "update-available": "update available", "up-to-date": "already current",
+    "healthy": "healthy", "unhealthy": "need repair", "not-installed": "not installed",
+    "cancelled": "not confirmed", "stopped": "skipped (stopped)", "refused": "refused (no checksum)", "failed": "failed",
+    "unverified": "unverified",
+}
+
+
+def outcome_words(entries: Sequence[Mapping[str, Any]]) -> str:
+    """Return what a batch did, counted in plain words (``2 updated, 1 already current, 1 unverified``), for the status line.
+
+    A package skipped for a missing checksum counts as ``refused (no checksum)``, one skipped after a cancel request as
+    ``skipped (stopped)``, a verification that found problems as ``need repair``; an install or update whose download nothing
+    vouched for is also counted as ``unverified``.
+
+    Parameters
+    ----------
+    entries : sequence of mapping
+        The per-target entries of result documents (``ok``, ``status``, ``error``, ``warnings``).
+
+    Returns
+    -------
+    str
+        The counts, most important first; ``nothing to do`` for no entries.
+
+    Examples
+    --------
+    >>> outcome_words([
+    ...     {"ok": True, "status": "updated", "warnings": ["t 2: installed without a checksum (checksum.missing = \\"install\\")"]},
+    ...     {"ok": True, "status": "up-to-date"}, {"ok": False, "status": "skipped", "error": {"code": "checksum-missing"}},
+    ...     {"ok": False, "status": "unhealthy"},
+    ... ])
+    '1 updated, 1 already current, 1 need repair, 1 refused (no checksum), 1 unverified'
+    >>> outcome_words([])
+    'nothing to do'
+    """
+    counts: dict[str, int] = {}
+    for entry in entries:
+        # Name the status by what happened: a skip by its cause, a problem found by verify, any other failure as failed.
+        status = str(entry.get("status", "?"))
+        error = entry.get("error") if isinstance(entry.get("error"), Mapping) else {}
+        if status == "skipped":
+            status = "refused" if error.get("code") == "checksum-missing" else "stopped"
+        elif entry.get("ok") is not True and status != "unhealthy":
+            status = "failed"
+        word = RESULT_WORDS.get(status, status)
+        counts[word] = counts.get(word, 0) + 1
+        # An install that went through without a checksum is counted once more, so it is never mistaken for a verified one.
+        if any("without a checksum" in str(text) for text in entry.get("warnings") or ()):
+            counts["unverified"] = counts.get("unverified", 0) + 1
+    order = list(dict.fromkeys(RESULT_WORDS.values()))
+    shown = sorted(counts, key=lambda word: order.index(word) if word in order else len(order))
+    return ", ".join(f"{counts[word]} {literal(word, limit=40)}" for word in shown) or "nothing to do"
+
+
 def verdict_lines(exit_code: int, summary: Sequence[str], *, plain: bool = False, colour: bool = True) -> list[Text]:
     """Return the header and the indented summary that end a log: ``━━ Done`` or ``━━ Failed (exit code N)`` come last.
 

@@ -3,7 +3,8 @@
 Behaviour covered: phase headers are bold cyan with a mark and word when a phase ends (check, cross, dash; a failure says ``failed``); text that comes from a package
 (brackets that look like markup, escape sequences, bidirectional overrides) is shown literally and cleaned; a transfer shows a live progress line and leaves one lasting line
 when done; past the detail limit lines are counted not shown and the count is reported once; the summary names every failed and skipped target and the verdict lines are
-``Done`` or ``Failed (exit code N)``; an event of an unknown kind or with wrong types never raises.
+``Done`` or ``Failed (exit code N)``; the status line after a run counts the results in plain words (``2 updated, 1 already current``); an event of an
+unknown kind or with wrong types never raises.
 
 Real: the renderer on records (including the recorded events of the real CLI). Mocked: nothing.
 Out of scope: widgets (``test_ui_screens.py``).
@@ -16,7 +17,7 @@ import json
 import pytest
 
 from gupkg_ui import render
-from gupkg_ui.render import EventRenderer, progress_line, summarize_entries, verdict_lines
+from gupkg_ui.render import EventRenderer, outcome_words, progress_line, summarize_entries, verdict_lines
 from tests.support.ui import entry, load_fixture
 
 pytestmark = pytest.mark.unit
@@ -33,7 +34,7 @@ def test_phases_appear_in_order_with_colour_and_words(tmp_path) -> None:
     lines = EventRenderer().feed(records)
 
     headers = [line for line in lines if line.plain.startswith("━━ ")]
-    names = [line.plain.split()[1] for line in headers]
+    names = list(dict.fromkeys(line.plain.split()[1] for line in headers))
     assert names == ["Resolve", "Fetch", "Verify", "Unpack", "Prepare", "Activate", "Integrate", "Finish"]
     assert all("cyan" in str(line.style) and "bold" in str(line.style) for line in headers)
     ends = {line.plain.strip().split()[1]: line for line in lines if line.plain.strip().startswith(("✓", "–", "✗"))}
@@ -122,3 +123,15 @@ def test_the_summary_names_every_failed_and_skipped_target_and_the_verdict_comes
     assert any(line.startswith("- delta: refused") for line in summary) and summary[-1] == "1 of 4 failed: beta"
     assert lines[0].startswith("━━ Failed (exit code 3)") and lines[-1] == "    1 of 4 failed: beta"
     assert plain(verdict_lines(0, ["ok"], plain=True))[0] == "==> Done"
+
+
+def test_the_outcome_of_a_batch_is_counted_in_plain_words() -> None:
+    """The run view's status line says what happened, a skip by its cause: a download nothing vouches for is refused, a cancel request stops."""
+    unverified = {"code": "checksum-missing", "message": "no checksum", "skippable": True}
+    entries = [
+        entry("a"), entry("b"), entry("c", status="up-to-date"), entry("d", status="failed", ok=False, code=3),
+        entry("e", status="skipped", ok=False, code=3, error=unverified), entry("f", status="skipped", code=5), entry("g", status="cancelled"),
+    ]
+
+    assert outcome_words(entries) == "2 updated, 1 already current, 1 not confirmed, 1 skipped (stopped), 1 refused (no checksum), 1 failed"
+    assert outcome_words([]) == "nothing to do"

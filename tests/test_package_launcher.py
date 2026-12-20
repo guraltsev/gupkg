@@ -318,8 +318,8 @@ def test_a_gupkg_cmd_in_the_current_directory_is_never_used(tmp_path: Path) -> N
     assert "CWDGUPKG" not in result.stdout
 
 
-def test_check_updates_launcher_checks_the_package_named_by_its_folder_and_installs_nothing(tmp_path: Path) -> None:
-    """`check-updates.cmd` in `<root>/<name>/_check_updates` runs `check-updates <name>` through the gupkg of `gupkg-location`."""
+def test_check_updates_launcher_prepares_the_package_named_by_its_folder(tmp_path: Path) -> None:
+    """`check-updates.cmd` in `<root>/<name>/_check_updates` runs `update <name> --download-only` through the gupkg of `gupkg-location`."""
     tracker = tmp_path / "my tool" / "_check_updates"
     tracker.mkdir(parents=True)
     write_launchers(tracker, ("check-updates.cmd",))
@@ -330,7 +330,7 @@ def test_check_updates_launcher_checks_the_package_named_by_its_folder_and_insta
     result = run(tracker / "check-updates.cmd")
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().startswith("LOCATION ") and result.stdout.strip().endswith(' check-updates "my tool"')
+    assert result.stdout.strip().startswith("LOCATION ") and result.stdout.strip().endswith(' update "my tool" --download-only')
 
 
 def test_check_updates_launcher_without_a_gupkg_exits_9009(tmp_path: Path) -> None:

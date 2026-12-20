@@ -3,8 +3,8 @@
 ``plan_install`` serves ``install``, ``update``, ``switch`` and repairs: from the package view, the chosen
 version and the effects the version declares it works out what to copy in, whether ``App`` is populated and
 from where, whether ``current`` moves, and which integration effects are added, updated, kept and removed
-against the install record. ``plan_uninstall``, ``plan_cleanup`` and ``plan_check_updates`` do the same for
-the other operations. A plan never contains a tracker step except ``check-updates``' own (decision D11).
+against the install record. ``plan_uninstall``, ``plan_cleanup`` and ``plan_look`` do the same for
+the other operations. A plan never contains a tracker step except the look of ``update`` (decision D11).
 
 Usage and API
 -------------
@@ -34,7 +34,7 @@ from pathlib import Path
 from ..model.checksum import ChecksumPlan, plan_checksum
 from ..model.manifest import APP_MISSING_ERROR, INSTALLER_LABEL, Manifest, Source, invalid_checksum_problem
 from ..model.plan import (
-    CHECK_UPDATES_PHASES,
+    UPDATE_PHASES,
     INSTALL_PHASES,
     OVERWRITE_KINDS,
     CopyIn,
@@ -418,7 +418,7 @@ def check_unowned(
     allowed : sequence of str
         The ``--overwrite`` kinds the user already allowed.
     command : str, optional
-        The command to run instead of "the command again" (``check --fix`` changes nothing and names the command that
+        The command to run instead of "the command again" (``verify --fix`` changes nothing and names the command that
         overwrites).
     verb : str
         The word of "cannot be ...".
@@ -984,7 +984,7 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
 
     Drops the ``App`` of recoverable versions that are not ``current`` beyond the newest ``keep`` older ones (when
     nothing is installed, beyond the newest ``keep`` versions); keeps every
-    shipped ``App``, every ``App`` of a version newer than ``current`` (an update that ``check-updates`` prepared), and the
+    shipped ``App``, every ``App`` of a version newer than ``current`` (an update that ``update --download-only`` prepared), and the
     ``App`` of a script-populated version whose inputs are gone (it could not be rebuilt). Also drops receipts of versions that no longer
     exist and everything in ``.gupkg\\work``. ``--bundled`` drops bundled gupkg copies of version directories.
 
@@ -1030,7 +1030,7 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
             kept.append((state.name, "cannot be rebuilt"))
         elif source.populate == "script" and not facts.inputs_present.get(state.name, False):
             kept.append((state.name, "the populate script's inputs are gone"))
-        # A version newer than current is an update that check-updates prepared.
+        # A version newer than current is an update that `update --download-only` prepared.
         elif current is not None and compare_versions(state.name, current) > 0:
             kept.append((state.name, "newer than current (an update is ready)"))
         else:
@@ -1050,74 +1050,73 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
 
 
 # ---------------------------------------------------------------------------
-# Check for updates
+# Update: look at the vendor, write, prepare, switch
 # ---------------------------------------------------------------------------
 
 
-def plan_check_updates(
-    request: Request, view: PackageView, context: Scope, *, tracker_action: str, download: bool, registry: bool = False,
-    upstream: bool = True, unfinished: str | None = None,
+def plan_look(
+    request: Request, view: PackageView, context: Scope, *, tracker_action: str, recipe: str, has_tracker: bool,
+    unfinished: str | None = None,
 ) -> InstallPlan:
-    """Plan ``check-updates`` (design 13.1, second table): ask the sources, write the version, populate it, stop.
+    """Plan ``update`` without asking the vendor (issue 038 §3.1): the recipe, the vendor, the write, the download, the switch.
 
     Parameters
     ----------
     request : Request
-        The request.
+        The request (``check_only``, ``download_only``).
     view : PackageView
         The package (it must be local).
     context : Scope
         The scope of the run.
     tracker_action : str
         What happens to the tracker first: ``none``, ``copy``, ``refresh`` or ``keep`` (``Catalog.tracker_sync``).
-    download : bool
-        Whether the new version is populated (no ``--no-download``).
-    registry : bool
-        Whether the followed registry is asked.
-    upstream : bool
-        Whether the tracker is run.
+    recipe : str
+        The words that say which recipe is used.
+    has_tracker : bool
+        Whether there is a recipe to ask the vendor with.
     unfinished : str or None
-        The newest local version when it has no ``App``: with nothing newer on offer, it is the one populated.
+        The newest local version when it has no ``App``: with nothing newer on offer, it is the one prepared.
 
     Returns
     -------
     InstallPlan
-        The plan, with the phases of the check-updates table. It never activates and never integrates.
+        The plan, with the phases of an update. ``--check-only`` skips everything after asking the vendor;
+        ``--download-only`` skips the switch.
     """
-    # Fill the steps of each check-updates phase; the populate phases appear only when downloading.
-    steps: dict[str, list[PlanStep]] = {name: [] for name in CHECK_UPDATES_PHASES}
-    steps["Resolve"] = [PlanStep(f"{view.name}: check for updates"), PlanStep(context.describe())]
-    if upstream and tracker_action in ("copy", "refresh"):
-        steps["Resolve"].append(PlanStep(f"{tracker_action} the registry's tracker into the package root"))
-    # Each source that is on is asked, and each has its own way of writing a version, with or without a download.
-    if registry:
-        steps["Track"].append(PlanStep("compare the registry's newest pinned version with the local versions"))
-        steps["Write"].append(PlanStep("copy the registry's pinned version into the package root"))
-    if upstream:
-        steps["Track"].append(PlanStep("run the tracker's [track] provider; compare with the local versions"))
+    # Resolve: what is updated, where, and with which recipe.
+    steps: dict[str, list[PlanStep]] = {name: [] for name in UPDATE_PHASES}
+    steps["Resolve"] = [PlanStep(f"{view.name}: look for a new version at the vendor"), PlanStep(context.describe()), PlanStep(recipe)]
+    if has_tracker and tracker_action in ("copy", "refresh"):
+        steps["Resolve"].append(PlanStep(f"{tracker_action} the registry's recipe into {view.name}\\_check_updates"))
+
+    # Track and Write: ask the vendor, then write the newer version (or prepare the newest local one still without App).
+    if has_tracker:
+        steps["Track"].append(PlanStep("run the recipe's [track] provider; compare with the local versions"))
         steps["Write"].append(PlanStep("render the pinned pkg.toml and write the version directory"))
     if unfinished is not None:
         steps["Track"].append(PlanStep(f"version {unfinished} has no App: with nothing newer on offer, it is the one to download"))
-    # Populating the new version adds the fetch, verify, unpack and prepare steps.
-    if download:
-        steps["Fetch"] = [PlanStep("download the new version")]
-        steps["Verify"] = [PlanStep("checksum rules of design 9.1")]
-        steps["Unpack"] = [PlanStep("unpack into a staged App")]
-        steps["Prepare"] = [PlanStep("prepare and rename into place; nothing is activated")]
-    steps["Finish"] = [PlanStep("record the result in .gupkg\\state\\track.toml")]
-    # Phases that need a download are shown as skipped under ``--no-download``; ``--check-only`` also writes nothing.
-    off = {"Fetch", "Verify", "Unpack", "Prepare"} if not download else set()
-    flag = "--no-download"
+
+    # Fetch to Prepare: the download is checked against every known hash of its version; then the switch.
+    steps["Fetch"] = [PlanStep("download the new version")]
+    steps["Verify"] = [PlanStep("the hashes that name this version must agree; with none, the setting checksum.missing decides")]
+    steps["Unpack"] = [PlanStep("unpack into a staged App")]
+    steps["Prepare"] = [PlanStep("prepare and rename into place")]
+    steps["Activate"] = [PlanStep("switch current to the newest prepared version; the old version stays")]
+    steps["Integrate"] = [PlanStep("re-apply shortcuts, shims and PATH entries for the new version")]
+    steps["Finish"] = [PlanStep("record the result in .gupkg\\state\\track.toml and the receipt")]
+
+    # --check-only stops after the vendor answered; --download-only before the switch.
+    off: dict[str, str] = {}
     if request.check_only:
-        off, flag = off | {"Write"}, "--check-only"
-    phases = tuple(
-        Phase(name, tuple(steps[name]), name in off, (flag if name in off else ""))
-        for name in CHECK_UPDATES_PHASES
-    )
-    # The plan never activates or integrates, so those parts of the record are empty.
+        off = {name: "--check-only" for name in UPDATE_PHASES[2:-1]}
+    elif request.download_only:
+        off = {"Activate": "--download-only", "Integrate": "--download-only"}
+    phases = tuple(Phase(name, tuple(steps[name]), name in off, off.get(name, "")) for name in UPDATE_PHASES)
+
+    # Nothing is chosen yet: the vendor decides the version when the run asks it.
     path = view.path or context.package_dir(view.name)
     return InstallPlan(
-        "check-updates", view.name, Path(path), context.root, context.mode, None,
+        "update", view.name, Path(path), context.root, context.mode, None,
         view.installed.version if view.installed else None, None, None, (), phases,
-        (), False, {"download": download},
+        (), False, {"recipe": recipe, "check_only": request.check_only, "download_only": request.download_only},
     )

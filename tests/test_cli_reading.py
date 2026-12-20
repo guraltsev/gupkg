@@ -151,7 +151,7 @@ def test_info_json_reports_the_install_notes_and_the_last_check(cli_world_with_t
     """The document says the stored `verified` is the install's own report in user mode, and the last tracker result."""
     cli_world_with_tool_and_registry.tracker("tool")
     cli_world_with_tool_and_registry.announce("tool", "2.0.0")
-    assert cli_world_with_tool_and_registry.cli("check-updates", "tool", "--no-download").code == 0
+    assert cli_world_with_tool_and_registry.cli("update", "tool", "--check-only").code == 0
 
     row = cli_world_with_tool_and_registry.cli("info", "tool", "--json").document()["packages"][0]
 

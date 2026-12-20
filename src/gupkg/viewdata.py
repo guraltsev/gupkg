@@ -1,8 +1,8 @@
 """Turn a ``PackageView`` into the plain data that ``list``, ``info`` and ``--json`` show.
 
-The data is the public machine shape of a package (decision D44, ``"api": 2``): the manager and other tools consume
+The data is the public machine shape of a package (decision D44, ``"api": 3``): the manager and other tools consume
 the same keys that the human output prints. Details add what only the disk knows: the versions in the package root
-with their problems and labels, the tracker, the link, the last ``check-updates`` and how the active version was
+with their problems and labels, the tracker, the link, the last look of ``update`` and how the active version was
 verified. A stored ``verified`` is reported as the install's own report (``self_reported``) in user
 mode, because a user-mode receipt can be edited by the user.
 
@@ -16,7 +16,7 @@ package as plain data and ``info_data(view)`` is ``package_data`` with every det
 Implementation Approach
 -----------------------
 The summary comes from the view alone (no disk access), and each detail loads one small file through the same readers
-the engine uses (receipts, the last track state), so what ``info`` shows is what ``check`` and ``update`` act on. The documents are built
+the engine uses (receipts, the last track state), so what ``info`` shows is what ``verify`` and ``update`` act on. The documents are built
 from the dataclasses that the reader (``gupkg.report.documents``) returns, so writer and reader cannot drift.
 """
 

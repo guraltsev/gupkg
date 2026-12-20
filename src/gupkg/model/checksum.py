@@ -37,7 +37,7 @@ from __future__ import annotations
 import hmac
 import re
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,8 +49,8 @@ SKIP_FLAG = "--skip-checksum"
 # The decisions a receipt can record: what the policy concluded for one install.
 VERIFIED = "verified"  # the download matched a declared hash or a pinned commit
 SKIPPED_CLI = "skipped-cli"  # the call carried the bare ``--skip-checksum`` flag
-SKIPPED_SETTING = "skipped-setting"  # the manager's ``checksum_missing = skip`` setting applied
-USER_APPROVED = "user-approved"  # the user approved an unverified install in the manager
+SKIPPED_SETTING = "skipped-setting"  # the setting ``checksum.missing = "install"`` applied
+USER_APPROVED = "user-approved"  # the user approved an unverified install when asked
 REGISTRY_FINGERPRINT = "registry-fingerprint"  # the registry's own fingerprint matched (nothing downloaded)
 ORIGIN_NOT_VERIFIED = "origin-not-verified"  # an install whose origin was never verified (nothing downloaded)
 
@@ -165,6 +165,15 @@ class ChecksumMissing(ChecksumError):
         return {**super().to_data(), "skippable": self.skippable}
 
 
+class ChecksumSkipped(ChecksumMissing):
+    """Report a download nothing vouches for that the setting ``checksum.missing`` (or the person it asked) did not allow.
+
+    It keeps the code ``checksum-missing``; a result reports the package as ``skipped`` (``skipped`` is true).
+    """
+
+    skipped = True
+
+
 class ChecksumMismatch(ChecksumError):
     """Report a download or commit that is not what the version declares, a refusal nothing overrides.
 
@@ -189,10 +198,98 @@ class ChecksumMismatch(ChecksumError):
         self.observed = observed
 
 
+class ChecksumChanged(ChecksumMismatch):
+    """Report that the file of one version is not the file its known hashes describe: the vendor changed it, not its version.
+
+    Two known hashes of the version disagree, or the download matches none of them. Nothing overrides it.
+    """
+
+    code = "checksum-changed"
+
+
 class ChecksumInvalid(ChecksumError):
     """Report a malformed digest, flag value, decision or receipt record."""
 
     code = "checksum-invalid"
+
+
+@dataclass(frozen=True)
+class KnownHash:
+    """One SHA-256 that names a version: where it was found and how a receipt records its origin.
+
+    Attributes
+    ----------
+    sha256 : str
+        The digest, as declared (normalised by ``settle_known_hashes``).
+    sha256_from : str
+        The origin a version's ``pkg.toml`` and its receipt record: ``github-digest``, ``vendor-sums``, ``registry`` or ``manual``.
+    where : str
+        Who vouches for it, for a message: ``the tracker``, ``registry main``, ``the version directory``.
+    """
+
+    sha256: str
+    sha256_from: str
+    where: str
+
+
+def settle_known_hashes(name: str, version: str, known: Sequence[KnownHash]) -> KnownHash | None:
+    """Return the one hash the known hashes of a version agree on, or ``None`` when nothing vouches for the version.
+
+    Only hashes that name the version itself are known hashes (issue 038 §3.2): the checksum its tracker discovered, the
+    registry's pin of that version and the ``sha256`` of a version directory of that name. A hash of any other version never
+    applies. Two that differ mean the vendor replaced the file of the version without changing its version.
+
+    Parameters
+    ----------
+    name, version : str
+        The package and the version, for the message.
+    known : sequence of KnownHash
+        Every hash that names *version*, in order of preference (the first one is returned when they agree).
+
+    Returns
+    -------
+    KnownHash or None
+        The first known hash, normalised, or ``None`` when *known* is empty.
+
+    Raises
+    ------
+    ChecksumChanged
+        If two known hashes differ.
+    ChecksumInvalid
+        If a known hash is malformed.
+
+    Examples
+    --------
+    Basic usage:
+
+    >>> settle_known_hashes("tool", "1.0", [KnownHash("AB" * 32, "registry", "registry main")]).sha256 == "ab" * 32
+    True
+    >>> settle_known_hashes("tool", "1.0", []) is None
+    True
+
+    Edge cases:
+
+    >>> settle_known_hashes("tool", "1.0", [KnownHash("ab" * 32, "manual", "the version directory"),
+    ...                                     KnownHash("cd" * 32, "registry", "registry main")])  # doctest: +ELLIPSIS
+    Traceback (most recent call last):
+        ...
+    gupkg.model.checksum.ChecksumChanged: tool 1.0: the vendor changed the file of version 1.0 without changing its version: ...
+    """
+    # Normalise every known hash first, so two spellings of one digest agree.
+    found = [KnownHash(normalize_sha256(item.sha256), item.sha256_from, item.where) for item in known]
+    if not found:
+        return None
+
+    # Every other hash must be the first one; the first that differs is named with it.
+    first = found[0]
+    for other in found[1:]:
+        if not hmac.compare_digest(first.sha256, other.sha256):
+            raise ChecksumChanged(
+                f"{name} {version}: the vendor changed the file of version {version} without changing its version: "
+                f"{first.where} gives SHA-256 {first.sha256}, {other.where} gives {other.sha256}. Nothing was installed.",
+                expected=first.sha256, observed=other.sha256,
+            )
+    return first
 
 
 def normalize_sha256(text: object) -> str:
@@ -521,7 +618,7 @@ class ChecksumRecord:
 
     @property
     def note(self) -> str | None:
-        """The text ``list --details``, ``info`` and ``check`` show for an unverified install, else ``None``."""
+        """The text ``list --details``, ``info`` and ``verify`` show for an unverified install, else ``None``."""
         return unverified_note(self.decision)
 
     def to_data(self) -> dict[str, Any]:
@@ -542,7 +639,7 @@ class ChecksumRecord:
 # The warning shown for each unverified decision.
 _NOTES = {
     SKIPPED_CLI: "installed without a checksum (--skip-checksum)",
-    SKIPPED_SETTING: "installed without a checksum (the manager's checksum_missing = skip)",
+    SKIPPED_SETTING: "installed without a checksum (checksum.missing = \"install\")",
     USER_APPROVED: "installed without a checksum (approved by the user)",
     ORIGIN_NOT_VERIFIED: "origin not verified",
 }

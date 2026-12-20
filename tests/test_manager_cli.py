@@ -1,32 +1,43 @@
-"""Cover the non-interactive commands of ``gupkg-manager`` and the exit codes that schedules rely on.
+"""Cover the command line of ``gupkg-manager``: the commands that mirror the browser's keys, and the exit codes that schedules rely on.
 
-Behaviour covered: ``update --all --yes`` plans, runs and exits 0; ``update --all`` with nobody to ask (no terminal, no ``--yes``, or ``--json``) changes nothing and exits 5; at a terminal
-the one question is asked and a no changes nothing (5); a checksum-less package under the default ``ask`` policy in a ``--yes`` run is refused (exit 3) while the others run;
-``--json`` prints exactly one document with the CLI's head and the human text goes to standard error; a failing target gives the CLI's code; ``check-updates --all`` and ``check`` run as one
-call each; ``--all`` is required; an elevated run from a gupkg tree that standard users can change, an unreadable package list and a missing terminal for the browser are refused with their own exit codes.
+``status`` prints one line per package from what is known here (installed version, newest version known, status in plain words, registry
+entry) and never starts the CLI; ``--json`` prints the list as one document. ``update``, ``verify`` and ``repair`` act on named packages or on ``--all``
+(``update``: every installed package that is not broken; ``repair``: every installed package; ``verify``: every package of the root); ``install`` and ``uninstall`` on named packages.
+Naming packages and passing ``--all`` together, or neither, is a usage error (exit 2), and so are the removed spellings ``check-updates`` and
+``check``, which print the new spelling. A command that changes something says in plain words what will happen and asks once: ``--yes``
+answers, a person at a terminal is asked, and with nobody to ask (no terminal, or ``--json``) nothing changes and the exit code is 5.
+``update --check-only`` and ``verify`` without ``--fix`` change nothing, so they ask nothing. At a terminal a package skipped because nothing
+vouches for its download (``checksum.missing = "ask"``) is asked about once. ``uninstall --purge`` says that the folders and data are deleted.
+``--json`` prints exactly one document with the CLI's head; the human text then goes to standard error. A batch exits with the highest code of
+its targets. Documented in ``_issues/issue038-direct-updates-and-plain-commands.md`` section 3.5.
 
-Real: the command line of ``gupkg-manager``, the batch flows and real subprocesses. Mocked: the ``gupkg`` executable (a scripted double), the machine (``FakeSystem``) and the console streams.
-Out of scope: the real CLI behind the real launcher (``test_manager_real_cli.py``) and the screens.
+Real: the command line of ``gupkg-manager``, the batch flows and real subprocesses. Mocked: the ``gupkg`` executable (a scripted double), the
+machine (``FakeSystem``) and the console streams. Out of scope: the real CLI behind the real launcher (``test_manager_real_cli.py``) and the screens.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 
 import pytest
 
+from gupkg.report.events import API_VERSION
 from gupkg.system.fake import FakeSystem
 from gupkg_manager import cli
 from tests.support.cli import Terminal
-from tests.support.ui import FakeGupkg, entry, list_doc, logs_of, make_env, plan_doc, plan_entry, result, schedule_run
+from tests.support.ui import FakeGupkg, entry, list_doc, logs_of, make_env, result, schedule_run
 
 pytestmark = pytest.mark.process
 
+# Colour codes a terminal stream receives; the assertions read the words.
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
 
 def manager(tmp_path: Path, fake: FakeGupkg, *argv: str, typed: str | None = None, elevated: bool = False, settings: str = ""):
-    """Run ``gupkg-manager`` with the double and return ``(exit code, standard output, standard error)``."""
+    """Run ``gupkg-manager`` with the double and return ``(exit code, standard output, standard error)``; *typed* makes the streams a terminal."""
     env = make_env(tmp_path, fake, settings=settings)
     source = Terminal(typed) if typed is not None else io.StringIO("")
     out, err = (Terminal(), Terminal()) if typed is not None else (io.StringIO(), io.StringIO())
@@ -35,83 +46,116 @@ def manager(tmp_path: Path, fake: FakeGupkg, *argv: str, typed: str | None = Non
         ["--settings", str(tmp_path / "ui-settings.toml"), *argv], location=env.location, system=FakeSystem(tmp_path / "machine", elevated=elevated),
         env=environment, command=fake.client().command, stdin=source, stdout=out, stderr=err, reads=fake.reads(),
     )
-    return code, out.getvalue(), err.getvalue()
+    return code, ANSI.sub("", out.getvalue()), ANSI.sub("", err.getvalue())
 
 
-def schedule_update_all(fake: FakeGupkg, tmp_path: Path, *, missing: bool = False) -> None:
-    """Schedule an inventory with two outdated user packages (one without a checksum when *missing*), its plan and its run."""
-    fake.respond("list", doc=list_doc([(name, "user", "outdated", "1.0.0", "2.0.0", str(tmp_path / "roots" / "user" / name)) for name in ("a", "b")]))
-    fake.respond("update:plan", doc=plan_doc([plan_entry("a", "a", sha256="present"), plan_entry("b", "b", sha256="missing" if missing else "present")]))
-    schedule_run(fake, tmp_path, ["a"] if missing else ["a", "b"])
+def inventory(fake: FakeGupkg, tmp_path: Path, *rows: tuple[str, str]) -> None:
+    """Schedule the package list: ``(name, status)`` rows in the user root (``installed`` ones at 1.0.0, ``outdated`` ones with 2.0.0 known)."""
+    fake.respond("list", doc=list_doc([
+        (name, "user", status, None if status in ("local", "available") else "1.0.0", "2.0.0" if status == "outdated" else None,
+         None if status == "available" else str(tmp_path / "roots" / "user" / name))
+        for name, status in rows
+    ]))
 
 
-def test_update_all_with_yes_runs_and_exits_zero(fake: FakeGupkg, tmp_path: Path) -> None:
-    """The schedule form: no question, the plan and the run are printed, exit 0, and the call carries ``--yes`` for the CLI's own confirmation."""
-    schedule_update_all(fake, tmp_path)
+def schedule(fake: FakeGupkg, tmp_path: Path, command: str, names: list[str], status: str) -> None:
+    """Schedule one successful call of *command* for *names*."""
+    doc = result(command, [entry(name, command, status=status) for name in names])
+    fake.respond(command, doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": []})
+
+
+def calls_of(fake: FakeGupkg, key: str) -> list[dict]:
+    """Return the calls of the double whose command word is *key*."""
+    return [call for call in fake.calls() if call["key"] == key]
+
+
+# -- update -----------------------------------------------------------------------------
+
+
+def test_update_all_with_yes_updates_every_installed_package_in_one_call(fake: FakeGupkg, tmp_path: Path) -> None:
+    """The schedule form: the plain-words text, no question, one call with ``--yes`` for every installed package, the verdict last, exit 0."""
+    inventory(fake, tmp_path, ("a", "installed"), ("b", "outdated"), ("c", "local"))
+    schedule_run(fake, tmp_path, ["a", "b"])
 
     code, out, err = manager(tmp_path, fake, "update", "--all", "--yes")
 
-    assert code == 0 and "Plan" in out and "ok a 2.0.0: updated" in out and out.rstrip().splitlines()[-1].startswith("    ok b")
-    (call,) = [item for item in fake.calls() if item["key"] == "update"]
-    assert call["targets"] == ["a", "b"] and "--yes" in call["options"] and "--no-input" in call["options"]
+    assert code == 0 and "Look for new versions of 2 packages at their vendors, download them and switch to them." in out
+    assert out.rstrip().splitlines()[-1].startswith("    ok b")
+    (call,) = fake.calls()
+    assert call["targets"] == ["a", "b"] and {"--yes", "--no-input"} <= set(call["options"])
 
 
-def test_update_all_without_yes_and_without_a_terminal_changes_nothing(fake: FakeGupkg, tmp_path: Path) -> None:
-    """Nobody can confirm: the plan is shown, nothing runs, exit code 5 (input needed), and the output says to pass ``--yes``."""
-    schedule_update_all(fake, tmp_path)
+@pytest.mark.parametrize(
+    ("option", "code", "runs"),
+    [
+        pytest.param(None, 5, False, id="switch-is-not-confirmed"),
+        pytest.param("--download-only", 5, False, id="download-only-is-not-confirmed"),
+        pytest.param("--check-only", 0, True, id="check-only-needs-no-answer"),
+    ],
+)
+def test_update_with_nobody_to_ask_runs_only_what_changes_nothing(fake: FakeGupkg, tmp_path: Path, option, code, runs) -> None:
+    """Without ``--yes`` and without a terminal an update is not confirmed (exit 5, the output says to pass ``--yes``); a look runs with ``--check-only``."""
+    inventory(fake, tmp_path, ("a", "installed"))
+    schedule_run(fake, tmp_path, ["a"])
 
-    code, out, err = manager(tmp_path, fake, "update", "--all")
+    result_code, out, _ = manager(tmp_path, fake, "update", "a", *([option] if option else []))
 
-    assert code == 5 and "Pass --yes" in out and [item for item in fake.calls() if item["key"] == "update"] == []
+    assert result_code == code and ("Pass --yes" in out) is not runs
+    assert [call["targets"] for call in fake.calls()] == ([["a"]] if runs else [])
+    assert all("--check-only" in call["options"] for call in fake.calls())
 
 
 @pytest.mark.parametrize(("typed", "code", "runs"), [pytest.param("y\n", 0, True, id="yes"), pytest.param("n\n", 5, False, id="no"), pytest.param("", 5, False, id="closed-input")])
-def test_at_a_terminal_the_plan_is_asked_once(fake: FakeGupkg, tmp_path: Path, typed: str, code: int, runs: bool) -> None:
-    """A person gets one question for the whole plan; yes runs it, anything else leaves everything unchanged."""
-    schedule_update_all(fake, tmp_path)
+def test_at_a_terminal_an_update_is_asked_once(fake: FakeGupkg, tmp_path: Path, typed: str, code: int, runs: bool) -> None:
+    """A person gets one question for the whole batch ("Update 2 packages?"); yes runs it, anything else leaves everything unchanged."""
+    inventory(fake, tmp_path, ("a", "installed"), ("b", "installed"))
+    schedule_run(fake, tmp_path, ["a", "b"])
 
-    result_code, out, err = manager(tmp_path, fake, "update", "--all", typed=typed)
+    result_code, out, _ = manager(tmp_path, fake, "update", "--all", typed=typed)
 
-    assert result_code == code and out.count("[y/N]") == 1
-    assert bool([item for item in fake.calls() if item["key"] == "update"]) is runs
+    assert result_code == code and out.count("Update 2 packages? [y/N]") == 1
+    assert bool(calls_of(fake, "update")) is runs
 
 
-def test_a_schedule_with_ask_refuses_the_package_without_a_checksum_and_runs_the_rest(fake: FakeGupkg, tmp_path: Path) -> None:
-    """The default policy ``ask`` with nobody to answer is ``refuse``: exit 3, the refusal is named, the other package is updated."""
-    schedule_update_all(fake, tmp_path, missing=True)
+def test_at_a_terminal_an_unverified_download_is_asked_about_and_run_again_when_approved(fake: FakeGupkg, tmp_path: Path) -> None:
+    """Under ``checksum.missing = "ask"`` the package the CLI skipped is shown with its address and asked about once; yes re-runs it as user-approved."""
+    inventory(fake, tmp_path, ("a", "installed"))
+    skipped = entry("a", ok=False, status="skipped", code=3, error={"code": "checksum-missing", "message": "no checksum", "url": "https://example.org/a.zip", "skippable": True})
+    schedule_run(fake, tmp_path, ["a"], doc_entries=[skipped])
+    schedule_run(fake, tmp_path, ["a"])
 
-    code, out, err = manager(tmp_path, fake, "update", "--all", "--yes")
+    code, out, _ = manager(tmp_path, fake, "update", "a", typed="y\ny\n", settings='[checksum]\nmissing = "ask"')
 
-    assert code == 3 and "refused: no checksum" in out and "ok a 2.0.0: updated" in out
-    (call,) = [item for item in fake.calls() if item["key"] == "update"]
-    assert call["targets"] == ["a"]
+    assert code == 0 and out.count("Install it once unverified? [y/N]") == 1 and "url: https://example.org/a.zip" in out
+    first, again = calls_of(fake, "update")
+    assert "--skip-checksum=user-approved" not in first["options"] and "--skip-checksum=user-approved" in again["options"]
 
 
 def test_json_prints_one_document_and_the_human_text_goes_to_standard_error(fake: FakeGupkg, tmp_path: Path) -> None:
     """A script reads standard output as one document with the CLI's head, one entry per target and the calls that were made."""
-    schedule_update_all(fake, tmp_path)
+    inventory(fake, tmp_path, ("a", "installed"), ("b", "installed"))
+    schedule_run(fake, tmp_path, ["a", "b"])
 
     code, out, err = manager(tmp_path, fake, "update", "--all", "--yes", "--json")
 
     document = json.loads(out)
-    assert code == 0 and (document["api"], document["command"], document["ok"], document["exit_code"]) == (2, "update", True, 0)
+    assert code == 0 and (document["api"], document["command"], document["ok"], document["exit_code"]) == (API_VERSION, "update", True, 0)
     assert [item["package"] for item in document["results"]] == ["a", "b"] and len(document["calls"]) == 1
-    assert "Plan" in err and "━━ Done" in err
+    assert "Look for new versions" in err and "━━ Done" in err
 
 
 def test_json_without_yes_never_asks_even_at_a_terminal(fake: FakeGupkg, tmp_path: Path) -> None:
-    """``--json`` is for scripts: it asks nothing, so a plan without ``--yes`` is exit code 5 with a document that says so."""
-    schedule_update_all(fake, tmp_path)
+    """``--json`` is for scripts: it asks nothing, so an update without ``--yes`` is exit code 5 with a document that says so."""
+    inventory(fake, tmp_path, ("a", "installed"))
 
-    code, out, err = manager(tmp_path, fake, "update", "--all", "--json", typed="y\n")
+    code, out, _ = manager(tmp_path, fake, "update", "--all", "--json", typed="y\n")
 
-    assert code == 5 and json.loads(out)["exit_code"] == 5 and [item for item in fake.calls() if item["key"] == "update"] == []
+    assert code == 5 and json.loads(out)["exit_code"] == 5 and fake.calls() == []
 
 
 def test_a_failed_target_gives_the_cli_exit_code(fake: FakeGupkg, tmp_path: Path) -> None:
-    """The highest failure code of the targets is the exit code."""
-    schedule_update_all(fake, tmp_path)
-    fake.scenario["update"].clear()
+    """The highest failure code of the targets is the exit code, and the failure is named."""
+    inventory(fake, tmp_path, ("a", "installed"), ("b", "installed"))
     schedule_run(fake, tmp_path, ["a", "b"], doc_entries=[entry("a"), entry("b", ok=False, status="failed", code=3, error={"code": "x", "message": "disk full"})])
 
     code, out, _ = manager(tmp_path, fake, "update", "--all", "--yes")
@@ -120,115 +164,160 @@ def test_a_failed_target_gives_the_cli_exit_code(fake: FakeGupkg, tmp_path: Path
 
 
 def test_nothing_to_update_is_success(fake: FakeGupkg, tmp_path: Path) -> None:
-    """With no outdated package the command says so and exits 0 without planning anything."""
-    fake.respond("list", doc=list_doc([("a", "user", "installed", "1.0.0", None, None)]))
+    """With no installed package the command says so and exits 0 without calling the CLI."""
+    inventory(fake, tmp_path, ("a", "local"))
 
     code, out, _ = manager(tmp_path, fake, "update", "--all", "--yes")
 
     assert code == 0 and "No packages to update" in out and fake.read_calls() == ["list"] and fake.calls() == []
 
 
-def test_check_updates_all_is_one_call_without_questions(fake: FakeGupkg, tmp_path: Path) -> None:
-    """``check-updates --all`` needs neither ``--yes`` nor a terminal: one call carries every installed or local package and activates nothing."""
-    fake.respond("list", doc=list_doc([("a", "user", "installed", "1.0.0", None, str(tmp_path / "roots" / "user" / "a")), ("b", "user", "local", None, "1.0.0", str(tmp_path / "roots" / "user" / "b"))]))
-    doc = result("check-updates", [entry("a", "check-updates", status="written"), entry("b", "check-updates", status="written")])
-    fake.respond("check-updates", doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": [{"name": "a", "path": str(tmp_path / "roots" / "user" / "a"), "records": []}]})
-
-    code, out, _ = manager(tmp_path, fake, "check-updates", "--all")
-
-    (call,) = [item for item in fake.calls() if item["key"] == "check-updates"]
-    assert code == 0 and call["targets"] == ["a", "b"] and not [item for item in fake.calls() if item["key"] == "update"]
+# -- selection and grammar --------------------------------------------------------------
 
 
-def test_check_updates_all_relays_the_choice_of_sources(fake: FakeGupkg, tmp_path: Path) -> None:
-    """A scheduled ``check-updates --all`` can ask upstream too: ``--check-registry`` and ``--check-upstream`` reach the CLI with their values."""
-    fake.respond("list", doc=list_doc([("a", "user", "installed", "1.0.0", None, str(tmp_path / "roots" / "user" / "a"))]))
-    doc = result("check-updates", [entry("a", "check-updates", status="no-new-version")])
-    fake.respond("check-updates", doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": [{"name": "a", "path": str(tmp_path / "roots" / "user" / "a"), "records": []}]})
+@pytest.mark.parametrize(
+    ("argv", "says"),
+    [
+        pytest.param(("update",), "update: name the packages, or pass --all", id="update-neither"),
+        pytest.param(("verify", "a", "--all"), "verify: name packages or pass --all, not both", id="verify-both"),
+        pytest.param(("repair",), "repair: name the packages, or pass --all", id="repair-neither"),
+        pytest.param(("uninstall",), "uninstall: name the packages", id="uninstall-without-names"),
+        pytest.param(("check-updates", "--all"), "update --all --download-only", id="removed-check-updates"),
+        pytest.param(("--root", "x", "check", "--all"), "verify --all [--fix]", id="removed-check-after-a-root-option"),
+    ],
+)
+def test_a_selection_or_a_removed_command_that_cannot_run_is_a_usage_error(fake: FakeGupkg, tmp_path: Path, argv, says) -> None:
+    """Names and ``--all`` together, neither, or a removed spelling: exit 2, the message says what to type, nothing is read or called."""
+    code, _, err = manager(tmp_path, fake, *argv)
 
-    code, _, _ = manager(tmp_path, fake, "check-updates", "--all", "--check-upstream", "--check-registry=false")
-
-    (call,) = [item for item in fake.calls() if item["key"] == "check-updates"]
-    assert code == 0 and "--check-upstream=true" in call["argv"] and "--check-registry=false" in call["argv"]
-
-
-def test_check_is_one_read_only_call(fake: FakeGupkg, tmp_path: Path) -> None:
-    """The health check lists every package and asks the CLI once; without ``--fix`` it changes nothing and needs no confirmation."""
-    fake.respond("list", doc=list_doc([("a", "user", "installed", "1.0.0", None, str(tmp_path / "roots" / "user" / "a"))]))
-    doc = result("check", [entry("a", "check", status="healthy")])
-    fake.respond("check", doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": [{"name": "a", "path": str(tmp_path / "roots" / "user" / "a"), "records": []}]})
-
-    code, out, _ = manager(tmp_path, fake, "check")
-
-    (call,) = [item for item in fake.calls() if item["key"] == "check"]
-    assert code == 0 and "--fix" not in call["options"] and "ok a 2.0.0: healthy" in out
+    assert code == 2 and says in err and fake.read_calls() == [] and fake.calls() == []
 
 
-def test_check_with_fix_needs_a_yes(fake: FakeGupkg, tmp_path: Path) -> None:
-    """Repairing is a change: without ``--yes`` and without a terminal it is refused (exit 5) and nothing is called but the list."""
-    fake.respond("list", doc=list_doc([("a", "user", "installed", "1.0.0", None, str(tmp_path / "roots" / "user" / "a"))]))
+def test_the_help_names_every_command(capsys: pytest.CaptureFixture[str]) -> None:
+    """``--help`` lists the browser and every command; the removed spellings are not offered."""
+    assert cli.main(["--help"]) == 0
 
-    code, out, _ = manager(tmp_path, fake, "check", "--fix")
-
-    assert code == 5 and fake.read_calls() == ["list"] and fake.calls() == []
-
-
-def test_repair_all_with_yes_installs_every_installed_package_again_in_one_call(fake: FakeGupkg, tmp_path: Path) -> None:
-    """``repair --all --yes`` is the browser's "install or repair" for every installed package (outdated and broken too, never a local one)."""
-    rows = [("a", "installed", "1.0.0", None), ("b", "outdated", "1.0.0", "2.0.0"), ("c", "broken", "1.0.0", None), ("d", "local", None, "1.0.0")]
-    fake.respond("list", doc=list_doc([(name, "user", status, active, newest, str(tmp_path / "roots" / "user" / name)) for name, status, active, newest in rows]))
-    doc = result("install", [entry(name, "install", status="repaired") for name in "abc"])
-    fake.respond("install", doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": [{"name": "a", "path": str(tmp_path / "roots" / "user" / "a"), "records": []}]})
-
-    code, out, _ = manager(tmp_path, fake, "repair", "--all", "--yes")
-
-    (call,) = [item for item in fake.calls() if item["key"] == "install"]
-    assert code == 0 and call["targets"] == ["a", "b", "c"] and "--yes" in call["options"]
+    text = capsys.readouterr().out
+    assert all(word in text for word in ("tui", "status", "sync", "update", "verify", "repair", "install", "uninstall"))
+    assert "check-updates" not in text and " check " not in text
 
 
-def test_repair_all_without_yes_and_without_a_terminal_changes_nothing(fake: FakeGupkg, tmp_path: Path) -> None:
-    """Repairing rewrites every package's integration: with nobody to confirm it is refused (exit 5) and only the list is read."""
-    fake.respond("list", doc=list_doc([("a", "user", "installed", "1.0.0", None, str(tmp_path / "roots" / "user" / "a"))]))
-
-    code, out, _ = manager(tmp_path, fake, "repair", "--all")
-
-    assert code == 5 and "--yes" in out and fake.read_calls() == ["list"] and fake.calls() == []
+# -- status and sync --------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("command", ["update", "check-updates", "repair"])
-def test_all_is_required(fake: FakeGupkg, tmp_path: Path, command: str) -> None:
-    """The batch commands act on every package only when ``--all`` says so; named packages belong to ``gupkg``."""
-    code, _, err = manager(tmp_path, fake, command)
+def test_status_prints_one_line_per_package_from_what_is_known_here(fake: FakeGupkg, tmp_path: Path) -> None:
+    """Installed version, newest version known and the status in plain words; no vendor is asked and the CLI is not started."""
+    inventory(fake, tmp_path, ("a", "outdated"), ("b", "broken"), ("c", "available"))
 
-    assert code == 2 and "needs --all" in err and fake.calls() == []
+    code, out, _ = manager(tmp_path, fake, "status")
+
+    lines = out.splitlines()
+    assert code == 0 and lines[0].split()[:4] == ["Name", "Installed", "Newest", "known"]
+    assert lines[1].split()[:5] == ["a", "1.0.0", "2.0.0", "update", "available"]
+    assert lines[2].split()[:5] == ["b", "1.0.0", "-", "needs", "repair"]
+    assert len(lines) == 4 and "update --all --check-only` asks the vendors" in lines[3] and fake.calls() == []
+
+
+def test_status_json_is_the_list_of_the_root(fake: FakeGupkg, tmp_path: Path) -> None:
+    """``status --json`` prints one document with the CLI's head and the packages of the root (the registry's uninstalled ones left out)."""
+    inventory(fake, tmp_path, ("a", "installed"), ("c", "available"))
+
+    code, out, _ = manager(tmp_path, fake, "status", "--json")
+
+    document = json.loads(out)
+    assert code == 0 and (document["api"], document["command"], document["exit_code"]) == (API_VERSION, "status", 0)
+    assert [(row["name"], row["status"]) for row in document["packages"]] == [("a", "installed")] and fake.calls() == []
+
+
+def test_sync_is_one_registry_sync_call(fake: FakeGupkg, tmp_path: Path) -> None:
+    """``sync`` refreshes the registry's recipes with one ``gupkg registry sync`` call; it reads no package list."""
+    doc = result("registry sync", [])
+    fake.respond("registry", doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": []})
+
+    code, _, _ = manager(tmp_path, fake, "sync")
+
+    (call,) = fake.calls()
+    assert code == 0 and call["key"] == "registry" and "sync" in call["argv"] and call["targets"] == [] and fake.read_calls() == []
+
+
+# -- verify, repair, install, uninstall -------------------------------------------------
+
+
+def test_verify_without_fix_changes_nothing_and_is_not_asked(fake: FakeGupkg, tmp_path: Path) -> None:
+    """Verifying needs neither ``--yes`` nor a terminal: one call for every package of the root, without ``--fix`` or ``--yes``."""
+    inventory(fake, tmp_path, ("a", "installed"), ("d", "local"))
+    schedule(fake, tmp_path, "verify", ["a", "d"], "ok")
+
+    code, out, _ = manager(tmp_path, fake, "verify", "--all")
+
+    (call,) = fake.calls()
+    assert code == 0 and call["targets"] == ["a", "d"] and not {"--fix", "--yes"} & set(call["options"]) and "[y/N]" not in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "says", "key", "options"),
+    [
+        pytest.param(("verify", "--all", "--fix"), "Verify 1 package and repair what is wrong", "verify", ["--fix", "--yes"], id="verify-fix"),
+        pytest.param(("repair", "--all"), "Repair 1 package: write their shortcuts", "install", ["--yes"], id="repair"),
+        pytest.param(("uninstall", "a"), "The folders and versions stay", "uninstall", ["--yes"], id="uninstall"),
+        pytest.param(("uninstall", "a", "--purge"), "DELETE their folders, every version and their data", "uninstall", ["--yes", "--purge"], id="uninstall-purge"),
+    ],
+)
+def test_a_change_says_what_happens_and_needs_a_yes(fake: FakeGupkg, tmp_path: Path, argv, says, key, options) -> None:
+    """Without ``--yes`` and a terminal the change is shown and not made (exit 5); with ``--yes`` it is one call carrying ``--yes``."""
+    inventory(fake, tmp_path, ("a", "installed"))
+    schedule(fake, tmp_path, key, ["a"], "ok")
+
+    refused, shown, _ = manager(tmp_path, fake, *argv)
+    code, _, _ = manager(tmp_path, fake, *argv, "--yes")
+
+    assert refused == 5 and says in shown and "nothing was changed" in shown
+    (call,) = fake.calls()
+    assert code == 0 and call["key"] == key and call["targets"] == ["a"] and [option for option in call["options"] if option in ("--fix", "--yes", "--purge")] == options
+
+
+def test_a_purge_at_a_terminal_asks_whether_to_delete_the_data(fake: FakeGupkg, tmp_path: Path) -> None:
+    """The irreversible question names what is lost: "Delete 1 package and all their data?"; no runs nothing."""
+    inventory(fake, tmp_path, ("a", "installed"))
+
+    code, out, _ = manager(tmp_path, fake, "uninstall", "a", "--purge", typed="n\n")
+
+    assert code == 5 and "Delete 1 package and all their data? [y/N]" in out and fake.calls() == []
+
+
+def test_install_takes_named_packages_from_the_registry(fake: FakeGupkg, tmp_path: Path) -> None:
+    """``install NAME --yes`` reads the registry's packages too and installs the named one in one call."""
+    inventory(fake, tmp_path, ("a", "installed"))
+    fake.respond("list --available", doc=list_doc([("copyq", "user", "available", None, "9.0", None)]))
+    schedule(fake, tmp_path, "install", ["copyq"], "installed")
+
+    code, out, _ = manager(tmp_path, fake, "install", "copyq", "--yes")
+
+    (call,) = fake.calls()
+    assert code == 0 and "Install 1 package from the registry" in out and call["targets"] == ["copyq"] and fake.read_calls() == ["list", "list --available"]
+
+
+# -- refusals ---------------------------------------------------------------------------
 
 
 def test_an_elevated_run_from_a_gupkg_tree_that_standard_users_can_change_is_refused(fake: FakeGupkg, tmp_path: Path) -> None:
-    """The one refusal left: an elevated run trusts only an admin-only gupkg tree (exit 2, before any call); the elevated shell itself is no reason."""
+    """An elevated run trusts only an admin-only gupkg tree (exit 2, before any call); the elevated shell itself is no reason."""
     code, _, err = manager(tmp_path, fake, "update", "--all", "--yes", elevated=True)
 
     assert code == 2 and "admin-only" in err and fake.calls() == []
 
 
 def test_an_unreadable_package_list_is_a_failure(fake: FakeGupkg, tmp_path: Path) -> None:
-    """If the listing cannot be read (a document the reader refuses) the command fails with exit 3 and says why; nothing is planned."""
+    """If the listing cannot be read (a document the reader refuses) the command fails with exit 3 and says why; nothing is called."""
     fake.respond("list", doc={"garbage": True})
 
     code, _, err = manager(tmp_path, fake, "update", "--all", "--yes")
 
-    assert code == 3 and "package list could not be read" in err
+    assert code == 3 and "package list could not be read" in err and fake.calls() == []
 
 
 def test_the_browser_needs_a_terminal(fake: FakeGupkg, tmp_path: Path) -> None:
-    """Without a terminal the browser does not start (exit 2) and points to the batch commands."""
+    """Without a terminal the browser does not start (exit 2) and points to the commands for scripts."""
     code, _, err = manager(tmp_path, fake)
 
-    assert code == 2 and "needs a terminal" in err
-
-
-def test_the_help_names_every_command(capsys: pytest.CaptureFixture[str]) -> None:
-    """``--help`` lists the browser and the four batch commands."""
-    assert cli.main(["--help"]) == 0
-
-    text = capsys.readouterr().out
-    assert all(word in text for word in ("tui", "check-updates", "update", "check", "repair"))
+    assert code == 2 and "needs a terminal" in err and "update --all --yes" in err

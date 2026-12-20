@@ -7,7 +7,7 @@ key pressed in passing cannot confirm anything, and its default is always the sa
 Usage and API
 -------------
 Push a ``ConfirmScreen`` and await ``app.push_screen_wait(...)`` from a worker: it returns ``True`` or ``False``. ``checksum_dialog(item)`` builds the
-question for a package whose checksum is missing, ``cancel_dialog()`` the question that Escape asks during a run. ``HelpScreen`` shows the keys of a program.
+question for a package whose download nothing vouches for, ``cancel_dialog()`` the question that Escape asks during a run. ``HelpScreen`` shows the keys of a program.
 
 Implementation Approach
 -----------------------
@@ -25,7 +25,7 @@ from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Static
 
-from ..plans import PlannedTarget
+from ..interaction import MissingChecksum
 from ..render import literal
 from .frame import ModalFrame
 
@@ -107,29 +107,28 @@ class ConfirmScreen(ModalFrame):
         self.dismiss(value)
 
 
-def checksum_dialog(item: PlannedTarget) -> ConfirmScreen:
-    """Return the question for a package whose checksum is missing: package, version, URL and where the URL came from (the answer is never stored).
+def checksum_dialog(item: MissingChecksum) -> ConfirmScreen:
+    """Return the question for a package whose download nothing vouches for: package, version and URL (the answer is never stored).
 
     Parameters
     ----------
-    item : PlannedTarget
-        The planned target that has no checksum.
+    item : MissingChecksum
+        The package the CLI skipped for a missing checksum.
 
     Returns
     -------
     ConfirmScreen
-        The dialog to push; it returns ``True`` when the person agrees to install without a checksum once.
+        The dialog to push; it returns ``True`` when the person agrees to install it unverified once.
     """
     # Show where the download comes from, then why it cannot be checked.
-    checksum = item.checksum
     lines = [
-        Text(f"package: {literal(item.package or item.target, limit=120)} {literal(item.version or '?', limit=60)}"),
-        Text(f"url: {literal(checksum.url if checksum else '?')}"),
-        Text(f"url comes from: {literal(checksum.url_from if checksum else '?')}"),
+        Text(f"package: {literal(item.package, limit=120)} {literal(item.version or '?', limit=60)}"),
+        Text(f"url: {literal(item.url)}"),
         Text(""),
-        Text("The download has no SHA-256, so it cannot be checked. Installing it once is recorded in the receipt and flagged by `gupkg check`."),
+        Text("Nothing vouches for this download (no SHA-256 for this version), so it cannot be checked. Installing it once is recorded"
+             " as unverified in the receipt and shown by `gupkg verify`."),
     ]
-    return ConfirmScreen("Install it once without a checksum?  (default: no)", lines)
+    return ConfirmScreen("Install it once unverified?  (default: no)", lines)
 
 
 def cancel_dialog() -> ConfirmScreen:

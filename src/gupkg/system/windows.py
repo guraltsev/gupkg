@@ -619,13 +619,13 @@ class WindowsSystem(WindowsLinks):
                 raise ValueError(f"{name} is not set; cannot compute {purpose}.")
             return value
 
-        # User scope lives under the profile; machine scope under ProgramData and
+        # User scope lives under the roaming AppData folder; machine scope under ProgramData and
         # the system drive.
         start_menu = Path("Microsoft") / "Windows" / "Start Menu" / "opt"
         if scope == Mode.USER:
             return ScopeFolders(
                 Path(_env("APPDATA", "User-scope shortcut directory")) / start_menu,
-                Path(_env("USERPROFILE", "User-scope bin directory")) / "bin",
+                Path(_env("APPDATA", "User-scope bin directory")) / "bin",
             )
         # Machine scope: a bare drive such as ``C:`` is completed to ``C:\`` below.
         shortcut_root = Path(_env("PROGRAMDATA", "Machine-scope shortcut directory")) / start_menu

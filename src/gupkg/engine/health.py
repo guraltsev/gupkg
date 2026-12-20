@@ -1,6 +1,6 @@
 """Diagnose the health of an installed package (design 9.2, 9.5 and 13; decision D21).
 
-``diagnose`` answers what ``gupkg check`` reports for one package: whether ``current`` is valid and the active ``App`` is
+``diagnose`` answers what ``gupkg verify`` reports for one package: whether ``current`` is valid and the active ``App`` is
 non-empty, whether every effect of the install record is on the machine (a deleted shim, a missing ``PATH`` entry, a changed
 shortcut), whether the files of ``App`` still match the fingerprint recorded at install time (decision D41), whether the
 version directory still matches the fingerprint that the followed registry publishes (decision D29), and what is
@@ -326,7 +326,7 @@ def _current_missing_text(view: PackageView) -> str:
     """Say that a package with version directories and recorded integration has no ``current``, and how to activate a version again.
 
     ``gupkg switch`` refuses a package that has no active version, so the way back is ``gupkg install <name>`` (it activates
-    the newest valid version and applies the integration again); ``check --fix`` does not do that for a package it cannot call installed.
+    the newest valid version and applies the integration again); ``verify --fix`` does not do that for a package it cannot call installed.
     """
     shims = [Path(str(item.fields.get("path") or "")).name for item in view.record.effects if item.kind == "shim"]
     left = (

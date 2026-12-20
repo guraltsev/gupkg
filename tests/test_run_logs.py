@@ -83,14 +83,14 @@ def test_two_runs_in_the_same_second_do_not_overwrite_each_other(tmp_path: Path)
     """Runs that start in the same second get distinct file names instead of sharing one."""
     for _ in range(2):
         session = RunSession(
-            command="check", argv=[], mode="user", elevated=False, version="1.0.0",
+            command="verify", argv=[], mode="user", elevated=False, version="1.0.0",
             reporters=[], fallback_base=tmp_path, clock=lambda: FIXED_TIME,
         )
         with session:
             session.finish("done", 0)
 
     names = [p.name for p in _run_files(tmp_path, ".log")]
-    assert names == ["20261022T101500Z-check-2.log", "20261022T101500Z-check.log"]
+    assert names == ["20261022T101500Z-verify-2.log", "20261022T101500Z-verify.log"]
 
 
 def test_header_and_footer_record_the_run_and_its_exit_code(tmp_path: Path) -> None:
@@ -132,7 +132,7 @@ def test_latest_log_is_a_copy_of_the_newest_text_log(tmp_path: Path) -> None:
     """latest.log holds the text of the most recent run, replacing the previous run's copy."""
     for stamp in (FIXED_TIME, FIXED_TIME + timedelta(minutes=5)):
         session = RunSession(
-            command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
+            command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
             fallback_base=tmp_path, clock=lambda stamp=stamp: stamp,
         )
         with session:
@@ -156,7 +156,7 @@ def test_retention_keeps_the_newest_runs_and_drops_aged_ones_when_a_run_starts(t
 
     # Act: a new run starts with a smaller retention limit.
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
         fallback_base=tmp_path, clock=lambda: FIXED_TIME, keep_runs=4, keep_days=10000,
     )
     with session:
@@ -165,7 +165,7 @@ def test_retention_keeps_the_newest_runs_and_drops_aged_ones_when_a_run_starts(t
     # Assert: only the newest runs remain, and the caller's own files are untouched.
     runs = sorted({p.stem for p in logs.glob("2*")})
     assert len(runs) == 4
-    assert runs[-1] == "20261022T101500Z-check"
+    assert runs[-1] == "20261022T101500Z-verify"
     assert runs[:3] == [(FIXED_TIME - timedelta(hours=h)).strftime("%Y%m%dT%H%M%SZ") + "-install" for h in (3, 2, 1)]
     assert (logs / "notes.txt").read_text(encoding="utf-8") == "keep me"
     assert (logs / "events.jsonl").read_text(encoding="utf-8") == "caller file"
@@ -219,7 +219,7 @@ def test_a_log_failure_in_the_middle_of_a_run_is_one_warning_not_a_failed_run(
     monkeypatch.setattr(logfile, "open", lambda *args, **kwargs: Disk(builtins.open(*args, **kwargs)), raising=False)
     collector = Collector()
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[collector],
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[collector],
         clock=lambda: FIXED_TIME,
     )
 
@@ -655,7 +655,7 @@ def test_latest_log_is_published_without_writing_through_planted_names(tmp_path:
     os.link(victim, logs / "latest.log")
     # Run a session over the planted names.
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
         fallback_base=tmp_path, clock=lambda: FIXED_TIME,
     )
 
@@ -663,7 +663,7 @@ def test_latest_log_is_published_without_writing_through_planted_names(tmp_path:
         session.finish("done", 0)
 
     assert victim.read_text(encoding="utf-8") == "precious"
-    assert "# command: check" in (logs / "latest.log").read_text(encoding="utf-8")
+    assert "# command: verify" in (logs / "latest.log").read_text(encoding="utf-8")
     assert [p.name for p in logs.glob("latest.*.tmp")] == ["latest.log.tmp"], "no temporary copy leaked"
 
 
@@ -705,7 +705,7 @@ def test_the_age_limit_alone_removes_old_runs_while_the_count_would_keep_them(tm
     recent = _old_run(logs, FIXED_TIME - timedelta(days=10))
     aged = _old_run(logs, FIXED_TIME - timedelta(days=200))
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
         fallback_base=tmp_path, clock=lambda: FIXED_TIME, keep_runs=50, keep_days=90,
     )
 
@@ -733,7 +733,7 @@ def test_pruning_leaves_symbolic_links_named_like_old_runs_alone(tmp_path: Path)
         pytest.skip("this account may not create symbolic links")
     # Act: run a session, which prunes the expired runs.
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
         fallback_base=tmp_path, clock=lambda: FIXED_TIME,
     )
 
@@ -763,7 +763,7 @@ def test_pruning_never_touches_what_a_junction_or_hard_link_named_like_an_old_ru
     os.link(victim, linked)
     # Act: run a session, which prunes the expired names.
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
         fallback_base=tmp_path, clock=lambda: FIXED_TIME,
     )
 
@@ -792,7 +792,7 @@ def test_old_fixed_temporary_names_for_latest_log_are_never_written(
         (logs / name).write_text("precious", encoding="utf-8")
     # Act: run a session while the old fixed temporary name exists.
     session = RunSession(
-        command="check", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
+        command="verify", argv=[], mode="user", elevated=False, version="1.0.0", reporters=[],
         fallback_base=tmp_path, clock=lambda: FIXED_TIME,
     )
 
@@ -801,7 +801,7 @@ def test_old_fixed_temporary_names_for_latest_log_are_never_written(
 
     assert victim.read_text(encoding="utf-8") == "precious"
     assert (logs / name).read_text(encoding="utf-8") == "precious"
-    assert "# command: check" in (logs / "latest.log").read_text(encoding="utf-8")
+    assert "# command: verify" in (logs / "latest.log").read_text(encoding="utf-8")
 
 
 def test_the_cli_keeps_warnings_and_errors_on_standard_error_and_json_mode_moves_everything_there(tmp_path: Path) -> None:
@@ -824,7 +824,7 @@ def test_the_cli_keeps_warnings_and_errors_on_standard_error_and_json_mode_moves
     world.fake.failures["broadcast_environment_change"] = OSError("broadcast refused")
     world.publish("Second", "1.0.0", tables=ENV.replace("EXAMPLE_READY", "SECOND_READY"))
     machine = world.cli("install", "Second", "--json")
-    assert machine.code == 0 and json.loads(machine.out)["api"] == 2 and "==>" not in machine.out
+    assert machine.code == 0 and json.loads(machine.out)["api"] == 3 and "==>" not in machine.out
     assert "==> Done" in machine.err and "WARNING: " in machine.err
 
 
@@ -832,12 +832,12 @@ def test_the_run_logs_of_a_package_are_listed_newest_first_without_latest_or_str
     """`gupkg logs <target>` lists the run text logs, newest first; latest.log, event files and other files are not runs."""
     logs = _logs(tmp_path / "tool")
     logs.mkdir(parents=True)
-    for name in ("20261020T080000Z-install.log", "20261022T101500Z-update.log", "20261021T090000Z-check.log",
+    for name in ("20261020T080000Z-install.log", "20261022T101500Z-update.log", "20261021T090000Z-verify.log",
                  "20261022T101500Z-update.jsonl", "latest.log", "notes.txt", "events.jsonl"):
         (logs / name).write_text("x", encoding="utf-8")
 
     assert [item.name for item in list_run_logs(tmp_path / "tool")] == [
-        "20261022T101500Z-update.log", "20261021T090000Z-check.log", "20261020T080000Z-install.log"]
+        "20261022T101500Z-update.log", "20261021T090000Z-verify.log", "20261020T080000Z-install.log"]
     assert list_run_logs(tmp_path / "none") == []
 
 

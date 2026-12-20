@@ -29,10 +29,10 @@ ENV = {"USERPROFILE": "C:\\Users\\pat", "APPDATA": "C:\\Users\\pat\\AppData\\Roa
 
 
 def write_root_settings(root: Path, tables: str) -> None:
-    """Write ``<root>\\.gupkg\\settings.toml`` with *tables* after ``schema = 4``."""
+    """Write ``<root>\\.gupkg\\settings.toml`` with *tables* after ``schema = 5``."""
     path = root / ".gupkg" / "settings.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("schema = 4\n" + tables, encoding="utf-8")
+    path.write_text("schema = 5\n" + tables, encoding="utf-8")
 
 
 def builtin(mode: str, **kwargs) -> Scope:
@@ -49,7 +49,7 @@ def builtin(mode: str, **kwargs) -> Scope:
             id="system-row-of-the-table",
         ),
         pytest.param(
-            "user", "C:\\Users\\pat\\opt", "C:\\Users\\pat\\bin",
+            "user", "C:\\Users\\pat\\opt", "C:\\Users\\pat\\AppData\\Roaming\\bin",
             "C:\\Users\\pat\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\opt", "HKCU", id="user-row-of-the-table",
         ),
     ],

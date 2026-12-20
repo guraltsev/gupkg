@@ -2,7 +2,7 @@
 
 It builds a small world in a temporary folder (two user packages with a newer version each, shipped Apps so nothing needs the network), installs the older
 version of each with the real ``gupkg`` launcher (so every package has an install record that names its ``mode``), runs the launcher with ``--root``,
-``--settings`` and ``--sandbox`` (a user-mode run on a pretend machine; nothing of the real machine changes) and saves what it printed: the ``list``, ``info`` and ``update --plan`` documents, the result
+``--settings`` and ``--sandbox`` (a user-mode run on a pretend machine; nothing of the real machine changes) and saves what it printed: the ``list`` and ``info`` documents, the result
 document of an ``update`` and the global and package events files of that run. The temporary folder is replaced by ``@ROOT@`` so the fixtures are
 portable; the tests put their own folder back.
 """
@@ -34,11 +34,11 @@ def main() -> None:
                 (folder / "App").mkdir(parents=True)
                 (folder / "pkg.toml").write_text(f'format = 2\ndescription = "{name}"\n[source]\nshipped = true\n', encoding="utf-8")
                 (folder / "App" / "app.exe").write_text("x", encoding="utf-8")
-        # Write settings that confine the recorded run to the temporary tree.
+        # Write settings that confine the recorded run to the temporary tree; with no registry the run never goes online.
         (work / "temp").mkdir()
         settings = work / "settings.toml"
         settings.write_text(
-            f"schema = 4\n[integration]\nbin = '{work}\\home\\bin'\nstart_menu = '{work}\\home\\sm'\n",
+            f"schema = 5\nregistry = []\n[integration]\nbin = '{work}\\home\\bin'\nstart_menu = '{work}\\home\\sm'\n",
             encoding="utf-8",
         )
         # Environment and options shared by every recorded command.
@@ -62,7 +62,6 @@ def main() -> None:
         run("install", "alpha@1.0.0", "beta@1.0.0", "--yes", "--no-input")
         keep("list.json", run("list", "--json"))
         keep("info_alpha.json", run("info", "alpha", "--json"))
-        keep("plan_update.json", run("update", "--plan", "--json", "--", "alpha", "beta"))
         keep("update_result.json", run("update", "--yes", "--json", "--events-file", "rec.jsonl", "--", "alpha", "beta"))
         # Collect the event logs of the update, global and per package.
         logs = work / "home" / "opt" / ".gupkg" / "logs"

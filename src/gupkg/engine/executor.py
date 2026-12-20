@@ -4,7 +4,7 @@
 in ``<package>\\.gupkg\\work`` and renamed); ``current`` moves only after population and the portable data hand-over;
 integration applies the effects that are new or changed and removes the stale ones, then broadcasts the environment
 change once; the receipt and the install record are written last, and the install record always lists exactly the
-effects that are on the machine, even when integration failed half way, so a re-run or ``check --fix`` converges. A
+effects that are on the machine, even when integration failed half way, so a re-run or ``verify --fix`` converges. A
 failure before Activate leaves no trace outside the version directory and ``.gupkg\\work``. ``execute_uninstall`` and
 ``execute_cleanup`` do the same for removal (decision D43: nothing here runs automatically).
 
@@ -45,7 +45,7 @@ from ..model.state import Effect, InstallRecord, Link, PackageView
 from ..model.version import MANIFEST_NAME
 from ..report.events import Step, Warning, emit, phase, release_package_log
 from ..services.safepath import remove_tree
-from .appbuild import Populated, app_section, populate_version
+from .appbuild import Populated, app_section, populate_version, registry_known_hash
 from .context import Engine, require_work_folder
 from .effects import LOCATION_FILE, EffectError, apply_effect, changes_environment, effect_context, find_unowned, remove_effect
 from ..launchers import VERSION_LAUNCHERS
@@ -109,7 +109,7 @@ class ExecutionInput:
     replacing: tuple[UnownedFile, ...] = ()
 
 
-# The launchers gupkg writes into every new version directory (``check-updates``), from the one template of ``gupkg.launchers``.
+# The launchers gupkg writes into every new version directory (the look of ``update``), from the one template of ``gupkg.launchers``.
 WRITTEN_LAUNCHERS = tuple(VERSION_LAUNCHERS)
 
 
@@ -171,11 +171,20 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
     populated: Populated | None = None
     populate = plan.populate
     if populate is not None and populate.needed:
-        # Build the App now; any failure here leaves nothing outside the version directory and the work folder.
+        # Build the App now; any failure here leaves nothing outside the version directory and the work folder. The
+        # registry's pin of this version is a known hash of it, and a file the vendor has replaced since says what to run.
+        installed = run.view.installed is not None
+        stale = (
+            f"This version can no longer be downloaded; run `gupkg update {plan.package}` to get the vendor's current version."
+            if installed else
+            f"This version can no longer be downloaded; run `gupkg update {plan.package} --download-only` to get the vendor's "
+            f"current version, then `gupkg install {plan.package}`."
+        )
         populated = populate_version(
             engine, context, package_path, version_dir, manifest, name=plan.package, version=version,
             skip=run.request.skip, record_manifest=_records_manifest(manifest, run.settings), replace=run.request.refresh,
             allow_installer=bool(run.settings["hooks.allow_vendor_installers"]),
+            known=registry_known_hash(run.view, version), stale_hint=stale,
         )
     else:
         # The App is already in place, so the four population phases are reported as skipped.
@@ -208,12 +217,14 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
             finishing.fail()
 
     # Collect every warning of the run, then build the result: a failed one names the effects that were not applied.
-    warnings = [*run.warnings, *([broadcast_warning] if broadcast_warning else [])]
+    # An unverified download is named in the result too (the console already showed it), so a script sees it.
+    unverified = populated.checksum.note if populated is not None and populated.checksum is not None else None
+    warnings = [*run.warnings, *([f"{plan.package} {version}: {unverified}"] if unverified else []), *([broadcast_warning] if broadcast_warning else [])]
     if failures:
         return PackageResult(
             plan.package, plan.operation, False, "failed", version, plan.previous, context.mode, 3,
             {"code": "integrate-failed", "message": "These effects were not applied: " + "; ".join(failures)
-             + ". The ones that were applied are recorded; run `gupkg check --fix` or install again."},
+             + ". The ones that were applied are recorded; run `gupkg verify --fix` or install again."},
             str(receipt), engine.log_path(package_path), tuple(warnings), {"applied": _describe(applied), "failed": failures},
         )
 
@@ -262,8 +273,8 @@ def _after_switch(run: ExecutionInput, activated: bool, step: str) -> Iterator[N
         plan = run.plan
         old = plan.previous if plan.previous and plan.previous.casefold() != (plan.version or "").casefold() else None
         back = (
-            f"; version {old} is kept. `gupkg check {plan.package}` shows its state, `gupkg switch {plan.package} {old}` returns to the old version"
-            if old else f". `gupkg check {plan.package}` shows its state"
+            f"; version {old} is kept. `gupkg verify {plan.package}` shows its state, `gupkg switch {plan.package} {old}` returns to the old version"
+            if old else f". `gupkg verify {plan.package}` shows its state"
         )
         raise OSError(
             f"the {step} step failed: {error}. The package is now on {plan.version}: `current` points to "
@@ -429,7 +440,7 @@ def _label_local(engine: Engine, run: ExecutionInput, version_dir: Path, origin:
     if run.registry_fingerprint is None:
         return origin
 
-    # A match (allowing the launchers check-updates adds) vouches for the copy; a difference is only reported.
+    # A match (allowing the launchers ``update`` adds) vouches for the copy; a difference is only reported.
     expected = run.registry_fingerprint.lower()
     if not verify_directory(version_dir, expected) or _differs_only_by_launchers(version_dir, run.registry_path):
         origin.record = ChecksumRecord(REGISTRY_FINGERPRINT, registry=run.registry_name)
@@ -444,7 +455,7 @@ def _label_local(engine: Engine, run: ExecutionInput, version_dir: Path, origin:
 def _differs_only_by_launchers(version_dir: Path, registry_copy: Path | None) -> bool:
     """Return whether the only difference from the registry's copy is launchers that this version has and the copy lacks.
 
-    ``check-updates`` writes ``install.cmd`` and ``manage.cmd`` into every new version directory; the fingerprint covers
+    ``update`` writes ``install.cmd`` and ``manage.cmd`` into every new version directory; the fingerprint covers
     them, so a version written next to a registry copy that has none would otherwise look edited. Compared without them, it is
     the registry's copy. A launcher that the registry copy also has and that differs is a real difference.
     """

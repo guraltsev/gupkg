@@ -17,12 +17,12 @@ is `model` <- `catalog`, `services` <- `engine` <- `cli`, and nothing below
   (the dataclasses of `report/documents.py`; the UI programs read `list`, `info` and `registry status` in-process as those same typed objects, read the `--plan` document with `read_plan`, and still parse result documents with their own handling: `read_results` has no UI consumer yet),
   `settingsedit.py` writes one settings file, `authoring.py` is `pkg new`, `pkg
   export` and `pkg bundle`, and `report/results.py` builds the result, plan and
-  error documents (the public machine contract, `"api": 2`) and the text of
+  error documents (the public machine contract, `"api": 3`) and the text of
   `list`, `info` and `--plan`.
 - `core.py`: `ConfigValidationError`, `read_toml_file` and the atomic writers.
 - `model/`: pure data, no I/O: version ordering, `pkg.toml` format 2, settings
-  schema and layering (schema 4), the run's scope and the mode check (`scope.py`), package state (`state.py`),
-  the checksum policy and the plan and result types (`plan.py`).
+  schema and layering (schema 5; `checksum.missing`), the run's scope and the mode check (`scope.py`), package state (`state.py`),
+  the checksum rules (`checksum.py`: the known hashes of one version, `checksum-changed`) and the plan and result types (`plan.py`).
 - `catalog/`: discovery and joins over the run's root and its registry caches; the
   only place package state is derived (`catalog.py`), the install record
   (`record.py`) and the registry cache (`registry.py`).
@@ -47,9 +47,11 @@ is `model` <- `catalog`, `services` <- `engine` <- `cli`, and nothing below
   `planner.py` turns a package view into a plan, `executor.py` runs it,
   `appbuild.py` populates `App` atomically, `effects.py` applies, removes and
   verifies shortcuts, shims, environment values and `PATH` entries, `health.py`
-  is what `check` reports and `lifecycle.py` has the entry points (`install`,
-  `update`, `switch`, `uninstall`, `cleanup`, `check`, `repair`, `check_updates`,
-  `link`, `run_batch`, `plan`).
+  is what `verify` reports, `lookup.py` is the look of `update` (run the recipe,
+  write and prepare the vendor's newer version; `--check-only` and
+  `--download-only` stop here) and `lifecycle.py` has the entry points (`install`,
+  `update`, `switch`, `uninstall`, `cleanup`, `verify`, `repair`, `link`,
+  `run_batch`, `plan`).
 - `scope.py` builds the one `Scope` of a run (its mode, from the process token, its root and
   its settings); `targets.py` resolves a target inside it; `distcopy.py` is the copy of a distribution folder into the root.
   gupkg never elevates itself: an administrator starts it.

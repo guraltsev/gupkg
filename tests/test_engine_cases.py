@@ -1,9 +1,11 @@
-"""Run the case table of design 5.3 through the engine: what ``check-updates``, ``install`` and ``update`` do in every state.
+"""Run the case table of design 5.3 through the engine: what ``update --download-only``, ``install`` and ``update`` do in every state.
 
 Behaviour covered, per case (registry only, local versions, local tracker, registry plus local linked, opted out, broken,
-diverged): the outcome of ``check-updates <name>``, ``install <name>`` and ``update <name>`` as results and as the state of the
-package root afterwards. The table is the owner's: install and update never run a tracker, ``check-updates`` never activates,
-``update`` never installs a package that is not installed, a registry pinned version is copied in only when chosen and never
+diverged): the outcome of ``update <name> --download-only`` (or ``--check-only``), ``install <name>`` and ``update <name>`` as
+results and as the state of the package root afterwards. The rules: install never runs a tracker; update asks the vendor
+with the package's recipe (the followed registry's tracker, else the local one) and a package without a recipe only
+considers its local versions; ``--download-only`` never activates; ``update`` never installs a package that is not
+installed; the registry's pinned versions are not update candidates while the vendor answers, and a registry version never
 overwrites a local directory.
 
 Real: the engine, the catalog, the registry cache layout, real folders and zip archives. Mocked: ``FakeSystem`` (URL fixtures).
@@ -51,10 +53,10 @@ def tracker_text(world: World) -> str:
 
 
 def test_case_r_registry_only(world: World) -> None:
-    """check-updates and update refuse with hints; install copies the newest pinned version and the tracker, and installs."""
+    """update --download-only and update refuse with hints; install copies the newest pinned version and the tracker, and installs."""
     world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "a"}, "1.1.0": {"app.exe": "b"}}, "tracker": tracker_text(world), "tables": ENV}})
 
-    checked = world.one("check-updates", "tool")
+    checked = world.one("update", "tool", download_only=True)
     updated = world.one("update", "tool")
     installed = world.one("install", "tool")
 
@@ -65,14 +67,14 @@ def test_case_r_registry_only(world: World) -> None:
 
 
 def test_case_r_registry_with_only_a_tracker(world: World) -> None:
-    """The tracker is copied and install stops with `no version known yet; run gupkg check-updates`; check-updates then writes the version."""
+    """The tracker is copied and install stops naming `gupkg update tool --download-only`, which then writes the version."""
     world.registry({"tool": {"versions": {}, "tracker": tracker_text(world)}})
 
     first = world.one("install", "tool")
 
-    assert not first.ok and first.error["code"] == "no-version-known" and "check-updates tool" in first.error["message"]
+    assert not first.ok and first.error["code"] == "no-version-known" and "update tool --download-only" in first.error["message"]
     world.announce("tool", "1.0.0")
-    checked = world.one("check-updates", "tool")
+    checked = world.one("update", "tool", download_only=True)
     assert checked.ok and checked.version == "1.0.0" and current(world) is None
     assert world.one("install", "tool").ok and current(world) == "1.0.0"
 
@@ -83,15 +85,15 @@ def test_case_r_registry_with_only_a_tracker(world: World) -> None:
 
 
 def test_case_v_local_versions_not_installed(world: World) -> None:
-    """No tracker means nothing to check; install takes the newest valid local version; update refuses."""
+    """Without a tracker update only considers local versions; install takes the newest valid local version; update refuses."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.publish("tool", "1.1.0", tables=ENV)
 
-    checked = world.one("check-updates", "tool")
+    checked = world.one("update", "tool", check_only=True)
     updated = world.one("update", "tool")
     installed = world.one("install", "tool")
 
-    assert checked.ok and checked.status == "no-new-version" and "no tracker" in checked.details["reason"]
+    assert checked.ok and "no recipe: only local versions are considered" in checked.details["reason"]
     assert updated.error["code"] == "not-installed"
     assert installed.ok and installed.version == "1.1.0"
 
@@ -127,12 +129,12 @@ def test_case_v_installed(world: World) -> None:
 
 
 def test_case_t_tracker_with_versions_not_installed(world: World) -> None:
-    """check-updates runs the tracker and activates nothing; install takes the newest local version and never runs the tracker."""
+    """update --download-only runs the tracker and activates nothing; install takes the newest local version and never runs the tracker."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.tracker("tool", tables=ENV)
     world.announce("tool", "1.1.0")
 
-    checked = world.one("check-updates", "tool")
+    checked = world.one("update", "tool", download_only=True)
     assert checked.ok and checked.version == "1.1.0" and current(world) is None
     world.fake.fetch_log.clear()
     installed = world.one("install", "tool")
@@ -141,13 +143,13 @@ def test_case_t_tracker_with_versions_not_installed(world: World) -> None:
     assert f"{BASE_URL}/tool-latest.json" not in world.fake.fetch_log
 
 
-def test_case_t_installed_after_a_check(world: World) -> None:
-    """The package is outdated once check-updates wrote a newer directory; update activates it; install only repairs."""
+def test_case_t_installed_after_a_download_only_update(world: World) -> None:
+    """Once update --download-only wrote a newer directory, install only repairs the active version and update activates the new one."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.tracker("tool", tables=ENV)
     world.one("install", "tool")
     world.announce("tool", "1.1.0")
-    world.one("check-updates", "tool")
+    world.one("update", "tool", download_only=True)
 
     repaired = world.one("install", "tool")
     updated = world.one("update", "tool")
@@ -160,8 +162,8 @@ def test_case_t_installed_after_a_check(world: World) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_case_linked_update_takes_the_newest_of_local_and_registry(world: World) -> None:
-    """Update chooses the newest of the local directories and the registry's pinned versions; a registry version is copied in only then."""
+def test_case_linked_without_a_recipe_update_takes_the_newest_local_version(world: World) -> None:
+    """With no tracker anywhere, update activates the newest local directory; the registry's pinned versions are not candidates."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.one("install", "tool")
     world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "registry"}}, "tables": ENV}})
@@ -172,29 +174,34 @@ def test_case_linked_update_takes_the_newest_of_local_and_registry(world: World)
     assert result.ok and result.version == "1.5.0" and versions(world) == ["1.0.0", "1.5.0"]
 
 
-def test_case_linked_registry_newer_is_copied_in(world: World) -> None:
-    """A registry pinned version newer than every local one is copied into the package root and activated."""
+def test_case_linked_update_uses_the_registrys_recipe_and_installs_the_vendors_version(world: World) -> None:
+    """The followed registry's tracker is copied in and asks the vendor; its version is installed, not the registry's older pin."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.one("install", "tool")
-    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "registry"}}, "tables": ENV}})
+    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "registry"}}, "tracker": tracker_text(world), "tables": ENV}})
+    world.announce("tool", "1.3.0")
 
     result = world.one("update", "tool")
 
-    assert result.version == "1.2.0" and versions(world) == ["1.0.0", "1.2.0"] and current(world) == "1.2.0"
+    assert result.ok and result.version == "1.3.0" and versions(world) == ["1.0.0", "1.3.0"] and current(world) == "1.3.0"
+    assert (world.user / "tool" / "_check_updates" / "pkg.toml").is_file()
+    assert result.details["look"]["recipe"] == "recipe from main/tool"
 
 
 def test_case_opted_out_follows_local_sources_only(world: World) -> None:
-    """After `link --unlink` the registry's newer version is ignored: update says up to date."""
+    """After `link --unlink` the registry's recipe and pinned versions are ignored: update says up to date."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.one("install", "tool")
     package = world.user / "tool"
     record = read_install_record(package).record
     write_install_record(package, InstallRecord(record.mode, Link(unlinked=True), record.effects))
-    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "registry"}}, "tables": ENV}})
+    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "registry"}}, "tracker": tracker_text(world), "tables": ENV}})
+    world.announce("tool", "1.3.0")
 
     result = world.one("update", "tool")
 
     assert result.ok and result.status == "up-to-date" and versions(world) == ["1.0.0"]
+    assert not (package / "_check_updates").exists()
 
 
 def test_case_diverged_local_directory_is_kept_and_never_overwritten(world: World) -> None:
@@ -224,7 +231,7 @@ def test_case_broken_update_refuses_and_install_repairs(world: World) -> None:
     refused = world.one("update", "tool")
     repaired = world.one("install", "tool")
 
-    assert not refused.ok and refused.error["code"] == "needs-repair" and "check --fix" in refused.error["message"]
+    assert not refused.ok and refused.error["code"] == "needs-repair" and "verify tool --fix" in refused.error["message"]
     assert repaired.ok and repaired.status == "repaired" and (world.user / "tool" / "1.0.0" / "App" / "app.exe").is_file()
     assert world.one("update", "tool").version == "1.1.0"
 

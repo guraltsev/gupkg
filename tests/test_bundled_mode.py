@@ -4,7 +4,7 @@ Behaviour covered: installing the `gupkg` package writes `<root>\\.gupkg\\gupkg-
 root), records it in the install record as a `location_file` effect, reports it as drift when it is changed or removed, and
 uninstall removes it only while it still holds the value gupkg wrote; a bundled install (any other package, installed from a distribution folder) leaves no gupkg package, no
 `gupkg-location`, no gupkg shim and no gupkg `PATH` entry behind, writes nothing outside its root and the Start Menu, and reads no
-registry value but `PATH`; `check-updates` and `update` carry the package's own bundled gupkg forward while old versions keep
+registry value but `PATH`; `update` carries the package's own bundled gupkg forward into the vendor's new version while old versions keep
 theirs, and switching back works; `uninstall --purge` leaves only the root's `.gupkg`; `cleanup --bundled` removes bundled copies
 only where a launcher would find a gupkg through `gupkg-location` or `PATH`, says why otherwise, never touches gupkg's own copy,
 and plain `cleanup` never touches bundles; an `App` built by a custom populate script that copies a folder shipped in the version
@@ -85,19 +85,19 @@ def test_uninstall_leaves_an_edited_gupkg_location_alone(world: World) -> None:
     assert (data / "gupkg-location").read_text(encoding="ascii").strip() == "C:\\somewhere\\else"
 
 
-def test_a_missing_or_changed_gupkg_location_is_reported_by_check_and_restored_by_repair(world: World) -> None:
-    """`check` names a deleted or edited file, and `repair` writes it again."""
+def test_a_missing_or_changed_gupkg_location_is_reported_by_verify_and_restored_by_repair(world: World) -> None:
+    """`verify` names a deleted or edited file, and `repair` writes it again."""
     data = install_gupkg(world)
     (data / "gupkg-location").write_text("evil\r\n", encoding="ascii")
 
-    drift = world.one("check", "gupkg")
+    drift = world.one("verify", "gupkg")
 
     assert "gupkg-location missing or changed" in str(drift.details)
     assert world.one("repair", "gupkg").ok
     assert (data / "gupkg-location").read_text(encoding="ascii").strip() == "gupkg\\current\\App"
 
     (data / "gupkg-location").unlink()
-    assert "gupkg-location missing or changed" in str(world.one("check", "gupkg").details)
+    assert "gupkg-location missing or changed" in str(world.one("verify", "gupkg").details)
 
 
 def test_only_the_gupkg_package_writes_gupkg_location(world: World) -> None:
@@ -168,8 +168,8 @@ def test_a_bundled_install_leaves_no_gupkg_behind_and_touches_nothing_else(world
     assert not (world.base / "home" / "AppData").exists()
 
 
-def test_a_bundled_install_manages_itself_across_a_check_and_an_update(world: World) -> None:
-    """check-updates carries the bundled gupkg into the new version; the old one keeps its own; switching back works."""
+def test_a_bundled_install_manages_itself_across_an_update(world: World) -> None:
+    """`update` carries the bundled gupkg into the vendor's new version; the old one keeps its own; switching back works."""
     # Arrange: install the distribution and arrange a tracker that finds version 1.1.0.
     folder = distribution_with_bundle(world)
     tracker = world.tracker("tool", root=folder.parent.parent.parent / "downloads-tracker", tables=SHIM)
@@ -177,8 +177,7 @@ def test_a_bundled_install_manages_itself_across_a_check_and_an_update(world: Wo
     shutil.copytree(tracker, world.user / "tool" / "_check_updates")
     world.announce("tool", "1.1.0")
 
-    # Act: check for updates, then update.
-    assert world.one("check-updates", "tool").ok
+    # Act: update, which writes the vendor's version and switches to it.
     assert world.one("update", "tool").ok
 
     # Assert: both versions keep their bundled gupkg and the new one is current.

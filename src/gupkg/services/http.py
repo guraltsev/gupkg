@@ -104,7 +104,20 @@ class HttpError(OSError):
 
 
 class DownloadMismatch(HttpError):
-    """Report that a downloaded file does not have the SHA-256 the caller expected."""
+    """Report that a downloaded file does not have the SHA-256 the caller expected; ``observed`` is the SHA-256 it has.
+
+    Parameters
+    ----------
+    message : str
+        What differs.
+    observed : str or None
+        The SHA-256 of the bytes that were downloaded.
+    """
+
+    def __init__(self, message: str, *, observed: str | None = None) -> None:
+        """Build the error from a readable message and the observed digest."""
+        super().__init__(message)
+        self.observed = observed
 
 
 @dataclass(frozen=True)
@@ -631,7 +644,7 @@ class HttpClient:
         if expected is not None and digest != expected:
             part.unlink(missing_ok=True)
             meta.unlink(missing_ok=True)
-            raise DownloadMismatch(f"{info.get('filename', shown)} has SHA-256 {digest}, expected {expected}")
+            raise DownloadMismatch(f"{info.get('filename', shown)} has SHA-256 {digest}, expected {expected}", observed=digest)
         # Publish the verified file atomically under its final cache name.
         os.replace(part, final)
         return Download(final, size, digest, final_url, info.get("filename", shown), resumed, False)

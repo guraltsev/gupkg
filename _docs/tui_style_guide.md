@@ -34,11 +34,11 @@ between a line that says which keys work and a line that says what is going on.
 ## The fixed frame (required on every screen)
 
 ```text
- Enter open  / find  a avail  c check  u update  U all  s sync  ? help  q quit    <- key-hint line (1 line, always)
- Name   Version  Status            Registry                                      <- the content: frameless
- alpha  1.0.0    outdated → 2.0.0  main
+ Enter open  u update  U all  c look only  v verify  a avail  ? help  q quit        <- key-hint line (1 line, always)
+ Name   Version  Status                    Recipe from                           <- the content: frameless
+ alpha  1.0.0    update available → 2.0.0  main/alpha
  …
- user · C:\…\opt · 2 packages · 1 outdated · 0 broken · registry main @ 4f2a9c1    <- status line (1 line, always)
+ user · C:\…\opt · 2 packages · 1 update available · 0 need repair · registry main @ 4f2a9c1    <- status line (1 line, always)
 ```
 
 - **The key-hint line is the top line.** It lists the keys that work *on this
@@ -163,7 +163,7 @@ pop screens, so the screen below keeps its filter, selection and scroll position
 exits and restarts to switch screens.
 
 ```text
-browser (manager only) --Enter--> package view --c/u/r/x/h--> run view
+browser (manager only) --Enter--> package view --u/c/v/r/s/x--> run view
         ^                              ^                          |
         +------------- Esc ------------+-------- Esc -------------+
 ```

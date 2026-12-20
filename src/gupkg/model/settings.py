@@ -1,4 +1,4 @@
-"""Define the settings schema (version 4) and merge its layered sources into one effective view (design section 11).
+"""Define the settings schema (version 5) and merge its layered sources into one effective view (design section 11).
 
 Settings come from the built-in defaults, the application's ``settings.toml``, the
 root's own ``settings.toml`` and the command line. Every effective value keeps the
@@ -36,7 +36,7 @@ from typing import Any
 from ..system.port import Mode
 
 # The settings schema version this gupkg accepts.
-SCHEMA = 4
+SCHEMA = 5
 
 # The names of the layers, lowest priority first.
 LAYER_DEFAULTS = "defaults"  # the built-in defaults
@@ -47,7 +47,13 @@ LAYER_CLI = "cli"  # values given on the command line
 LAYER_NAMES = (LAYER_DEFAULTS, LAYER_APP, LAYER_ROOT, LAYER_CLI)
 
 # The message shown for a settings file of the retired schema 3.
-SCHEMA_3_REFUSAL = "settings schema 3 is no longer read; change it to schema = 4 (see _docs/rehaul_design.md §11)"
+SCHEMA_3_REFUSAL = "settings schema 3 is no longer read; change it to schema = 5 (see _docs/rehaul_design.md §11)"
+# The message shown for a settings file of the retired schema 4: it names the two keys that are gone and their successor.
+SCHEMA_4_REFUSAL = (
+    "settings schema 4 is no longer read; change it to schema = 5. Schema 5 removes [check_updates] sources (`gupkg update` "
+    "always asks the vendor now) and replaces [manager] checksum_missing with [checksum] missing = \"install\", \"ask\" or "
+    "\"refuse\", which gupkg, gupkg-tui and gupkg-manager all read"
+)
 
 # The registry configured by the built-in defaults.
 OFFICIAL_REGISTRY_SOURCE = "https://github.com/guraltsev/gupkg-registry.git"
@@ -155,14 +161,14 @@ def _count(value: Any) -> int:
 _SCHEMA: dict[str, Any] = {
     "roots": {"system": _text, "user": _text},
     "integration": {"bin": _text, "start_menu": _text, "integrate": _choice("full", "none")},
-    "manager": {"checksum_missing": _choice("ask", "refuse", "skip"), "keep_screen": _boolean},
+    "checksum": {"missing": _choice("install", "ask", "refuse")},
+    "manager": {"keep_screen": _boolean},
     "logs": {"keep_runs": _count, "keep_days": _count},
     "cleanup": {"auto": _boolean},
     "ui": {"color": _choice("auto", "always", "never")},
     "hooks": {"allow_vendor_installers": _boolean},
     "install": {"record_manifest": _boolean},
     "adopt": {"shortcut_prefix": relative_folder},
-    "check_updates": {"sources": _choice("registry", "upstream", "both")},
 }
 # The top-level keys a settings file may hold.
 _TOP_LEVEL = ("schema", "registry", *_SCHEMA)
@@ -186,17 +192,14 @@ _DOCS: dict[str, str] = {
         "Folder put before the shortcut names that `gupkg pkg adopt` writes, relative to the Start Menu folder above\n"
         "(never a full path). Empty means none. `gupkg pkg adopt --prefix FOLDER` overrides it for one call."
     ),
-    "check_updates.sources": (
-        "Where `check-updates` looks for new versions in this root: \"registry\", \"upstream\" (each package's tracker)\n"
-        "or \"both\". `--check-registry` and `--check-upstream` override it for one call."
-    ),
     "install.record_manifest": (
-        "Record a fingerprint of every file of App after an install, so `gupkg check` can notice changes. Turn it off for\n"
+        "Record a fingerprint of every file of App after an install, so `gupkg verify` can notice changes. Turn it off for\n"
         "very large programs such as games; a package can also say `record_manifest = false` in its pkg.toml."
     ),
-    "manager.checksum_missing": (
-        "What to do with a download that has no checksum: \"ask\", \"refuse\" or \"skip\".\n"
-        "Schedules treat \"ask\" as \"refuse\"."
+    "checksum.missing": (
+        "What to do with a download whose version has no known SHA-256: \"install\" it and record it as unverified,\n"
+        "\"ask\" once per package at a terminal (a schedule or --no-input refuses), or \"refuse\". gupkg, gupkg-tui and\n"
+        "gupkg-manager all read it; --skip-checksum overrides it for one call."
     ),
     "manager.keep_screen": "Keep the manager's screen open after a command finishes.",
     "cleanup.auto": "true: `gupkg-manager update --all` removes old Apps, receipts and logs afterwards.",
@@ -469,6 +472,8 @@ def validate_layer(layer: Layer) -> tuple[dict[str, Any], tuple[RegistryEntry, .
     # Schema 3 has its own message; any other mismatch is reported with the value found.
     if data.get("schema") == 3:
         problems.append(SCHEMA_3_REFUSAL)
+    elif data.get("schema") == 4:
+        problems.append(SCHEMA_4_REFUSAL)
     elif (layer.name != LAYER_DEFAULTS or "schema" in data) and data.get("schema") != SCHEMA:
         shown = data.get("schema", "missing")
         problems.append(f"unsupported settings schema ({shown!r}); this gupkg reads schema {SCHEMA}")
@@ -517,7 +522,7 @@ def default_layer(mode: str) -> Layer:
     # A user run keeps its shims and shortcuts under the user's profile.
     elif mode == Mode.USER:
         integration = {
-            "bin": "%USERPROFILE%\\bin",
+            "bin": "%APPDATA%\\bin",
             "start_menu": "%APPDATA%\\Microsoft\\Windows\\Start Menu\\opt",
             "integrate": "full",
         }
@@ -534,7 +539,8 @@ def default_layer(mode: str) -> Layer:
             },
             "integration": integration,
             # The values below are the same for both modes.
-            "manager": {"checksum_missing": "ask", "keep_screen": True},
+            "checksum": {"missing": "install"},
+            "manager": {"keep_screen": True},
             "registry": [{"name": "main", "source": OFFICIAL_REGISTRY_SOURCE}],
             "logs": {"keep_runs": 50, "keep_days": 90},
             # Housekeeping, display and hook policy defaults.
@@ -543,7 +549,6 @@ def default_layer(mode: str) -> Layer:
             "hooks": {"allow_vendor_installers": True},
             "install": {"record_manifest": True},
             "adopt": {"shortcut_prefix": ""},
-            "check_updates": {"sources": "registry"},
         },
         origin="built-in",
     )

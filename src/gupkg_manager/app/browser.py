@@ -1,8 +1,8 @@
 """The browser: a table of every package with filter, selection and the operations on keys.
 
-The browser lists every package of the run's root (name, version, status, registry). Up and Down move, Enter opens the package view, ``/`` filters by text,
-and the operations are keys: check for updates (``c``, all with ``C``), update (``u``, all outdated with ``U``), install or repair (``i``), uninstall
-(``x``), health check (``h``), logs (``l``), toggle the registry's packages that are not installed (``a``; one this mode cannot install is marked ``system only`` or ``user only``), synchronise the registry (``s``), reload (``r``). Opening a package, running an operation
+The browser lists every package of the run's root (name, version, status, where its recipe comes from). Up and Down move, Enter opens the package view, ``/`` filters by text,
+and the operations are keys: update (``u``: look at the vendor, download and switch; every listed installed package with ``U``), look for updates
+without changing anything (``c``, every listed installed package with ``C``), verify (``v``), install or repair (``i``), uninstall (``x``), logs (``l``), toggle the registry's packages that are not installed (``a``; one this mode cannot install is marked ``system only`` or ``user only``), synchronise the registry (``s``), reload (``r``). Opening a package, running an operation
 and coming back never restarts the program: the browser stays below, so its filter and selection are kept, and it reloads the inventory after a run.
 
 Usage and API
@@ -31,7 +31,7 @@ from gupkg_ui.screens.frame import FrameScreen
 from gupkg_ui.screens.logview import LogScreen
 from gupkg_ui.screens.package import PackageScreen
 
-from ..batch import load_inventory
+from ..batch import UPDATABLE, load_inventory
 
 
 class BrowserScreen(PackageActions, FrameScreen):
@@ -58,8 +58,9 @@ class BrowserScreen(PackageActions, FrameScreen):
     """
     BINDINGS = [
         Binding("slash", "filter", "Filter"), Binding("escape", "escape", "Back"), Binding("q", "quit", "Quit"), Binding("question_mark", "help", "Help"),
-        Binding("c", "check_updates", "Check"), Binding("C", "check_all", "Check all"), Binding("u", "update", "Update"), Binding("U", "update_all", "Update all"),
-        Binding("i", "install", "Install"), Binding("x", "uninstall", "Uninstall"), Binding("h", "health", "Health"), Binding("l", "logs", "Logs"),
+        Binding("u", "update", "Update"), Binding("U", "update_all", "Update all"), Binding("c", "look", "Look for updates"),
+        Binding("C", "look_all", "Look for updates of all"), Binding("v", "verify", "Verify"),
+        Binding("i", "install", "Install"), Binding("x", "uninstall", "Uninstall"), Binding("l", "logs", "Logs"),
         Binding("a", "available", "Available"), Binding("s", "sync_registry", "Sync registry"), Binding("r", "reload", "Reload"),
     ]
 
@@ -84,8 +85,8 @@ class BrowserScreen(PackageActions, FrameScreen):
         """
         shown = "a hide" if self.available else "a avail"
         if getattr(self.app, "registry_unsynced", False):
-            return f"s DOWNLOAD THE REGISTRY  {shown}  c check  u update  ? help  q quit"
-        return f"Enter open  / find  {shown}  c check  u update  U all  s sync  ? help  q quit"
+            return f"s DOWNLOAD THE REGISTRY  {shown}  u update  c look only  ? help  q quit"
+        return f"Enter open  u update  U all  c look only  v verify  {shown}  ? help  q quit"
 
     def status_text(self) -> str:
         """Return the program's scope, counts and registry state; on a package this mode cannot install, its restriction and the reason follow the scope.
@@ -103,7 +104,7 @@ class BrowserScreen(PackageActions, FrameScreen):
         """Yield the filter line (hidden until ``/``) and the table."""
         yield Input(placeholder="filter by name or status (Enter keeps it, Esc clears it)", id="filter", compact=True)
         table = DataTable(cursor_type="row", zebra_stripes=False)
-        table.add_columns("Name", "Version", "Status", "Registry")
+        table.add_columns("Name", "Version", "Status", "Recipe from")
         yield table
 
     def on_mount(self) -> None:
@@ -140,7 +141,10 @@ class BrowserScreen(PackageActions, FrameScreen):
     def _visible(self) -> list[PackageRow]:
         """Return the rows that match the filter text (name, status or registry entry, any case)."""
         needle = self.filter_text.casefold()
-        return [row for row in self.rows if not needle or needle in " ".join((row.name, row.status, row.restriction or "", row.following or "")).casefold()]
+        return [
+            row for row in self.rows
+            if not needle or needle in " ".join((row.name, row.status, row.status_word, row.restriction or "", row.following or "")).casefold()
+        ]
 
     def _fill(self) -> None:
         """Rebuild the table from the visible rows and put the cursor back on the row that was selected."""
@@ -152,12 +156,12 @@ class BrowserScreen(PackageActions, FrameScreen):
             newer = f" → {row.newest_known}" if row.status == "outdated" and row.newest_known else ""
             cells.append((row.target, (
                 literal(row.name, limit=60), literal(row.version or "-", limit=30),
-                literal(row.status + newer + (f" ({row.restriction})" if row.restriction else ""), limit=60), literal(row.following or "-", limit=60),
+                literal(row.status_word + newer + (f" ({row.restriction})" if row.restriction else ""), limit=60), literal(row.following or "-", limit=60),
             )))
 
         # The column widths are set here from the cells: Textual measures them on an idle event, which a fast in-process read can outrun (the table then stays at header width).
         table.clear(columns=True)
-        for index, label in enumerate(("Name", "Version", "Status", "Registry")):
+        for index, label in enumerate(("Name", "Version", "Status", "Recipe from")):
             table.add_column(label, width=max([len(label), *(len(texts[index]) for _, texts in cells)]))
         for target, texts in cells:
             table.add_row(*(Text(text) for text in texts), key=target)
@@ -258,16 +262,18 @@ class BrowserScreen(PackageActions, FrameScreen):
         row = self.selected_row()
         return [row] if row is not None else None
 
-    def action_check_updates(self) -> None:
-        """Check the selected package for updates."""
+    def action_look(self) -> None:
+        """Look for a new version of the selected package; nothing is downloaded or changed."""
         if (rows := self._one()) is not None:
-            self.start_check_updates(rows)
+            self.start_look(rows)
 
-    def action_check_all(self) -> None:
-        """Check every listed package for updates."""
-        rows = [row for row in self._visible() if row.status in ("installed", "outdated", "local", "broken")]
+    def action_look_all(self) -> None:
+        """Look for new versions of every listed installed package; nothing is downloaded or changed."""
+        rows = self._installed()
         if rows:
-            self.start_check_updates(rows)
+            self.start_look(rows)
+        else:
+            self.notify("No installed package is listed.", markup=False)
 
     def action_update(self) -> None:
         """Update the selected package."""
@@ -275,12 +281,16 @@ class BrowserScreen(PackageActions, FrameScreen):
             self.start_update(rows)
 
     def action_update_all(self) -> None:
-        """Update every outdated package that is listed."""
-        rows = [row for row in self._visible() if row.status == "outdated"]
+        """Update every listed installed package: each one's vendor is asked, and one confirmation covers them all."""
+        rows = self._installed()
         if rows:
             self.start_update(rows)
         else:
-            self.notify("Nothing is outdated.", markup=False)
+            self.notify("No installed package that is not broken is listed.", markup=False)
+
+    def _installed(self) -> list[PackageRow]:
+        """Return the listed packages an update or a look acts on: installed and not broken (a broken one needs repair first)."""
+        return [row for row in self._visible() if row.status in UPDATABLE]
 
     def action_install(self) -> None:
         """Install or repair the selected package."""
@@ -292,10 +302,10 @@ class BrowserScreen(PackageActions, FrameScreen):
         if (rows := self._one()) is not None:
             self.start_uninstall(rows)
 
-    def action_health(self) -> None:
-        """Run the health check on the selected package."""
+    def action_verify(self) -> None:
+        """Verify the selected package (``gupkg verify``); it changes nothing."""
         if (rows := self._one()) is not None:
-            self.start_check(rows)
+            self.start_verify(rows)
 
     def action_logs(self) -> None:
         """Show the log of the selected package."""

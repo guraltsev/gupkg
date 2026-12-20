@@ -1,7 +1,7 @@
 """Copy the package launchers: ``install.cmd`` and ``manage.cmd`` of a version directory, ``check-updates.cmd`` of a tracker.
 
 Every launcher is a finished, plain ``cmd`` file kept in the ``templates`` folder of the gupkg tree (``src\\templates`` in the
-source tree, ``<tree>\\templates`` in a release) and copied byte for byte by whichever gupkg runs the operation (``check-updates``,
+source tree, ``<tree>\\templates`` in a release) and copied byte for byte by whichever gupkg runs the operation (``update``,
 ``pkg new``, ``pkg launchers``, ``pkg adopt``, ``pkg bundle``, ``pkg export``, and the registry tool all call this module). A
 launcher lives at ``<root>\\<name>\\<version>\\`` (or ``<root>\\<name>\\_check_updates\\``) and finds a gupkg by its own position,
 in this order: the gupkg bundled in its folder, the folder named by the first line of ``<root>\\.gupkg\\gupkg-location`` (loaded as

@@ -18,7 +18,7 @@ Implementation Approach
 -----------------------
 Everything is a frozen dataclass of plain values. An effect is the ``Effect`` of ``gupkg.model.state``
 (the install record's own type), so what the plan declares is exactly what the record stores and
-what ``check`` verifies. Effect fields are strings (and booleans) only, so they survive a round trip
+what ``verify`` checks. Effect fields are strings (and booleans) only, so they survive a round trip
 through TOML unchanged. The module does no input or output.
 
 Effect kinds and their fields (all paths absolute):
@@ -52,14 +52,14 @@ from .manifest import INSTALLER_LABEL
 from .state import Effect
 
 # Every operation a ``Request`` may name.
-OPERATIONS = ("install", "update", "switch", "uninstall", "cleanup", "repair", "check-updates", "check", "link")
+OPERATIONS = ("install", "update", "switch", "uninstall", "cleanup", "repair", "verify", "link")
 
 # The phases of an install-like plan, in order (design 13.1).
 INSTALL_PHASES = ("Resolve", "Fetch", "Verify", "Unpack", "Prepare", "Activate", "Integrate", "Finish")
-# The phases of a ``check-updates`` plan, in order.
-CHECK_UPDATES_PHASES = ("Resolve", "Track", "Write", "Fetch", "Verify", "Unpack", "Prepare", "Finish")
+# The phases of an ``update`` plan, in order: ask the vendor and write the version before the install-like phases.
+UPDATE_PHASES = ("Resolve", "Track", "Write", "Fetch", "Verify", "Unpack", "Prepare", "Activate", "Integrate", "Finish")
 
-# The kinds of effect the install record carries and ``check`` verifies.
+# The kinds of effect the install record carries and ``verify`` checks.
 EFFECT_KINDS = ("shortcut", "shim", "file", "env", "path")
 
 # Exit codes of design 10.1 that results carry.
@@ -155,20 +155,14 @@ class Request:
         ``cleanup --keep N``: how many non-current ``App`` folders stay (default one previous).
     bundled : bool
         ``cleanup --bundled``: drop bundled gupkg copies where a launcher would find a gupkg through gupkg-location or PATH.
-    no_download : bool
-        ``check-updates --no-download``: write the version directory only.
-    check_registry : bool, optional
-        ``check-updates --check-registry``: whether the followed registry is a source (``None``: yes).
-    check_upstream : bool, optional
-        ``check-updates --check-upstream``: whether the tracker is a source (``None``: only when the registry is not one).
     check_only : bool
-        ``check-updates --check-only``: report what the sources offer and write no version.
+        ``update --check-only``: ask the vendor and report what is newer; write nothing.
     skip : str, optional
         The decision of ``--skip-checksum`` (``gupkg.model.checksum.parse_skip_flag``).
     fix : bool
-        ``check --fix``: re-apply integration and rebuild a missing ``App``.
+        ``verify --fix``: re-apply integration and rebuild a missing ``App``.
     download_only : bool
-        ``update`` that populates the chosen version's ``App`` and stops: nothing is activated or integrated.
+        ``update --download-only``: ask the vendor, write and prepare the newer version, and switch nothing.
     sweep : bool
         ``cleanup`` over every package of a root rather than the packages the user named: a package that another run holds is
         left alone (status ``locked``, not a failure). A package the user names that is busy fails with ``package-busy``.
@@ -189,9 +183,6 @@ class Request:
     purge: bool = False
     keep: int = 1
     bundled: bool = False
-    no_download: bool = False
-    check_registry: bool | None = None
-    check_upstream: bool | None = None
     check_only: bool = False
     skip: str | None = None
     fix: bool = False
@@ -578,10 +569,10 @@ class PackageResult:
     ok : bool
         Whether it succeeded.
     status : str
-        ``installed``, ``repaired``, ``updated``, ``up-to-date``, ``switched``, ``uninstalled``,
-        ``purged``, ``cleaned``, ``checked``, ``new-version``, ``update-available``, ``no-new-version``, ``skipped`` or ``failed``.
+        ``installed``, ``repaired``, ``updated``, ``up-to-date``, ``switched``, ``uninstalled``, ``purged``, ``cleaned``,
+        ``prepared``, ``update-available``, ``healthy``, ``unhealthy``, ``not-installed``, ``skipped`` or ``failed``.
     version : str, optional
-        The version now active (or found, for ``check-updates``).
+        The version now active (or found, for ``update --check-only`` and ``--download-only``).
     previous : str, optional
         The version that was active before.
     mode : str, optional
@@ -597,7 +588,7 @@ class PackageResult:
     warnings : tuple of str
         Problems that did not stop the work.
     details : dict
-        Operation-specific facts (applied effects, versions removed, problems found by ``check``...).
+        Operation-specific facts (applied effects, versions removed, problems found by ``verify``...).
     """
 
     package: str

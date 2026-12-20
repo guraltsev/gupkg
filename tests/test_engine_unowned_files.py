@@ -312,7 +312,7 @@ def test_uninstall_cleanup_and_check_are_never_refused_by_an_unowned_file(cli_wo
     plant_file("other.exe")(cli_world)
     assert cli_world.one("update", "first").error["code"] == "file-exists"
 
-    assert cli_world.one("check", "first").error is None
+    assert cli_world.one("verify", "first").error is None
     assert cli_world.one("cleanup", "first").ok
     assert cli_world.one("uninstall", "first").ok
     assert (bin_dir(cli_world) / "other.exe").read_bytes() == b"made by hand"
@@ -332,7 +332,7 @@ def test_check_fix_reports_the_unowned_file_and_the_flag_and_changes_nothing(cli
     before = state(cli_world)
 
     # Act: repair the package.
-    result = cli_world.one("check", "first", fix=True)
+    result = cli_world.one("verify", "first", fix=True)
 
     # Assert: the repair is refused, names the file and the flag, and changes nothing.
     assert not result.ok and result.error["code"] == "file-exists"
@@ -377,13 +377,13 @@ def test_the_kind_names_after_a_bare_overwrite_are_not_its_value(cli_world: CliW
     assert not (cli_world.user / "first" / "current").exists()
 
 
-def test_the_option_exists_on_install_update_switch_and_self_repair_and_update_but_not_on_check(cli_world: CliWorld) -> None:
-    """The help of each lists the kinds; ``check`` and ``uninstall`` do not take it."""
+def test_the_option_exists_on_install_update_switch_and_self_repair_and_update_but_not_on_verify(cli_world: CliWorld) -> None:
+    """The help of each lists the kinds; ``verify``, ``uninstall`` and ``cleanup`` do not take it."""
     for argv in (["install"], ["update"], ["switch"], ["self", "repair"], ["self", "update"]):
         result = cli_world.cli(*argv, "--help")
         squeezed = "".join(result.out.split())  # argparse wraps the help, maybe inside a hyphenated word
         assert result.code == 0 and BIN in squeezed and SHORTCUTS in squeezed, argv
-    for command in ("check", "uninstall", "cleanup"):
+    for command in ("verify", "uninstall", "cleanup"):
         assert cli_world.cli(command, "first", f"--overwrite={BIN}").code == 2
 
 

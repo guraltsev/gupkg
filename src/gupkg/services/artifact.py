@@ -121,7 +121,7 @@ def fetch_artifact(
         raise ChecksumMismatch(
             f"{name} does not have the SHA-256 the version declares ({verification.expected}). "
             f"A mismatch is never skipped. {error}",
-            url, expected=verification.expected,
+            url, expected=verification.expected, observed=error.observed,
         ) from error
     # Build the receipt record from the hash actually observed on the bytes.
     record = verify_observed(

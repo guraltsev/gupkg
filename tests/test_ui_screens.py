@@ -1,7 +1,9 @@
 """Cover what a person sees and can do in the two UI programs, driven with Textual's pilot on a scripted ``gupkg``.
 
-Behaviour covered: every screen of both programs (browser, package view, run view while running and after, the plan confirmation, the checksum question, the cancel question, uninstall
-confirmation, version picker, log view, help) shows a complete key-hint line on top and a status line at the bottom, at 80x24 and at 200x50; the browser lists packages, filters, opens a package
+Behaviour covered: every screen of both programs (browser, package view, run view while running and after, the update confirmation, the checksum question, the cancel question, uninstall
+confirmation, version picker, log view, help) shows a complete key-hint line on top and a status line at the bottom, at 80x24 and at 200x50; the hint lines of the browser and the package view
+name their keys with plain verbs (``u update``, ``c look only``, ``v verify``) and fit 78 columns; the status line counts updates available and packages that need repair and, after a run,
+says what happened (``Finished: 1 updated``); every key starts one ``gupkg`` call (``c`` is ``update --check-only``, ``v`` is ``verify``); the browser lists packages, filters, opens a package
 and comes back with its filter and selection intact (and reloaded) after a run, all inside one application; the run view shows the phase headers in order, ends with the verdict as its last line and
 follows the tail of a 2,000-line events file while still answering keys; Escape during a run asks "Cancel after the current package?" and a yes asks the running call to stop; dialogs answer only to
 explicit keys (Enter never confirms); text from packages with markup characters is shown literally; ``gupkg-tui`` opens the package view of its target and Escape leaves the program.
@@ -22,7 +24,7 @@ from gupkg_ui.client import Client
 from gupkg_ui.follow import EventStream
 from gupkg_ui.render import EventRenderer, verdict_lines
 from gupkg_ui.screens.run import MAX_LOG_LINES, RunScreen
-from tests.support.ui import FakeGupkg, entry, fixture_json, list_doc, plan_doc, plan_entry, registry_doc, result
+from tests.support.ui import FakeGupkg, entry, fixture_json, list_doc, registry_doc, result
 from tests.support.ui_screens import has, open_browser, run_app, screen_text, update_run, wait_for
 
 pytestmark = pytest.mark.process
@@ -51,12 +53,23 @@ def info_of(name: str, tmp_path: Path) -> dict:
     return json.loads(text)
 
 
+# The setting under which a download nothing vouches for is asked about.
+ASK = '[checksum]\nmissing = "ask"'
+
+
+def skipped_alpha(fake: FakeGupkg, tmp_path: Path) -> None:
+    """Schedule the first ``update`` call: the CLI skips alpha because nothing vouches for its download and nobody could be asked."""
+    error = {"code": "checksum-missing", "message": "no checksum", "url": "https://example.org/alpha.zip", "skippable": True}
+    doc = result("update", [entry("alpha", ok=False, status="skipped", code=3, error=error)])
+    fake.respond("update", doc=doc, events={"dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "result": doc, "packages": [{"name": "alpha", "path": str(tmp_path / "home" / "opt" / "alpha"), "records": []}]})
+
+
 # -- the frame ----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("size", SIZES)
 def test_every_screen_of_the_manager_has_a_hint_line_and_a_status_line(tmp_path: Path, recorded_fake: FakeGupkg, size) -> None:
-    """The browser, package view, plan confirmation, uninstall question, version picker, log view, help and the run view (running and finished) all keep the frame."""
+    """The browser, package view, update confirmation, uninstall question, version picker, log view, help and the run view (running and finished) all keep the frame."""
     update_run(recorded_fake, tmp_path, ("alpha",))
     seen: list[str] = []
 
@@ -90,8 +103,8 @@ def test_every_screen_of_the_manager_has_a_hint_line_and_a_status_line(tmp_path:
         await pilot.press("escape")
         # Update the package and follow the run to its end.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan confirmation")
-        assert_frame(app, width), seen.append("plan confirmation")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the update confirmation")
+        assert_frame(app, width), seen.append("update confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen), "the run view")
         assert_frame(app, width), seen.append("run")
@@ -100,28 +113,27 @@ def test_every_screen_of_the_manager_has_a_hint_line_and_a_status_line(tmp_path:
 
     run_app(tmp_path, recorded_fake, scenario, size=size)
 
-    assert seen == ["browser", "help", "package", "log", "uninstall question", "version picker", "plan confirmation", "run", "run finished"]
+    assert seen == ["browser", "help", "package", "log", "uninstall question", "version picker", "update confirmation", "run", "run finished"]
 
 
 @pytest.mark.parametrize("size", SIZES)
 def test_the_checksum_question_and_the_cancel_question_have_the_frame(tmp_path: Path, recorded_fake: FakeGupkg, size) -> None:
-    """The two questions that stop a run keep the hint and status lines as well."""
-    recorded_fake.respond("update:plan", doc=plan_doc([plan_entry("alpha", "alpha", sha256="missing")]))
+    """The two questions asked during a run keep the hint and status lines as well (``checksum.missing = "ask"``: the skipped package is asked about)."""
+    skipped_alpha(recorded_fake, tmp_path)
     doc = result("update", [entry("alpha")])
     recorded_fake.respond("update", doc=doc, events={"dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "stop_after": 0, "result": doc, "packages": [{"name": "alpha", "path": str(tmp_path / "home" / "opt" / "alpha"), "records": []}]})
 
     async def scenario(app, pilot) -> None:
-        """Reach the checksum question, answer yes, then open the cancel question during the run."""
+        """Reach the checksum question, answer yes, then open the cancel question during the re-run."""
         await open_browser(app, pilot)
-        # Plan the update; the plan announces the checksum question.
+        # Confirm the update; the first call skips alpha, which raises the checksum question.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
-        assert has(app, "you will be asked")
-        # Answer yes to the plan, which raises the checksum question.
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
-        await wait_for(pilot, lambda: has(app, "without a checksum"), "the checksum question")
+        await wait_for(pilot, lambda: has(app, "Install it once unverified?"), "the checksum question")
+        assert has(app, "url: https://example.org/alpha.zip")
         assert_frame(app, size[0])
-        # Approve the checksum, then ask to cancel during the run.
+        # Approve the download, then ask to cancel during the re-run.
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and has(app, "Package alpha: updated"), "the run to wait after its first package")
         await pilot.press("escape")
@@ -131,7 +143,7 @@ def test_the_checksum_question_and_the_cancel_question_have_the_frame(tmp_path: 
         await pilot.press("y")
         await wait_for(pilot, lambda: app.screen.outcome is not None if isinstance(app.screen, RunScreen) else False, "the run to end")
 
-    run_app(tmp_path, recorded_fake, scenario, size=size)
+    run_app(tmp_path, recorded_fake, scenario, size=size, settings=ASK)
 
 
 @pytest.mark.parametrize("size", SIZES)
@@ -144,6 +156,7 @@ def test_the_package_program_has_the_frame_and_escape_leaves_it(tmp_path: Path, 
         await wait_for(pilot, lambda: has(app, "Installed:"), "the package view")
         assert has(app, "alpha") and has(app, "Versions in the package folder")
         assert_frame(app, size[0])
+        assert screen_text(app)[0].strip() == "Esc quit  u update  c look only  v verify  r repair  s switch  ? help"
         await pilot.press("escape")
         await wait_for(pilot, lambda: app.return_code is not None, "the program to leave")
         codes.append(app.return_code)
@@ -156,18 +169,64 @@ def test_the_package_program_has_the_frame_and_escape_leaves_it(tmp_path: Path, 
     assert recorded_fake.read_calls() == ["info"] and recorded_fake.calls() == []
 
 
+def test_the_keys_and_the_state_are_said_in_plain_words_at_80x24(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """The hint lines of the browser and the package view name each key by what it does and fit 78 columns; the status line counts updates available.
+
+    ``?`` explains the look (``c``, changes nothing) and the verify keys; the update confirmation says what happens and how to go back, and after the run
+    the status line says what it did (``Finished: 1 updated``).
+    """
+    update_run(recorded_fake, tmp_path, ("alpha",))
+    seen: dict[str, list[str]] = {}
+
+    async def scenario(app, pilot) -> None:
+        """Keep the browser, the help, the package view, the update confirmation and the finished run view as they are drawn."""
+        await open_browser(app, pilot)
+        await wait_for(pilot, lambda: "registry main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
+        seen["browser"] = screen_text(app)
+        await pilot.press("question_mark")
+        await wait_for(pilot, lambda: has(app, "Browser"), "the help")
+        seen["help"] = screen_text(app)
+        await pilot.press("escape")
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: has(app, "Installed:"), "the package view")
+        seen["package"] = screen_text(app)
+        await pilot.press("u")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
+        seen["confirmation"] = screen_text(app)
+        await pilot.press("y")
+        await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
+        seen["run"] = screen_text(app)
+
+    run_app(tmp_path, recorded_fake, scenario)
+
+    for name, rows in seen.items():
+        print(f"--- {name} ---", *rows, sep="\n")
+    browser, package = seen["browser"], seen["package"]
+    assert browser[0].strip() == "Enter open  u update  U all  c look only  v verify  a avail  ? help  q quit"
+    assert package[0].strip() == "Esc back  u update  c look only  v verify  r repair  s switch  ? help"
+    assert len(browser[0].rstrip()) <= 78 and len(package[0].rstrip()) <= 78
+    assert "2 packages · 2 updates available · 0 need repair" in browser[-1] and " · alpha update available · " in package[-1]
+    assert any(line.strip() == "status: update available → 2.0.0" for line in package)
+    help_text = " ".join(" ".join(seen["help"]).split())
+    assert "c looks for a newer version of the selected package and changes nothing" in help_text
+    assert "v verify (changes nothing), V verify and repair what is wrong" in help_text
+    confirmation = " ".join(" ".join(seen["confirmation"]).split())
+    assert "Look for a new version of 1 package at its vendor, download it and switch to it." in confirmation and "Old versions stay" in confirmation
+    assert seen["run"][-1].strip().startswith("Update: alpha: Finished: 1 updated")
+
+
 # -- the browser --------------------------------------------------------------------
 
 
 def test_the_browser_lists_the_packages_and_the_status_line_counts_them(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """Name, version, status (with the newer version) and registry columns; the status line has the scope, the counts and the registry revision."""
+    """Name, version, status in plain words (with the newer version) and registry columns; the status line has the scope, the counts and the registry revision."""
     async def scenario(app, pilot) -> None:
         """Read the table and the status line."""
         await open_browser(app, pilot)
         await wait_for(pilot, lambda: "registry main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
         rows = screen_text(app)
-        assert any(word in rows[1] for word in ("Name", "Version")) and any("alpha" in row and "outdated → 2.0.0" in row for row in rows)
-        assert "2 packages · 2 outdated · 0 broken" in rows[-1]
+        assert any(word in rows[1] for word in ("Name", "Version")) and any("alpha" in row and "update available → 2.0.0" in row for row in rows)
+        assert "2 packages · 2 updates available · 0 need repair" in rows[-1]
 
     run_app(tmp_path, recorded_fake, scenario)
 
@@ -193,8 +252,8 @@ def test_the_browser_shows_the_scope_on_the_status_line_at_80x24_and_has_no_mode
     counts = [sum(item["status"] == status for item in listed["packages"]) for status in ("outdated", "broken")]
     status = rows[-1].strip()
     assert status.startswith("user · C:\\…\\") and "\\roots\\user · " in status and len(rows[-1]) <= 80
-    assert f"{len(listed['packages'])} packages · {counts[0]} outdated · {counts[1]} broken" in status
-    assert "Mode" not in rows[1] and rows[1].split() == ["Name", "Version", "Status", "Registry"]
+    assert f"{len(listed['packages'])} packages · {counts[0]} updates available · {counts[1]} need repair" in status
+    assert "Mode" not in rows[1] and rows[1].split()[:3] == ["Name", "Version", "Status"]
 
 
 def test_the_package_program_shows_the_scope_first_on_its_status_line_at_80x24(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
@@ -203,12 +262,12 @@ def test_the_package_program_shows_the_scope_first_on_its_status_line_at_80x24(t
 
     async def scenario(app, pilot) -> None:
         """Wait for the package view and keep the status line."""
-        await wait_for(pilot, lambda: has(app, "Installed:") and "alpha outdated" in screen_text(app)[-1], "the package view")
+        await wait_for(pilot, lambda: has(app, "Installed:") and " · alpha " in screen_text(app)[-1], "the package view")
         seen["status"], seen["title"] = screen_text(app)[-1].strip(), app.sub_title
 
     run_app(tmp_path, recorded_fake, scenario, program="tui")
 
-    assert seen["status"].startswith("user · C:\\…\\") and " · alpha outdated" in seen["status"]
+    assert seen["status"].startswith("user · C:\\…\\") and " · alpha " in seen["status"]
     assert seen["title"] == f"user · {tmp_path / 'roots' / 'user'}"
 
 
@@ -288,7 +347,7 @@ def test_filter_selection_and_the_application_survive_opening_a_package_and_a_ru
         await wait_for(pilot, lambda: has(app, "Installed:"), "the package view")
         # Update it and wait for the run to finish.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         # Go back; the same application shows the browser again with the filter in place.
@@ -389,7 +448,7 @@ def test_the_run_view_puts_the_run_state_before_the_scope_at_80x24(tmp_path: Pat
         seen["browser"] = screen_text(app)[-1]
         # Update the package and wait for the finished run view.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         seen["run"] = screen_text(app)
@@ -418,7 +477,7 @@ def test_the_run_view_shows_the_phases_in_order_and_the_verdict_last(tmp_path: P
         await open_browser(app, pilot)
         # Update the package and wait for the finished run view.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         # Assert: the phases appear in order and the verdict is the last line.
@@ -440,7 +499,7 @@ def test_a_2000_line_events_file_keeps_the_view_on_the_tail_and_the_keys_alive(t
         await open_browser(app, pilot)
         # Update the package and wait for the finished run view.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         # The log follows the tail, can be scrolled back, and help still answers.
@@ -464,7 +523,7 @@ def test_escape_during_a_run_asks_and_a_no_keeps_it_running(tmp_path: Path, reco
         await open_browser(app, pilot)
         # Update the package and wait for the run view.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen), "the run view")
         # Escape asks whether to cancel; answering no lets the run finish.
@@ -481,7 +540,6 @@ def test_escape_during_a_run_asks_and_a_no_keeps_it_running(tmp_path: Path, reco
 
 def test_a_yes_to_the_cancel_question_asks_the_call_to_stop_after_the_current_package(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
     """The stop marker the run announced is created, the double sees it after package one, and the second package is reported skipped."""
-    recorded_fake.respond("update:plan", doc=plan_doc([plan_entry("alpha", "alpha"), plan_entry("beta", "beta")]))
     doc = result("update", [entry("alpha"), entry("beta", status="skipped", version=None, previous=None, code=5)])
     recorded_fake.respond("update", doc=doc, events={
         "dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "stop_after": 0, "result": doc,
@@ -494,7 +552,7 @@ def test_a_yes_to_the_cancel_question_asks_the_call_to_stop_after_the_current_pa
         await open_browser(app, pilot)
         # Update both packages and wait until the first has ended.
         await pilot.press("U")
-        await wait_for(pilot, lambda: has(app, "Update 2 packages"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 2 packages?") and has(app, "Old versions stay"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and has(app, "Package alpha: updated"), "package one to end")
         # Escape, then confirm the cancellation.
@@ -542,7 +600,7 @@ def test_dialogs_answer_only_to_explicit_keys(tmp_path: Path, recorded_fake: Fak
 
 
 def test_a_registry_that_was_never_downloaded_is_announced_in_the_hint_line_and_the_status_line(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """With no registry downloaded, the key-hint line leads with `s DOWNLOAD THE REGISTRY` and the status line says it; `s` is always in the hints."""
+    """With no registry downloaded, the key-hint line leads with `s DOWNLOAD THE REGISTRY` (and still fits 78 columns) and the status line says it."""
     recorded_fake.read_scenario["registry status"] = []  # the fixture's preset answer is replaced
     recorded_fake.respond("registry status", doc=registry_doc(None))
     seen: dict[str, str] = {}
@@ -558,26 +616,9 @@ def test_a_registry_that_was_never_downloaded_is_announced_in_the_hint_line_and_
     run_app(tmp_path, recorded_fake, scenario)
 
     # Assert: the hint line and the status line say that the registry is not downloaded.
-    assert seen["hint"].strip().startswith("s DOWNLOAD THE REGISTRY") and "a avail" in seen["hint"]
+    assert seen["hint"].strip().startswith("s DOWNLOAD THE REGISTRY") and "a avail" in seen["hint"] and len(seen["hint"].rstrip()) <= 78
     assert seen["status"].strip().startswith("user · C:\\…\\") and "2 packages" in seen["status"]
     assert "registry main: NOT DOWNLOADED, press s" in seen["full"]
-
-
-def test_a_downloaded_registry_leaves_a_plain_hint_line_that_still_names_s(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """With a registry downloaded the normal hints show, and they include `s sync`."""
-    recorded_fake.read_scenario["registry status"] = []  # the fixture's preset answer is replaced
-    recorded_fake.respond("registry status", doc=registry_doc("abcdef1234", synchronized_at="2026-10-25T00:00:00+00:00"))
-    seen: dict[str, str] = {}
-
-    async def scenario(app, pilot) -> None:
-        """Read the hint line after the registry state is in the status line."""
-        await open_browser(app, pilot)
-        await wait_for(pilot, lambda: "registry main @ abcdef1" in app.registry and has(app, "2 packages"), "the registry state")
-        seen["hint"] = screen_text(app)[0]
-
-    run_app(tmp_path, recorded_fake, scenario)
-
-    assert "s sync" in seen["hint"] and "DOWNLOAD" not in seen["hint"]
 
 
 def test_the_s_key_synchronises_the_registry_with_one_cli_call_and_no_package(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
@@ -601,8 +642,8 @@ def test_the_s_key_synchronises_the_registry_with_one_cli_call_and_no_package(tm
 
 
 def test_every_operation_is_one_cli_call_with_the_machine_options(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """Check for updates, repair and the health check each arrive as one ``gupkg`` call for the qualified target; the program itself changes nothing."""
-    for command, status in (("check-updates", "written"), ("install", "installed"), ("check", "healthy")):
+    """Look for updates (``update --check-only``, not asked), install or repair (asked) and verify (not asked) each arrive as one ``gupkg`` call for the package."""
+    for command, status in (("update", "update-available"), ("install", "installed"), ("verify", "healthy")):
         doc = result(command, [entry("alpha", command, status=status)])
         recorded_fake.respond(command, doc=doc, events={"dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "result": doc, "packages": [{"name": "alpha", "path": str(tmp_path / "home" / "opt" / "alpha"), "records": []}]})
 
@@ -610,7 +651,7 @@ def test_every_operation_is_one_cli_call_with_the_machine_options(tmp_path: Path
         """Run the three operations from the browser, leaving each run view."""
         await open_browser(app, pilot)
         # Run the three operations in turn, answering the question where there is one.
-        for keys, expected in (("c", None), ("i", "Install or repair alpha?"), ("h", None)):
+        for keys, expected in (("c", None), ("i", "Install or repair alpha?"), ("v", None)):
             await pilot.press(keys)
             if expected:
                 await wait_for(pilot, lambda: has(app, expected), "the question")
@@ -622,16 +663,18 @@ def test_every_operation_is_one_cli_call_with_the_machine_options(tmp_path: Path
     run_app(tmp_path, recorded_fake, scenario)
 
     # Assert: one call per operation, in order, each for the one package.
-    operations = [call for call in recorded_fake.calls() if call["key"] in ("check-updates", "install", "check")]
-    assert [call["key"] for call in operations] == ["check-updates", "install", "check"]
+    operations = recorded_fake.calls()
+    assert [call["key"] for call in operations] == ["update", "install", "verify"] and "--check-only" in operations[0]["options"]
     assert all(call["targets"] == ["alpha"] for call in operations)
 
 
-def test_the_package_program_runs_check_update_repair_uninstall_and_health_as_cli_calls(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+def test_the_package_program_runs_each_key_as_one_cli_call(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
     """From ``gupkg-tui`` each key starts one ``gupkg`` call for the package (with ``--yes`` for the confirmations already given) and Escape comes back to the same view."""
     root = tmp_path / "home" / "opt" / ".gupkg" / "logs"
     package = {"name": "alpha", "path": str(tmp_path / "home" / "opt" / "alpha"), "records": []}
-    for command, status in (("check-updates", "written"), ("install", "installed"), ("uninstall", "uninstalled"), ("check", "healthy")):
+    look = result("update", [entry("alpha", status="update-available")])
+    recorded_fake.respond("update", doc=look, events={"dir": str(root), "result": look, "packages": [package]})
+    for command, status in (("install", "installed"), ("uninstall", "uninstalled"), ("verify", "healthy")):
         doc = result(command, [entry("alpha", command, status=status)])
         recorded_fake.respond(command, doc=doc, events={"dir": str(root), "result": doc, "packages": [package]})
     update_run(recorded_fake, tmp_path, ("alpha",))
@@ -640,7 +683,7 @@ def test_the_package_program_runs_check_update_repair_uninstall_and_health_as_cl
         """Press each operation key, answer the dialog where there is one, and come back."""
         await wait_for(pilot, lambda: has(app, "Installed:"), "the package view")
         # Press each operation key, answer the question where there is one, and come back.
-        for key, question in (("c", None), ("r", "Install or repair alpha?"), ("x", "Uninstall alpha?"), ("h", None), ("u", "Update 1 package")):
+        for key, question in (("c", None), ("r", "Install or repair alpha?"), ("x", "Uninstall alpha?"), ("v", None), ("u", "Update 1 package?")):
             await pilot.press(key)
             if question:
                 await wait_for(pilot, lambda: has(app, question), f"the question for {key}")
@@ -653,18 +696,18 @@ def test_the_package_program_runs_check_update_repair_uninstall_and_health_as_cl
     run_app(tmp_path, recorded_fake, scenario, program="tui")
 
     # Assert: one call per operation, each for the package.
-    operations = [call for call in recorded_fake.calls() if call["key"] in ("check-updates", "install", "uninstall", "check", "update")]
-    assert [call["key"] for call in operations] == ["check-updates", "install", "uninstall", "check", "update"]
+    operations = recorded_fake.calls()
+    assert [call["key"] for call in operations] == ["update", "install", "uninstall", "verify", "update"]
     assert all(call["targets"] == ["alpha"] and "--no-input" in call["options"] for call in operations)
-    # ``check-updates`` activates nothing, so the program answers its own multi-package question; the health check changes nothing and needs none.
-    assert [call["key"] for call in operations if "--yes" in call["options"]] == ["check-updates", "install", "uninstall", "update"]
+    assert "--check-only" in operations[0]["options"] and "--check-only" not in operations[-1]["options"]
+    # Verifying changes nothing and needs no answer; every other call carries the answer already given (a look is never asked).
+    assert [call["key"] for call in operations if "--yes" not in call["options"]] == ["verify"]
 
 
 def test_cli_error_text_with_markup_is_shown_literally_everywhere(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
     """A ``[red]x`` inside what the CLI says (an api value, an error message, a log lookup failure) reaches the status line, the package view, the run log and the toast as typed."""
     recorded_fake.read_scenario["info"].clear()
     recorded_fake.respond("info", doc={"api": "[red]x", "command": "info", "ok": True, "exit_code": 0})
-    recorded_fake.respond("update:plan", doc=plan_doc([plan_entry("alpha", "alpha")]))
     failing = result("update", [entry("alpha", ok=False, status="failed", code=3, error={"code": "x", "message": "[red]boom[/red] [bold]x"})])
     recorded_fake.respond("update", doc=failing, events={"dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "result": failing, "packages": [{"name": "alpha", "path": str(tmp_path / "home" / "opt" / "alpha"), "records": [{"event": "error", "text": "[red]x"}]}]})
 
@@ -676,7 +719,7 @@ def test_cli_error_text_with_markup_is_shown_literally_everywhere(tmp_path: Path
         await wait_for(pilot, lambda: has(app, "[red]x"), "the toast with the literal text")
         # The failed run's log shows the text literally too.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         assert has(app, "Error: [red]x") and has(app, "[red]boom[/red] [bold]x")
@@ -701,7 +744,7 @@ def test_ctrl_c_on_a_running_run_asks_the_cancel_question_and_never_quits(tmp_pa
         await open_browser(app, pilot)
         # Update the package and wait for the call to start.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.session is not None and app.screen.session.running, "the call to be in flight")
         # Ctrl-C asks the cancel question; a second Ctrl-C does not close it.
@@ -719,64 +762,45 @@ def test_ctrl_c_on_a_running_run_asks_the_cancel_question_and_never_quits(tmp_pa
 
 
 def test_ctrl_c_over_a_question_asked_during_a_run_is_ignored(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """A checksum question that appears inside a running batch (a check's follow-up) is not a way out: Ctrl-C does not quit, the answer does."""
-    refusal = {"code": "checksum-missing", "message": "no checksum", "url": "https://example.org/a.zip", "skippable": True}
-    first = result("check-updates", [entry("alpha", "check-updates", ok=False, status="failed", code=3, error=refusal)])
-    again = result("check-updates", [entry("alpha", "check-updates", status="written")])
-    for doc in (first, again):
-        recorded_fake.respond("check-updates", doc=doc, events={"dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "result": doc, "packages": [{"name": "alpha", "path": str(tmp_path / "home" / "opt" / "alpha"), "records": []}]})
+    """The checksum question comes after the first call of an update, inside the running batch: Ctrl-C does not quit, the answer does, and no leaves it skipped."""
+    skipped_alpha(recorded_fake, tmp_path)
 
     async def scenario(app, pilot) -> None:
         """Reach the follow-up question, press Ctrl-C, answer no."""
         await open_browser(app, pilot)
-        # A follow-up question appears inside the running batch.
-        await pilot.press("c")
-        await wait_for(pilot, lambda: has(app, "without a checksum"), "the follow-up question")
-        # Ctrl-C over the question does nothing; answering no continues.
+        # Confirm the update; the question appears inside the running batch.
+        await pilot.press("u")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
+        await pilot.press("y")
+        await wait_for(pilot, lambda: has(app, "Install it once unverified?"), "the follow-up question")
+        # Ctrl-C over the question does nothing; answering no ends the run with the package refused.
         await pilot.press("ctrl+c")
         await pilot.pause()
-        assert has(app, "without a checksum") and app.return_code is None
+        assert has(app, "Install it once unverified?") and app.return_code is None
         await pilot.press("n")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
+        assert "refused (no checksum)" in screen_text(app)[-1]
 
-    run_app(tmp_path, recorded_fake, scenario)
+    run_app(tmp_path, recorded_fake, scenario, settings=ASK)
+
+    assert len(recorded_fake.calls()) == 1
 
 
-@pytest.mark.parametrize("where", ["plan-confirmation", "browser"])
+@pytest.mark.parametrize("where", [pytest.param("update-confirmation", id="update-confirmation"), pytest.param("browser", id="browser")])
 def test_ctrl_c_quits_when_nothing_is_running(tmp_path: Path, recorded_fake: FakeGupkg, where: str) -> None:
-    """On the browser, and on a plan that was not confirmed yet (no call has started), Ctrl-C quits with exit code 1."""
+    """On the browser, and on an update that was not confirmed yet (no call has started), Ctrl-C quits with exit code 1."""
     update_run(recorded_fake, tmp_path, ("alpha",))
 
     async def scenario(app, pilot) -> None:
         """Go to the place and press Ctrl-C."""
         await open_browser(app, pilot)
-        if where == "plan-confirmation":
+        if where == "update-confirmation":
             await pilot.press("u")
-            await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+            await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("ctrl+c")
         await wait_for(pilot, lambda: app.return_code == 1, "the program to quit")
 
     # Act: go to the place and press Ctrl-C.
-    run_app(tmp_path, recorded_fake, scenario)
-
-    assert not [call for call in recorded_fake.calls() if call["key"] == "update"]
-
-
-def test_ctrl_c_on_the_checksum_question_before_any_call_quits(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """The per-package checksum question of an update comes before the first update call, so nothing runs and Ctrl-C may quit."""
-    recorded_fake.respond("update:plan", doc=plan_doc([plan_entry("alpha", "alpha", sha256="missing")]))
-
-    async def scenario(app, pilot) -> None:
-        """Confirm the plan, then press Ctrl-C on the checksum question."""
-        await open_browser(app, pilot)
-        await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
-        await pilot.press("y")
-        await wait_for(pilot, lambda: has(app, "without a checksum"), "the checksum question")
-        await pilot.press("ctrl+c")
-        await wait_for(pilot, lambda: app.return_code == 1, "the program to quit")
-
-    # Act: confirm the plan and press Ctrl-C on the checksum question.
     run_app(tmp_path, recorded_fake, scenario)
 
     assert not [call for call in recorded_fake.calls() if call["key"] == "update"]
@@ -795,7 +819,7 @@ def test_a_100000_record_run_keeps_the_keys_responsive_and_the_log_bounded(tmp_p
         """Start the run and press the help key while the follower is still reading, timing the answer."""
         await open_browser(app, pilot)
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and has(app, "line "), "ingestion to begin", timeout=60)
         # Three presses while the file is being read; the best one is judged, so one scheduling hiccup of a busy machine cannot fail the test (a blocked loop slows all three).
@@ -854,7 +878,7 @@ def test_with_colour_off_nothing_is_carried_by_colour_alone(tmp_path: Path, reco
         await open_browser(app, pilot)
         # Run the failing update and wait for the finished run view.
         await pilot.press("u")
-        await wait_for(pilot, lambda: has(app, "Update 1 package"), "the plan")
+        await wait_for(pilot, lambda: has(app, "Update 1 package?"), "the confirmation")
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
         # The failure is carried by words, not by colour alone.

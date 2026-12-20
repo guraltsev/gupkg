@@ -318,7 +318,7 @@ class _Run:
 def _scope(system: System, root: Path) -> Scope:
     """Return the scope of the tool run: the mode of its own token on the registry checkout (it installs nothing)."""
     mode = process_mode(system)
-    layer = Layer(LAYER_APP, {"schema": 4, "integration": {"integrate": "none"}})
+    layer = Layer(LAYER_APP, {"schema": 5, "integration": {"integrate": "none"}})
     return make_scope(mode, root, "gupkg-registry", merge_layers([default_layer(mode.value), layer]), {}, system=system)
 
 

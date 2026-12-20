@@ -5,8 +5,8 @@ anything is created, with a message that names both packages, the name and the w
 for a shim, a shortcut, a wrapper file and an environment variable, whatever the letter case; a package keeps its own names
 across ``update``, ``switch`` and a repeated ``install``; two targets of one command that provide the same name are both
 refused; an update whose new version takes another package's name is refused and the package stays installed and ``outdated``;
-``check-updates`` writes such a version without its App and reports the refusal; ``uninstall``, ``cleanup`` and ``check``
-are never refused, and ``check`` reports a clash that is already on disk as a problem of both packages; a ``PATH`` entry
+``update --download-only`` writes such a version without its App and reports the refusal; ``uninstall``, ``cleanup`` and
+``verify`` are never refused, and ``verify`` reports a clash that is already on disk as a problem of both packages; a ``PATH`` entry
 is shared, not a name; a pair of registry packages that declare the same names is refused.
 
 Real: the engine, the catalog, real folders. Mocked: ``FakeSystem``. Out of scope: the manager screen (``test_ui_name_conflict.py``).
@@ -138,14 +138,14 @@ def count_scans(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return calls
 
 
-def test_check_of_many_packages_reads_the_records_once(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    """One ``check`` call over N packages reads the root's install records once, not once per package."""
+def test_verify_of_many_packages_reads_the_records_once(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One ``verify`` call over N packages reads the root's install records once, not once per package."""
     for index in range(12):
         world.publish(f"pkg{index}", "1.0.0", tables=SHIM.format(name=f"cmd{index}"))
         assert world.one("install", f"pkg{index}").ok
     scans = count_scans(monkeypatch)
 
-    batch = world.run("check", *[f"pkg{index}" for index in range(12)])
+    batch = world.run("verify", *[f"pkg{index}" for index in range(12)])
 
     assert all(result.ok for result in batch.results) and len(scans) == 1
 
@@ -232,11 +232,14 @@ def test_an_update_that_takes_a_name_of_another_package_is_refused_and_the_packa
     assert view.status == "outdated" and view.installed.version == "1.0.0"
     assert (world.user / "second" / "current" / "App" / "app.exe").is_file()
     assert (world.fake.scope_folders(Mode.USER).bin_dir / "other.exe").is_file()
-    assert state(world) == before and world.fake.fetch_log == []
+    # Nothing else changed: the look only recorded its outcome in ``.gupkg\state``.
+    after = state(world)
+    after["root"] = {key: value for key, value in after["root"].items() if not key.startswith("second\\.gupkg\\state")}
+    assert after == before and world.fake.fetch_log == []
 
 
-def test_check_updates_writes_a_version_that_takes_a_name_but_does_not_download_it(world: World) -> None:
-    """The new version stays on disk without App (the package is outdated); the result carries the refusal, and update refuses too."""
+def test_a_vendor_version_that_takes_a_name_is_written_but_not_downloaded(world: World) -> None:
+    """``update --download-only`` leaves the new version on disk without App (the package is outdated) and reports the refusal; ``update`` refuses too."""
     # Arrange: an installed package, and a tracker whose newer version takes its name.
     install_first(world, SHIM, "tool")
     world.publish("second", "1.0.0", tables=SHIM.format(name="other"))
@@ -245,8 +248,8 @@ def test_check_updates_writes_a_version_that_takes_a_name_but_does_not_download_
     world.announce("second", "1.1.0")
     world.fake.fetch_log.clear()
 
-    # Act: check for updates.
-    result = world.one("check-updates", "second")
+    # Act: download the vendor's newer version without switching to it.
+    result = world.one("update", "second", download_only=True)
 
     # Assert: the version is written without its app, the conflict is reported and an update refuses it.
     assert not result.ok and result.error["code"] == "name-conflict" and result.details["populated"] is False
@@ -274,15 +277,15 @@ def clashing(world: World) -> World:
     return world
 
 
-def test_check_reports_a_name_that_two_records_claim_as_a_problem_of_both_and_changes_nothing(clashing: World) -> None:
-    """``check`` of either package names both, with the way out; the exit status is unhealthy and the state is unchanged."""
+def test_verify_reports_a_name_that_two_records_claim_as_a_problem_of_both_and_changes_nothing(clashing: World) -> None:
+    """``verify`` of either package names both, with the way out; the exit status is unhealthy and the state is unchanged."""
     # Arrange: two records that claim one name, and a snapshot of the machine.
     before = state(clashing)
     path = clashing.fake.scope_folders(Mode.USER).bin_dir / "tool.exe"
 
-    # Act and assert: the check of each package reports the conflict and changes nothing.
+    # Act and assert: verifying each package reports the conflict and changes nothing.
     for package, other in (("first", "second"), ("second", "first")):
-        result = clashing.one("check", package)
+        result = clashing.one("verify", package)
         problems = [item for item in result.details["problems"] if item["kind"] == "name-conflict"]
         assert not result.ok and len(problems) == 1, result.details["problems"]
         assert problems[0]["message"] == (
@@ -293,10 +296,10 @@ def test_check_reports_a_name_that_two_records_claim_as_a_problem_of_both_and_ch
     assert state(clashing) == before
 
 
-def test_uninstall_cleanup_and_check_fix_are_never_refused_by_a_name_conflict(clashing: World) -> None:
+def test_uninstall_cleanup_and_verify_fix_are_never_refused_by_a_name_conflict(clashing: World) -> None:
     """A conflicting package can always be cleaned up and removed."""
     assert clashing.one("cleanup", "second").ok
-    fixed = clashing.one("check", "second", fix=True)
+    fixed = clashing.one("verify", "second", fix=True)
     assert fixed.error is None or fixed.error["code"] != "name-conflict"
     result = clashing.one("uninstall", "second")
 

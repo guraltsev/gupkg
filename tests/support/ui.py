@@ -34,6 +34,7 @@ from typing import Any
 
 from gupkg.selfmgmt.location import RunningGupkg
 from gupkg.system.fake import FakeSystem
+from gupkg.report.events import API_VERSION
 from gupkg.report.documents import InfoRow, ListDocument, RegistryStatusDocument, read_info, read_list, read_registry_status
 from gupkg_ui.client import Client
 from gupkg_ui.reads import Reads, one_info
@@ -119,7 +120,7 @@ if events is not None and name is not None:
         handle.write(json.dumps(record) + "\n")
         handle.flush()
 
-    put(glob, {"event": "run_start", "command": command, "argv": [command], "mode": "auto", "elevated": bool(events.get("elevated")), "version": "test", "api": 2, "stop_file": stop_file})
+    put(glob, {"event": "run_start", "command": command, "argv": [command], "mode": "auto", "elevated": bool(events.get("elevated")), "version": "test", "api": 3, "stop_file": stop_file})
     stopped = False
     for position, package in enumerate(events.get("packages", [])):
         if stopped:
@@ -131,7 +132,7 @@ if events is not None and name is not None:
         view = {"name": package["name"], "path": package["path"], "root": str(Path(package["path"]).parent), "sole": False}
         put(glob, {"event": "package_start", "view": view})
         with open(events_file, "w", encoding="utf-8", newline="\n") as own:
-            put(own, {"event": "run_start", "command": command, "argv": [command], "mode": "auto", "elevated": False, "version": "test", "api": 2})
+            put(own, {"event": "run_start", "command": command, "argv": [command], "mode": "auto", "elevated": False, "version": "test", "api": 3})
             put(own, {"event": "package_start", "view": view})
             for record in package.get("records", []):
                 put(own, record)
@@ -416,7 +417,7 @@ def head(command: str, *, ok: bool = True, code: int = 0, **fields: Any) -> dict
     dict[str, Any]
         The head of the document.
     """
-    return {"api": 2, "command": command, "ok": ok, "exit_code": code, **fields}
+    return {"api": API_VERSION, "command": command, "ok": ok, "exit_code": code, **fields}
 
 
 def entry(package: str, operation: str = "update", *, ok: bool = True, status: str = "updated", version: str | None = "2.0.0", previous: str | None = "1.0.0",
@@ -479,87 +480,6 @@ def result(command: str, entries: list[dict[str, Any]], **fields: Any) -> dict[s
     """
     failed = [item["exit_code"] or 3 for item in entries if not item["ok"]]
     return head(command, ok=not failed, code=max(failed, default=0), results=entries, warnings=[], **fields)
-
-
-def plan_entry(target: str, package: str, *, mode: str = "user", version: str = "2.0.0", previous: str = "1.0.0", sha256: str | None = None,
-               url: str = "https://example.org/x.zip", skippable: bool = True, elevation: bool | None = None) -> dict[str, Any]:
-    """Return one ready entry of a ``--plan --json`` document; *sha256* ``present``/``missing`` adds the checksum plan of a download.
-
-    Parameters
-    ----------
-    target : str
-        Selector the entry answers.
-    package : str
-        Package name.
-    mode : str, optional
-        Mode of the package.
-    version : str, optional
-        Version to install.
-    previous : str, optional
-        Version before the update.
-    sha256 : str | None, optional
-        ``present`` or ``missing`` adds the checksum plan of a download; ``None`` adds none.
-    url : str, optional
-        Download address.
-    skippable : bool, optional
-        Whether a missing checksum may be skipped with the flag.
-    elevation : bool | None, optional
-        Unused; accepted for call compatibility.
-
-    Returns
-    -------
-    dict[str, Any]
-        The ready plan entry.
-    """
-    plan: dict[str, Any] = {
-        "operation": "update", "package": package, "path": f"C:\\opt\\{package}", "mode": mode, "version": version, "previous": previous, "effects": [], "phases": [], "notes": [], "sha256": sha256, "url": url if sha256 else None,
-    }
-    if sha256 is not None:
-        plan["populate"] = {"kind": "download", "needed": True, "reason": "download", "recoverable": True, "url": url,
-                            "checksum": {"sha256": sha256, "url": url, "url_from": "pkg.toml", "skippable": skippable and sha256 == "missing" and url.startswith("https://")}}
-    return {"target": target, "ok": True, "exit_code": 0, "plan": plan}
-
-
-def plan_failure(target: str, code: str, message: str, *, exit_code: int = 2, package: str | None = None) -> dict[str, Any]:
-    """Return one failed entry of a ``--plan --json`` document.
-
-    Parameters
-    ----------
-    target : str
-        Selector the entry answers.
-    code : str
-        Error code.
-    message : str
-        Error message.
-    exit_code : int, optional
-        Exit code of the entry.
-    package : str | None, optional
-        Package name; *target* when ``None``.
-
-    Returns
-    -------
-    dict[str, Any]
-        The failed plan entry.
-    """
-    return {"target": target, "ok": False, "exit_code": exit_code, "result": entry(package or target, ok=False, status="failed", version=None, previous=None,
-                                                                                 mode="user", code=exit_code, error={"code": code, "message": message})}
-
-
-def plan_doc(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    """Return a ``--plan --json`` document of *entries*.
-
-    Parameters
-    ----------
-    entries : list[dict[str, Any]]
-        Plan entries.
-
-    Returns
-    -------
-    dict[str, Any]
-        The plan document.
-    """
-    failed = [item["exit_code"] or 3 for item in entries if not item["ok"]]
-    return head("update", ok=not failed, code=max(failed, default=0), plan=True, plans=entries)
 
 
 def list_doc(packages: list[tuple[str, str, str, str | None, str | None, str | None]]) -> dict[str, Any]:
@@ -760,14 +680,14 @@ def make_env(base: Path, fake: FakeGupkg, *, settings: str = "", user_layer: str
     roots = base / "roots"
     file = base / "ui-settings.toml"
     file.write_text(
-        f"schema = 4\n[roots]\nsystem = '{roots / 'sys'}'\nuser = '{roots / 'user'}'\n"
+        f"schema = 5\n[roots]\nsystem = '{roots / 'sys'}'\nuser = '{roots / 'user'}'\n"
         f"[integration]\nbin = '{roots / 'ubin'}'\nstart_menu = '{roots / 'usm'}'\n{settings}\n",
         encoding="utf-8",
     )
     if user_layer:
         # The root layer is read from the user root that ``[roots].user`` of --settings names.
         (roots / "user" / ".gupkg").mkdir(parents=True, exist_ok=True)
-        (roots / "user" / ".gupkg" / "settings.toml").write_text("schema = 4\n" + user_layer, encoding="utf-8")
+        (roots / "user" / ".gupkg" / "settings.toml").write_text("schema = 5\n" + user_layer, encoding="utf-8")
     package = base / "tree" / "gupkg"
     package.mkdir(parents=True, exist_ok=True)
     where = RunningGupkg("source", package, (package,))
@@ -788,8 +708,8 @@ LAUNCHERS = Path(__file__).resolve().parents[2] / "src" / "gupkg"
 class RealWorld:
     """Temporary roots and a settings file, and the real launchers run against them with ``--settings`` and ``--sandbox``.
 
-    ``--sandbox`` fakes only the machine (registry, shortcuts, elevation); ``--settings`` puts every root inside the test's folder, so nothing outside it is read
-    or written, and no prompt can happen: the sandbox's own state decides elevation.
+    ``--sandbox`` fakes only the machine (registry, shortcuts, elevation); ``--settings`` puts every root inside the test's folder and configures no package
+    registry, so nothing outside it is read or written, nothing is downloaded, and no prompt can happen: the sandbox's own state decides elevation.
 
     Parameters
     ----------
@@ -818,16 +738,16 @@ class RealWorld:
         self.system.mkdir(parents=True)
         (base / "temp").mkdir()
         self.settings = base / "settings.toml"
-        # Write the user-mode settings file that places every root and integration folder in the test folder.
+        # Write the user-mode settings file that places every root and integration folder in the test folder; with no registry, an update never goes online.
         self.settings.write_text(
-            f"schema = 4\n[roots]\nsystem = '{self.system}'\nuser = '{self.user}'\n"
+            f"schema = 5\nregistry = []\n[roots]\nsystem = '{self.system}'\nuser = '{self.user}'\n"
             f"[integration]\nbin = '{base / 'home' / 'bin'}'\nstart_menu = '{base / 'home' / 'sm'}'\n{settings}\n",
             encoding="utf-8",
         )
         # The system mode reads no --settings file: its folders come from its own root's settings.
         (self.system / ".gupkg").mkdir(parents=True)
         (self.system / ".gupkg" / "settings.toml").write_text(
-            f"schema = 4\n[integration]\nbin = '{base / 'sys' / 'bin'}'\nstart_menu = '{base / 'sys' / 'sm'}'\n", encoding="utf-8"
+            f"schema = 5\n[integration]\nbin = '{base / 'sys' / 'bin'}'\nstart_menu = '{base / 'sys' / 'sm'}'\n", encoding="utf-8"
         )
         self.env = {
             "USERPROFILE": str(base / "home"), "APPDATA": str(base / "appdata"), "TEMP": str(base / "temp"), "TMP": str(base / "temp"),
@@ -911,7 +831,7 @@ base = Path(os.environ["STUB_DIR"])
 mode = (base / "mode.txt").read_text().strip()
 args = sys.argv[1:]
 name = args[args.index("--events-file") + 1] if "--events-file" in args else None
-doc = {"api": 2, "command": "update", "ok": True, "exit_code": 0, "results": [], "warnings": []}
+doc = {"api": 3, "command": "update", "ok": True, "exit_code": 0, "results": [], "warnings": []}
 
 
 def put(handle, record):
@@ -925,7 +845,7 @@ if name:
     logs = Path(os.environ["STUB_LOGS"])
     logs.mkdir(parents=True, exist_ok=True)
     events = open(logs / name, "w", encoding="utf-8", newline="\n")
-    put(events, {"event": "run_start", "command": "update", "argv": [], "mode": "auto", "elevated": False, "version": "t", "api": 2, "stop_file": str(stop)})
+    put(events, {"event": "run_start", "command": "update", "argv": [], "mode": "auto", "elevated": False, "version": "t", "api": 3, "stop_file": str(stop)})
 (base / "child.pid").write_text(str(os.getpid()))
 
 if mode in ("hang", "ignore-stop"):

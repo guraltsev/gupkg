@@ -1,11 +1,18 @@
-"""The command line of ``gupkg-manager``: the browser, and the batch commands that schedules and scripts run.
+"""The command line of ``gupkg-manager``: the browser, and the commands that schedules and scripts run (issue 038, section 3.5).
 
-``gupkg-manager`` (or ``gupkg-manager tui``) opens the browser over every package. ``gupkg-manager check-updates --all`` writes and populates the
-new versions of every package and activates nothing. ``gupkg-manager update --all [--yes]`` plans an update of every package that has
-a newer known version, asks once (``--yes`` answers), applies the ``[manager] checksum_missing`` policy per package and runs it in one call. The
-program manages the scope of its own process: an administrator's shell the system root, any other shell the user's. ``gupkg-manager repair --all [--yes]``
-installs every installed package again (shortcuts, shims and PATH entries are written again). ``gupkg-manager check [--fix]`` is the health check. All of them take ``--json`` for one result document on standard output (human text then goes to standard error). Everything the
-manager does to a package is a call to the ``gupkg`` of the same gupkg tree.
+``gupkg-manager`` (or ``gupkg-manager tui``) opens the browser over every package. The other commands use the same words as the browser's keys and act
+on named packages or on ``--all``:
+
+- ``status [--json]``: one line per package (installed version, newest version known here, status, registry entry); it never contacts a vendor;
+- ``update <names>|--all [--check-only|--download-only]``: ask each package's vendor, download and verify the new version and switch to it;
+  ``--check-only`` reports and changes nothing, ``--download-only`` prepares and switches nothing;
+- ``verify <names>|--all [--fix]``, ``repair <names>|--all``, ``install <names>``, ``uninstall <names> [--purge]``;
+- ``sync``: refresh the registry's recipes.
+
+A command that changes something says in plain words what will happen and asks once (``--yes`` answers). The program manages the scope of its own
+process: an administrator's shell the system root, any other shell the user's. Every command but ``sync`` and ``status`` takes ``--json`` for one result
+document on standard output (human text then goes to standard error). Everything the manager does to a package is a call to the ``gupkg`` of the same
+gupkg tree. The removed spellings (``check-updates``, ``check``) are usage errors that print the new spelling.
 
 Usage and API
 -------------
@@ -15,9 +22,10 @@ refused, 4 internal error, 5 declined or input needed, 6 a newer gupkg is needed
 
 Implementation Approach
 -----------------------
-Each command reads the inventory, builds a batch (``gupkg_manager.batch``), and runs it through a ``BatchSession`` whose sink prints to the
-console. A person at a terminal is asked once for the plan and once per package whose checksum is missing (policy ``ask``); a schedule (``--yes``, no
-terminal, ``--json``) is never asked, so ``ask`` behaves as ``refuse`` and a plan that cannot be confirmed is exit code 5 with nothing changed.
+Each command reads the inventory, selects its packages (``gupkg_manager.batch``), and runs them through a ``BatchSession`` whose sink prints to the
+console. A person at a terminal is asked once for the batch and once per package whose download nothing vouches for (``checksum.missing = "ask"``);
+a schedule (``--yes``, no terminal, ``--json``) is never asked, so ``ask`` behaves as ``refuse`` and a batch that cannot be confirmed is exit code 5
+with nothing changed.
 """
 
 from __future__ import annotations
@@ -28,20 +36,34 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import TextIO
 
+from gupkg.report.events import API_VERSION
 from gupkg.report.results import dumps
 from gupkg.selfmgmt.location import RunningGupkg
 from gupkg.system.port import System
-from gupkg_ui.interaction import Interaction
 from gupkg_ui.console import ConsoleSink, closing_text, configure_streams, console_ask_checksum, console_confirm, outcome_document
+from gupkg_ui.flows import run_operation
+from gupkg_ui.interaction import Interaction
+from gupkg_ui.plans import PackageRow
 from gupkg_ui.reads import Reads
-from gupkg_ui.session import EXIT_FAILED, EXIT_INPUT, BatchOutcome, BatchSession
+from gupkg_ui.render import literal
+from gupkg_ui.session import EXIT_FAILED, EXIT_INPUT, BatchOutcome, BatchSession, Step
 from gupkg_ui.startup import StartupError, UiEnvironment, add_root_options, build_environment
 
 from .app.app import ManagerApp
-from .batch import check_all, check_updates_all, load_inventory, pick, repair_all, update_all
+from .batch import load_inventory, named, pick, repair_all, update_all, verify_all
 
 # Program name used in messages and as the parser's ``prog``.
 PROGRAM = "gupkg-manager"
+# The commands that were removed (issue 038), and what to type instead. They are usage errors, never aliases.
+_REMOVED = {
+    "check-updates": f"`{PROGRAM} check-updates` was removed: use `{PROGRAM} update --all --download-only` (prepare, switch nothing) "
+                     f"or `{PROGRAM} update --all --check-only` (report, change nothing)",
+    "check": f"`{PROGRAM} check` was renamed: use `{PROGRAM} verify --all [--fix]`",
+}
+# The root options that take a value in the next word (``gupkg_ui.startup.add_root_options``).
+_VALUE_OPTIONS = frozenset({"--settings", "--root", "--sandbox"})
+# The update variants, by the option that selects them.
+_MODES = {"check_only": "check-only", "download_only": "download-only"}
 
 
 def main(
@@ -76,14 +98,25 @@ def main(
     int
         The exit code (0 ok, 2 usage or configuration, 3 failed or refused, 4 internal, 5 declined or input needed).
     """
-    # Choose the streams and parse the command line; a parser exit becomes a return code.
+    # Choose the streams; a removed spelling is a usage error that names the new one.
     out, err, source = stdout or sys.stdout, stderr or sys.stderr, stdin or sys.stdin
     configure_streams(out, err)
+    words = list(sys.argv[1:] if argv is None else argv)
+    removed = _REMOVED.get(_command_word(words) or "")
+    if removed is not None:
+        print(f"{PROGRAM}: error: {removed}", file=err)
+        return 2
+
+    # Parse the command line; a parser exit becomes a return code.
     parser = _parser()
     try:
-        args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+        args = parser.parse_args(words)
     except SystemExit as stop:
         return int(stop.code or 0)
+    problem = _selection_problem(args)
+    if problem is not None:
+        print(f"{PROGRAM}: error: {problem}", file=err)
+        return 2
 
     # Start: find the sibling gupkg, build the run's scope and read its settings.
     try:
@@ -93,58 +126,52 @@ def main(
         return error.code
     if args.command in (None, "tui"):
         return _tui(environment, source, out, err)
-    if args.command != "check" and not args.all:
-        print(f"{PROGRAM}: error: {args.command} needs --all; name packages with `gupkg {args.command} NAME`", file=err)
-        return 2
 
-    # The batch commands run on the event loop of this process; every call is a child process.
-    return asyncio.run(_batch_command(args, environment, source, out, err))
+    # The commands run on the event loop of this process; every change is a child process.
+    return asyncio.run(_command(args, environment, source, out, err))
 
 
 # ---------------------------------------------------------------------------
-# The batch commands
+# The commands
 # ---------------------------------------------------------------------------
 
 
-async def _batch_command(args: argparse.Namespace, environment: UiEnvironment, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
-    """Run ``check-updates``, ``update`` or ``check`` on every package and print the result; return the exit code."""
+async def _command(args: argparse.Namespace, environment: UiEnvironment, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
+    """Run one command on its packages and print the result; return the exit code."""
     # Human text goes to standard error when standard output carries the document.
     stream = stderr if args.json else stdout
-    sink = ConsoleSink(stream)
     command = args.command
-    # A question is asked only when a person is at a terminal and nothing answered it in advance.
-    tty = bool(getattr(stdin, "isatty", lambda: False)()) and bool(getattr(stream, "isatty", lambda: False)())
-    can_ask = tty and not args.yes and not args.json
-    if command == "update":
-        # ``--yes`` already answers the plan; a person at a terminal is asked; anyone else cannot confirm, so nothing runs.
-        confirm = None if args.yes else (console_confirm(stdin, stream) if can_ask else _no_answer(stream, command))
-        interaction = Interaction(confirm=confirm, ask_checksum=console_ask_checksum(stdin, stream) if can_ask else None, interactive=can_ask)
-    else:
-        interaction = Interaction(ask_checksum=console_ask_checksum(stdin, stream) if can_ask else None, interactive=can_ask)
+    if command == "sync":
+        return await _sync(environment, stream)
 
-    # Inventory: one read-only read, in-process; without it nothing can be planned.
+    # Inventory: one read-only read, in-process; without it nothing can be selected.
     try:
-        rows = pick(await load_inventory(environment), command)
+        rows = await load_inventory(environment, available=command == "install")
     except Exception as error:  # noqa: BLE001 - any failure of the read is shown, never dropped
         print(f"{PROGRAM}: error: the package list could not be read: {error}", file=stderr)
         return EXIT_FAILED
-    if not rows:
-        verb = {"update": "update", "check-updates": "check for updates", "repair": "repair"}.get(command)
-        print("No packages." if verb is None else f"No packages to {verb}.", file=stream)
+    if command == "status":
+        return _status(rows, stdout, json=args.json)
+    chosen = named(rows, args.names) if args.names else pick(rows, command)
+    if not chosen:
+        print(f"No packages to {command}.", file=stream)
         if args.json:
             stdout.write(dumps(outcome_document(command, BatchOutcome())))
         return 0
 
-    # Run the batch command through one session.
+    # A question is asked only when a person is at a terminal and nothing answered it in advance.
+    tty = bool(getattr(stdin, "isatty", lambda: False)()) and bool(getattr(stream, "isatty", lambda: False)())
+    can_ask = tty and not args.yes and not args.json
+    sink = ConsoleSink(stream)
     session = BatchSession(environment.client, sink)
     if command == "update":
-        outcome = await update_all(environment, rows, session=session, sink=sink, interaction=interaction)
-    elif command == "check-updates":
-        outcome = await check_updates_all(environment, rows, session=session, interaction=interaction, options=_check_options(args))
-    elif command == "repair":
-        outcome = await _repair(args, environment, rows, session, stdin, stream)
+        mode = next((value for option, value in _MODES.items() if getattr(args, option)), "switch")
+        confirm = None if args.yes else (console_confirm(stdin, stream) if can_ask else _no_answer(stream))
+        ask = console_ask_checksum(stdin, stream) if can_ask else None
+        interaction = Interaction(confirm=confirm, ask_checksum=ask, interactive=ask is not None)
+        outcome = await update_all(environment, chosen, session=session, sink=sink, interaction=interaction, mode=mode)
     else:
-        outcome = await _check(args, environment, rows, session, stdin, stream)
+        outcome = await _confirmed_command(args, environment, chosen, session, stdin, stream, can_ask)
 
     # The verdict is already the end of the printed log; the document (if asked for) goes to standard output.
     if args.json:
@@ -152,7 +179,77 @@ async def _batch_command(args: argparse.Namespace, environment: UiEnvironment, s
     return outcome.exit_code
 
 
-def _no_answer(stream: TextIO, command: str):
+async def _confirmed_command(
+    args: argparse.Namespace, environment: UiEnvironment, rows: list[PackageRow], session: BatchSession, stdin: TextIO, stream: TextIO, can_ask: bool,
+) -> BatchOutcome:
+    """Say what ``verify``, ``repair``, ``install`` or ``uninstall`` will change, ask once (``--yes`` answers), and run it."""
+    count = f"{len(rows)} package{'' if len(rows) == 1 else 's'}"
+    command = args.command
+    # ``verify`` without ``--fix`` changes nothing, so it is not asked about.
+    if command == "verify" and not args.fix:
+        return await verify_all(environment, rows, session=session)
+    what, question = {
+        "verify": (f"Verify {count} and repair what is wrong: missing shortcuts, shims and PATH entries are written again and a missing App is "
+                   "rebuilt. Versions are not changed.", f"Verify and repair {count}?"),
+        "repair": (f"Repair {count}: write their shortcuts, shims and PATH entries again and rebuild a missing App. Versions are not changed.",
+                   f"Repair {count}?"),
+        "install": (f"Install {count} from the registry: download, verify and integrate them. `{PROGRAM} uninstall` removes them again.",
+                    f"Install {count}?"),
+        "uninstall": (
+            (f"Uninstall {count} and DELETE their folders, every version and their data. This cannot be undone.", f"Delete {count} and all their data?")
+            if args.purge else
+            (f"Uninstall {count}: remove their shortcuts, shims and PATH entries. The folders and versions stay; `{PROGRAM} install` puts them back.",
+             f"Uninstall {count}?")
+        ),
+    }[command]
+
+    # Show what happens and to which packages, then ask once.
+    print(what, file=stream)
+    for row in rows:
+        print(f"  {literal(row.name, limit=60):<24} {literal(row.version or '-', limit=40)}", file=stream)
+    if not args.yes and not (can_ask and console_confirm(stdin, stream)([], question)):
+        print(f"not confirmed: pass --yes to {command} without a question; nothing was changed", file=stream)
+        return BatchOutcome(exit_code=EXIT_INPUT)
+
+    # Run the confirmed command in one call; ``--yes`` carries the answer.
+    if command == "verify":
+        return await verify_all(environment, rows, session=session, fix=True)
+    if command == "repair":
+        return await repair_all(environment, rows, session=session)
+    options = ["--yes", *(["--purge"] if command == "uninstall" and args.purge else [])]
+    return await run_operation(environment, command, rows, session=session, options=options)
+
+
+def _status(rows: Sequence[PackageRow], stdout: TextIO, *, json: bool) -> int:
+    """Print one line per package from what is known here (no vendor is asked); with *json*, the list document."""
+    present = [row for row in rows if row.status != "available"]
+    if json:
+        stdout.write(dumps({"api": API_VERSION, "command": "status", "ok": True, "exit_code": 0, "packages": [row.to_data() for row in present]}))
+        return 0
+    if not present:
+        print("No packages.", file=stdout)
+        return 0
+    print(f"{'Name':<24} {'Installed':<14} {'Newest known':<14} {'Status':<18} Registry entry", file=stdout)
+    for row in present:
+        newest = row.newest_known if row.status == "outdated" else "-"
+        print(
+            f"{literal(row.name, limit=24):<24} {literal(row.version or '-', limit=14):<14} {literal(newest or '-', limit=14):<14} "
+            f"{literal(row.status_word, limit=18):<18} {literal(row.following or '-', limit=60)}",
+            file=stdout,
+        )
+    print(f"Known here only; `{PROGRAM} update --all --check-only` asks the vendors.", file=stdout)
+    return 0
+
+
+async def _sync(environment: UiEnvironment, stream: TextIO) -> int:
+    """Refresh the registry's recipes (``gupkg registry sync``) and return its exit code."""
+    session = BatchSession(environment.client, ConsoleSink(stream))
+    logs = environment.settings.root / ".gupkg" / "logs"
+    outcome = await session.run([Step("registry sync", ("registry", "sync"), (), logs)])
+    return outcome.exit_code
+
+
+def _no_answer(stream: TextIO):
     """Return the confirmation of a run nobody can be asked about: it declines and says how to run it without a question."""
     def _decline(lines, question: str) -> bool:
         """Say that nothing was confirmed and decline (*lines* are unused; *question* is echoed)."""
@@ -160,26 +257,6 @@ def _no_answer(stream: TextIO, command: str):
         print(f"{question} not confirmed: there is nobody to ask. Pass --yes to run it without a question; nothing was changed.", file=stream)
         return False
     return _decline
-
-
-async def _check(args: argparse.Namespace, environment: UiEnvironment, rows, session: BatchSession, stdin: TextIO, stream: TextIO) -> BatchOutcome:
-    """Run the health check (``--fix`` repairs: it asks once, or ``--yes`` answers)."""
-    if args.fix:
-        tty = bool(getattr(stdin, "isatty", lambda: False)())
-        if not args.yes and not (tty and not args.json and console_confirm(stdin, stream)([], f"Repair {len(rows)} package{'s' if len(rows) != 1 else ''}?")):
-            print("not confirmed: pass --yes to repair without a question; nothing was changed", file=stream)
-            return BatchOutcome(exit_code=EXIT_INPUT)
-    return await check_all(environment, rows, session=session, fix=args.fix)
-
-
-async def _repair(args: argparse.Namespace, environment: UiEnvironment, rows, session: BatchSession, stdin: TextIO, stream: TextIO) -> BatchOutcome:
-    """Install every installed package again (it asks once, or ``--yes`` answers)."""
-    tty = bool(getattr(stdin, "isatty", lambda: False)())
-    question = f"Repair {len(rows)} package{'s' if len(rows) != 1 else ''} (write their shortcuts, shims and PATH entries again)?"
-    if not args.yes and not (tty and not args.json and console_confirm(stdin, stream)([], question)):
-        print("not confirmed: pass --yes to repair without a question; nothing was changed", file=stream)
-        return BatchOutcome(exit_code=EXIT_INPUT)
-    return await repair_all(environment, rows, session=session)
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +267,7 @@ async def _repair(args: argparse.Namespace, environment: UiEnvironment, rows, se
 def _tui(environment: UiEnvironment, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     """Open the browser; print the last run's summary and log path when it closes (``[manager] keep_screen``)."""
     if not (getattr(stdin, "isatty", lambda: False)() and getattr(stdout, "isatty", lambda: False)()):
-        print(f"{PROGRAM}: error: the browser needs a terminal; use `{PROGRAM} update --all --yes` or `check-updates --all` in scripts", file=stderr)
+        print(f"{PROGRAM}: error: the browser needs a terminal; use `{PROGRAM} update --all --yes` or `{PROGRAM} status` in scripts", file=stderr)
         return 2
     app = ManagerApp(environment)
     app.run()
@@ -205,40 +282,73 @@ def _tui(environment: UiEnvironment, stdin: TextIO, stdout: TextIO, stderr: Text
 # ---------------------------------------------------------------------------
 
 
-def _check_options(args: argparse.Namespace) -> list[str]:
-    """Return the options that ``check-updates --all`` relays to ``gupkg check-updates``."""
-    relayed = ["--no-download"] if args.no_download else []
-    relayed += [f"--check-{source}={value}" for source in ("registry", "upstream") if (value := getattr(args, f"check_{source}")) is not None]
-    return relayed
+def _command_word(words: Sequence[str]) -> str | None:
+    """Return the command word of *words*: the first word that is not a root option or its value (``None`` when there is none).
+
+    Examples
+    --------
+    >>> _command_word(["--root", "C:/opt", "check", "--all"]), _command_word(["--root=C:/opt"]), _command_word(["update", "check"])
+    ('check', None, 'update')
+    """
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if not word.startswith("-"):
+            return word
+        # A root option given as ``--root DIR`` carries its value in the next word.
+        index += 2 if word in _VALUE_OPTIONS else 1
+    return None
+
+
+def _selection_problem(args: argparse.Namespace) -> str | None:
+    """Return why the packages of the command line cannot be selected (names and ``--all`` together, or neither), else ``None``."""
+    if args.command not in ("update", "verify", "repair", "install", "uninstall"):
+        return None
+    if args.names and args.all:
+        return f"{args.command}: name packages or pass --all, not both"
+    if not args.names and not args.all:
+        return f"{args.command}: name the packages, or pass --all" if args.command in ("update", "verify", "repair") else f"{args.command}: name the packages"
+    return None
 
 
 def _parser() -> argparse.ArgumentParser:
-    """Build the grammar: root options, then ``tui``, ``check-updates --all``, ``update --all`` or ``check``."""
-    parser = argparse.ArgumentParser(prog=PROGRAM, description="The general gupkg manager: a browser over every package, and batch commands for schedules.")
+    """Build the grammar: root options, then ``tui``, ``status``, ``update``, ``verify``, ``repair``, ``install``, ``uninstall`` or ``sync``."""
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM, description="The general gupkg manager: a browser over every package, and the same operations as commands for scripts and schedules.",
+    )
     add_root_options(parser)
     commands = parser.add_subparsers(dest="command", metavar="<command>")
-    # The browser, then the batch commands, which share ``--json``, ``--yes`` and (except check) ``--all``.
     commands.add_parser("tui", help="Open the browser (the default).", description="Open the browser (the default).")
+    status = commands.add_parser(
+        "status", help="One line per package from what is known here; no vendor is asked.",
+        description="One line per package: installed version, newest version known here, health, recipe source. No vendor is asked.",
+    )
+    status.add_argument("--json", action="store_true", help="print the list as one JSON document")
+    commands.add_parser("sync", help="Refresh the registry's recipes.", description="Refresh the registry's recipes (gupkg registry sync).")
 
-    # The batch commands share one shape; only some take ``--all``, ``--no-download`` or ``--fix``.
-    for name, text in (
-        ("check-updates", "Write and populate the new version of every package; activate nothing."),
-        ("update", "Update every package that has a newer known version."),
-        ("repair", "Install every installed package again: write its shortcuts, shims and PATH entries again; rebuild a missing App."),
-        ("check","Health check of every package (drift, App fingerprint, unverified installs)."),
+    # The commands that act on packages share one shape: names or --all, --yes and --json.
+    for name, text, takes_all in (
+        ("update", "Ask each package's vendor for a newer version, download and verify it, and switch to it. Old versions stay. "
+                   "--all takes every installed package that is not broken.", True),
+        ("verify", "Verify packages: files, shortcuts, shims, PATH entries and unverified downloads. Changes nothing without --fix.", True),
+        ("repair", "Write the shortcuts, shims and PATH entries of packages again and rebuild a missing App.", True),
+        ("install", "Install packages from the registry.", False),
+        ("uninstall", "Remove the shortcuts, shims and PATH entries of packages; their folders stay (--purge deletes them).", False),
     ):
         leaf = commands.add_parser(name, help=text, description=text)
-        # Options common to every batch command, then the ones only some take.
-        if name != "check":
-            leaf.add_argument("--all", action="store_true", help="act on every package (required)")
+        leaf.add_argument("names", nargs="*", metavar="NAME", help="the packages to act on")
+        if takes_all:
+            leaf.add_argument("--all", action="store_true", help="act on every package (update and repair: every installed package)")
         leaf.add_argument("--json", action="store_true", help="print one JSON result document on standard output; human text goes to standard error")
         leaf.add_argument("--yes", action="store_true", help="answer the confirmation (and run without any question)")
-        if name == "check-updates":
-            leaf.add_argument("--no-download", action="store_true", help="write the version directories only; download nothing")
-            for source, text in (("registry", "ask the followed registries (the default)"), ("upstream", "run the trackers (by default only where the registry pins nothing)")):
-                leaf.add_argument(f"--check-{source}", nargs="?", const="true", choices=("true", "false"), help=text)
-        if name == "check":
-            leaf.add_argument("--fix", action="store_true", help="re-apply the integration and rebuild a missing App")
+        if name == "update":
+            variant = leaf.add_mutually_exclusive_group()
+            variant.add_argument("--check-only", action="store_true", help="only report which packages have a newer version; change nothing")
+            variant.add_argument("--download-only", action="store_true", help="download and prepare the new versions; switch nothing")
+        if name == "verify":
+            leaf.add_argument("--fix", action="store_true", help="repair what is wrong (asked first)")
+        if name == "uninstall":
+            leaf.add_argument("--purge", action="store_true", help="also delete the package folders, every version and their data")
     # Defaults for options that only some commands define, so every command can read them.
-    parser.set_defaults(all=False, json=False, yes=False, no_download=False, fix=False, check_registry=None, check_upstream=None)
+    parser.set_defaults(names=[], all=False, json=False, yes=False, fix=False, purge=False, check_only=False, download_only=False)
     return parser

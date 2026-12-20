@@ -1,7 +1,7 @@
 """The ``gupkg-manager`` application: the browser over the packages of the run's scope, with the scope, the counts and the registry state in the status line.
 
 One application, many screens (design section 15): the browser is the first screen, the package view and the run view are pushed on top of it and popped
-back, and the program never exits and restarts to switch. The status line shows the scope (``system · <root>`` or ``user · <root>``, also the window title), the counts (outdated, broken), the registry revision and how long ago it was
+back, and the program never exits and restarts to switch. The status line shows the scope (``system · <root>`` or ``user · <root>``, also the window title), the counts (updates available, packages that need repair), the registry revision and how long ago it was
 synchronised, and the path of the latest log.
 
 Usage and API
@@ -30,11 +30,14 @@ HELP = [
     "Browser",
     "  The status line starts with the scope this program manages: system when it runs in an administrator shell, user otherwise.",
     "  Up/Down move, Enter opens the package, / filters, a shows registry packages that are not installed (marked system only or user only when this scope cannot install them), s synchronises the registry (download it first), r reloads.",
-    "  c checks the selected package for updates (writes and populates new versions, activates nothing); C checks every listed package.",
-    "  u updates the selected package; U updates every outdated package (one plan, one confirmation).",
-    "  i installs or repairs, x uninstalls, h runs the health check, l shows the log.",
+    "  u updates the selected package: asks its vendor for a newer version, downloads and verifies it, and switches to it. Old versions stay.",
+    "  U updates every listed installed package the same way, after one confirmation (a package that needs repair is skipped: repair it first).",
+    "  c looks for a newer version of the selected package and changes nothing; C looks for every listed installed package that does not need repair.",
+    "  v verifies the selected package (files, shortcuts, shims, PATH, unverified downloads) and changes nothing.",
+    "  i installs or repairs (writes shortcuts, shims and PATH entries again), x uninstalls (the folder stays), l shows the log.",
     "Package view",
-    "  c check, u update, r repair, s switch version, x uninstall (X also deletes the data), h health check (H also fixes), l logs, g reload.",
+    "  u update, c look for updates (changes nothing), v verify (changes nothing), V verify and repair what is wrong,",
+    "  r repair, s switch to another local version (the way back after an update), x uninstall (X also deletes the data), l logs, g reload.",
     "While something runs",
     "  Esc asks whether to cancel after the current package; the package that runs finishes cleanly and the rest is skipped.",
     "Everywhere: ? help, q quit, Esc back.",
@@ -226,7 +229,10 @@ class ManagerApp(UiApp):
         outdated = sum(row.status == "outdated" for row in self.rows)
         broken = sum(row.status == "broken" for row in self.rows)
         available = sum(row.status == "available" for row in self.rows)
-        parts = [f"{len(self.rows) - available} packages", f"{outdated} outdated", f"{broken} broken"]
+        parts = [
+            f"{len(self.rows) - available} packages", f"{outdated} update{'' if outdated == 1 else 's'} available",
+            f"{broken} need{'s' if broken == 1 else ''} repair",
+        ]
         if available:
             parts.append(f"{available} available in the registry (i installs)")
         # Errors lead the line so they cannot be missed.

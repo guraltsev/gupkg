@@ -21,9 +21,10 @@ from gupkg_ui.startup import UiEnvironment
 # Help text shown by the ``?`` key, one line per entry.
 HELP = [
     "Package view",
-    "  c checks the package for updates (writes and populates new versions, activates nothing); u updates it (one plan, one confirmation).",
-    "  r installs or repairs it, s switches to another local version, x uninstalls it (X also deletes its folder and data).",
-    "  h runs the health check (H also repairs), l shows the log, g reloads.",
+    "  u updates the package: asks its vendor for a newer version, downloads and verifies it, and switches to it. Old versions stay.",
+    "  c looks for a newer version and changes nothing. v verifies the package and changes nothing; V also repairs what is wrong.",
+    "  r installs or repairs it, s switches to another local version (the way back after an update), x uninstalls it (X also deletes its folder and data).",
+    "  l shows the log, g reloads.",
     "While something runs",
     "  Esc asks whether to cancel after the current package; the package that runs finishes cleanly and the rest is skipped.",
     "Everywhere: ? help, Esc back or quit, q quit.",

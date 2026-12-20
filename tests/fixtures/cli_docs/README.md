@@ -15,7 +15,7 @@ registry cache `main` holding `copyq`, `drv` (declares `modes = ["system"]`) and
 | `list_available.json` | `list --available --json` (`drv` is `system only` with its reason) |
 | `info.json` | `info alpha --json` |
 | `registry_status.json` | `registry status --json` |
-| `check.json` | `check --json --no-input -- alpha` |
+| `verify.json` | `verify --json --no-input -- alpha` |
 | `install_plan.json` | `install --plan --json --no-input -- copyq` (a download with a missing checksum) |
 | `install_result.json` | `install --yes --json --no-input -- gamma@1.0.0` (success) |
 | `install_failure.json` | `install --yes --json --no-input -- nothere` (failure, exit code 2) |

@@ -1,8 +1,11 @@
-"""Cover the grammar of the 1.0 command line: the commands, the options after them, help and the pass-through commands.
+"""Cover the grammar of the command line: the commands, the options after them, help and the pass-through commands.
 
 Behaviour covered: every command and subcommand of design 10.2 parses and has an example in its help; the help lists the commands
 in task order; ``config-check``, ``config-fix``, ``doctor``, ``repair-deps`` and ``update-deps`` are unknown commands, and
-``--all``, ``--check``, ``--check-only``, ``--scope`` and ``--no-checksum`` are unrecognized arguments (exit 2);
+``--all``, ``--check``, ``--scope`` and ``--no-checksum`` are unrecognized arguments (exit 2); the spellings replaced by
+``update`` and ``verify`` (``check-updates``, ``check``, ``self check-updates``, ``--check-registry``, ``--check-upstream``,
+``--no-download``) are usage errors (exit 2) that print the new spelling and change nothing; ``update --check-only`` and
+``--download-only`` exclude each other;
 options go after the command and are never abbreviated; ``--skip-checksum`` takes no target as its reason
 and accepts only the reasons ``setting`` and ``user-approved``; ``gupkg tui`` and ``gupkg manager`` start the
 launchers of the same gupkg tree with the rest of the command line and return the program's exit code (an elevated shell starts them too),
@@ -27,12 +30,13 @@ from gupkg.system.fake import FakeSystem
 from gupkg.system.port import ProcessResult
 from gupkg.system.windows import WindowsSystem
 from tests.support.cli import CliWorld
+from tests.support.engine import current
 
 pytestmark = pytest.mark.unit
 
 # Every command that the help lists.
 COMMANDS = [
-    "check-updates", "install", "update", "switch", "uninstall", "check", "list", "info", "search", "cleanup", "link", "logs",
+    "install", "update", "switch", "uninstall", "verify", "list", "info", "search", "cleanup", "link", "logs",
     "shell", "registry", "settings", "pkg", "self", "tui", "manager",
 ]
 # The subcommands of the commands that have them.
@@ -40,7 +44,7 @@ SUBCOMMANDS = [
     ("registry", "sync"), ("registry", "status"), ("registry", "list"), ("registry", "add"), ("registry", "remove"),
     ("pkg", "new"), ("pkg", "check"), ("pkg", "adopt"), ("pkg", "pin"), ("pkg", "bundle"), ("pkg", "launchers"), ("pkg", "export"),
     ("settings", "show"), ("settings", "path"), ("settings", "init"), ("settings", "set"),
-    ("self", "status"), ("self", "repair"), ("self", "check-updates"), ("self", "update"),
+    ("self", "status"), ("self", "repair"), ("self", "update"),
 ]
 
 
@@ -55,14 +59,14 @@ def test_no_command_prints_the_help_and_is_a_usage_error(cli_world: CliWorld) ->
     """Running gupkg alone shows the command list (on standard error) and exits 2."""
     result = cli_world.cli()
 
-    assert result.code == 2 and "check-updates" in result.err
+    assert result.code == 2 and "  update " in result.err
 
 
 def test_the_help_lists_the_commands_in_task_order(cli_world: CliWorld) -> None:
-    """check-updates, install, update, list and info come first, then maintenance (check among it), authoring and self."""
+    """install, update, list and info come first, then maintenance (verify among it), authoring and self."""
     text = cli_world.cli("--help").out
 
-    order = [text.index(marker) for marker in ("  check-updates ", "  install ", "  update ", "  list ", "  info ", "maintenance:", "  check ", "authoring:", "  pkg ", "gupkg itself:", "  self ")]
+    order = [text.index(marker) for marker in ("  install ", "  update ", "  list ", "  info ", "maintenance:", "  verify ", "authoring:", "  pkg ", "gupkg itself:", "  self ")]
     assert order == sorted(order)
     for command in COMMANDS:
         assert f"  {command} " in text
@@ -114,6 +118,41 @@ def test_the_other_removed_options_are_plain_unrecognized_arguments(cli_world: C
     assert not (cli_world.user / "tool").exists()
 
 
+@pytest.mark.parametrize(
+    ("argv", "replacement"),
+    [
+        pytest.param(("check-updates", "tool"), "gupkg update NAME --download-only", id="check-updates"),
+        pytest.param(("check", "tool", "--fix"), "gupkg verify [NAME] [--fix]", id="check"),
+        pytest.param(("self", "check-updates"), "gupkg self update --download-only", id="self-check-updates"),
+        pytest.param(("update", "tool", "--check-registry=false"), "`gupkg update` always asks the vendor", id="check-registry"),
+        pytest.param(("update", "tool", "--check-upstream"), "`gupkg update` always asks the vendor", id="check-upstream"),
+        pytest.param(("update", "tool", "--no-download"), "gupkg update NAME --check-only", id="no-download"),
+    ],
+)
+def test_a_replaced_spelling_is_a_usage_error_that_names_the_new_one(cli_world: CliWorld, argv: tuple[str, ...], replacement: str) -> None:
+    """A command or option that update and verify replaced is not an alias: exit 2, the new spelling printed, nothing run."""
+    cli_world.publish("tool", "1.0.0")
+    assert cli_world.cli("install", "tool").code == 0
+    cli_world.publish("tool", "2.0.0")
+
+    result = cli_world.cli(*argv, "--json")
+
+    assert result.code == 2 and replacement in result.err
+    assert result.document()["errors"][0]["code"] == "usage" and replacement in result.document()["errors"][0]["message"]
+    assert current(cli_world.user / "tool") == "1.0.0"
+
+
+def test_check_only_and_download_only_exclude_each_other(cli_world: CliWorld) -> None:
+    """update takes at most one of --check-only and --download-only: both together are a usage error and nothing is written."""
+    cli_world.tracker("tool")
+    cli_world.announce("tool", "1.0.0")
+
+    result = cli_world.cli("update", "tool", "--check-only", "--download-only")
+
+    assert result.code == 2 and "not allowed with argument" in result.err
+    assert not (cli_world.user / "tool" / "1.0.0").exists()
+
+
 def test_options_go_after_the_command_and_are_not_abbreviated(cli_world: CliWorld) -> None:
     """An option before the command and an abbreviated option are refused; --mode no longer exists in any position (exit code 2)."""
     cli_world.publish("tool", "1.0.0")
@@ -127,7 +166,7 @@ def test_options_go_after_the_command_and_are_not_abbreviated(cli_world: CliWorl
 
 def test_a_target_is_required_by_the_lifecycle_commands(cli_world: CliWorld) -> None:
     """install, update and the others take at least one target: there is no implicit 'everything' (no --all)."""
-    for command in ("check-updates", "install", "update", "uninstall", "info"):
+    for command in ("install", "update", "uninstall", "info"):
         assert cli_world.cli(command).code == 2, command
 
 
@@ -172,9 +211,10 @@ def test_the_recorded_decision_names_who_allowed_the_skip(cli_world: CliWorld) -
         assert read_receipt(cli_world.user / name, "1.0.0").data["checksum"]["decision"] == decision
 
 
-def test_a_missing_checksum_is_refused_with_a_structured_error_and_never_asked_about(cli_world: CliWorld) -> None:
-    """Without the flag a download with no hash fails (exit 3, code checksum-missing with its URL), even interactively."""
+def test_a_missing_checksum_under_refuse_is_a_structured_error_and_never_asked_about(cli_world: CliWorld) -> None:
+    """With checksum.missing = refuse and no flag, a download with no hash fails (exit 3, checksum-missing with its URL), even interactively."""
     cli_world.publish("tool", "1.0.0", hashed=False)
+    assert cli_world.cli("settings", "set", "checksum.missing", "refuse").code == 0
 
     result = cli_world.cli("install", "tool", "--json", stdin="y\n")
 

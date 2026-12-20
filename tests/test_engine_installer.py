@@ -6,7 +6,7 @@ plan before any download, whatever `--skip-checksum` says); with `hooks.allow_ve
 with `$Stage` expanded and the `App` is the stage; the plan, the run's events and the receipt carry the label "runs vendor installer"; the child gets a
 scrubbed environment and no input; `require` is judged after the installer ran; a failing, timed-out or link-leaving
 installer leaves no `App`, no `current` and no work folder; with the setting false nothing is downloaded or run, and
-check-updates leaves the version without `App`; an argument that names a place outside the stage (`..`, another drive,
+`update --download-only` leaves the version without `App`; an argument that names a place outside the stage (`..`, another drive,
 a UNC path, a relative path, a rooted one-segment path, `%VAR%`, `~`, a device name, a quoted `/D=`) is refused before
 the installer starts, and a value that only starts with the stage path (`<stage>2`) is not inside it; an elevated run refuses an
 installer path that is not admin-only and gives the child only admin-only `PATH` folders; a sandbox without a double reports `needs-real-run`; the installer is never executed for real.
@@ -239,19 +239,19 @@ def tracked(world: World) -> InstallerDouble:
     return double
 
 
-def test_check_updates_runs_the_installer_into_the_new_version_when_allowed(world: World) -> None:
-    """The version written by check-updates is populated by the installer; nothing is activated."""
+def test_download_only_runs_the_installer_into_the_new_version_when_allowed(world: World) -> None:
+    """The version written by `update --download-only` is populated by the installer; nothing is activated."""
     double = tracked(world)
 
-    result = world.one("check-updates", "gimp")
+    result = world.one("update", "gimp", download_only=True)
 
     package = world.user / "gimp"
     assert result.ok and len(double.calls) == 1 and (package / "1.1.0" / "App" / "gimp.exe").is_file()
     assert (package / "current").resolve().name == "1.0.0"
 
 
-def test_check_updates_with_the_setting_false_writes_the_version_without_its_app(world: World) -> None:
-    """check-updates never runs the installer when it is forbidden; it warns and leaves the version unpopulated."""
+def test_download_only_with_the_setting_false_writes_the_version_without_its_app(world: World) -> None:
+    """`update --download-only` never runs the installer when it is forbidden; it warns and leaves the version unpopulated."""
     # Arrange: a tracked package, and a setting that forbids vendor installers.
     double = tracked(world)
     world.write_app_settings(tables="[hooks]\nallow_vendor_installers = false\n")
@@ -266,13 +266,15 @@ def test_check_updates_with_the_setting_false_writes_the_version_without_its_app
             if isinstance(event, Warning):
                 texts.append(event.text)
 
-    # Act: check for updates.
+    # Act: download the vendor's newer version without switching to it.
     with use_reporter(Collect()):
-        result = world.one("check-updates", "gimp")
+        result = world.one("update", "gimp", download_only=True)
 
-    # Assert: the version is written without its app, the installer never ran and the setting is named.
+    # Assert: the version is written without its app, the installer never ran, the setting is named, and the result does not
+    # claim the version was prepared (a full update would otherwise go on to switch to a version with no App).
     package = world.user / "gimp"
-    assert result.ok and double.calls == [] and (package / "1.1.0" / "pkg.toml").is_file() and not (package / "1.1.0" / "App").exists()
+    assert not result.ok and result.status == "skipped" and result.error["code"] == "installer-not-allowed" and result.exit_code == 3
+    assert double.calls == [] and (package / "1.1.0" / "pkg.toml").is_file() and not (package / "1.1.0" / "App").exists()
     assert any("allow_vendor_installers" in text for text in texts)
 
 
@@ -466,7 +468,7 @@ def test_an_unpinned_installer_is_refused_before_any_download_even_with_skip_che
     assert double.calls == [] and world.fake.fetch_log == [] and world.fake.process_log == []
 
 
-def test_check_updates_refuses_an_unpinned_installer_before_the_download(world: World) -> None:
+def test_an_update_refuses_an_unpinned_installer_before_the_download(world: World) -> None:
     """A tracker that discovers no checksum for an installer version leaves it unpopulated: the installer is neither fetched nor run."""
     publish_installer(world, version="1.0.0")
     assert world.one("install", "gimp").ok
@@ -476,7 +478,7 @@ def test_check_updates_refuses_an_unpinned_installer_before_the_download(world: 
     world.fake.processes["gimp-1.1.0.exe"] = double
     world.fake.fetch_log.clear()
 
-    result = world.one("check-updates", "gimp", skip=parse_skip_flag(""))
+    result = world.one("update", "gimp", download_only=True, skip=parse_skip_flag(""))
 
     assert not result.ok and result.error["code"] == "installer-failed" and double.calls == []
     assert not any(url.endswith("gimp-1.1.0.exe") for url in world.fake.fetch_log)

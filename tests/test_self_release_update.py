@@ -1,8 +1,8 @@
 """Cover gupkg's own package: installing it from its distribution and updating it from a release (design 21.5, 21.6).
 
 Behavior covered: installing the `gupkg` package runs its populate script, which copies the bundled tree into `App` after
-checking it against its `MANIFEST.sha256`, and writes the root's gupkg-location, the shims and the shortcut; `gupkg self check-updates`
-reads RELEASES.md, writes the new version directory and populates it from the downloaded release; `self update` activates it;
+checking it against its `MANIFEST.sha256`, and writes the root's gupkg-location, the shims and the shortcut; `gupkg update gupkg --download-only`
+reads RELEASES.md, writes the new version directory and populates it from the downloaded release; `update gupkg` activates it;
 gupkg-location (through `current`) needs no change; and every refusal leaves the active version unchanged: a release ZIP whose
 digest differs from its RELEASES.md row is refused before anything is unpacked, a row without a digest is refused, an unpacked
 tree must match its own manifest exactly (a modified, missing or extra file), `RELEASE.txt` must name the commit of the row, the
@@ -133,9 +133,9 @@ class SelfWorld:
         self.fake.add_url(f"https://github.com/guraltsev/gupkg/releases/download/v{version}/gupkg-{version}-win-amd64.zip", data)
         return data
 
-    def check_updates(self):
-        """Run `gupkg self check-updates` (check-updates gupkg)."""
-        return self.world.one("check-updates", "gupkg")
+    def download_only(self):
+        """Run `gupkg update gupkg --download-only`: look for a release, write and populate it, switch nothing."""
+        return self.world.one("update", "gupkg", download_only=True)
 
 
 @pytest.fixture
@@ -174,12 +174,12 @@ def test_a_tree_that_does_not_match_its_manifest_is_never_installed(tmp_path: Pa
     assert not (selfworld.package / OLD / "App").exists() and not (selfworld.root_data / "gupkg-location").exists()
 
 
-def test_self_check_updates_fetches_verifies_and_populates_the_new_version_and_update_switches(selfworld: SelfWorld) -> None:
-    """check-updates writes and populates the new version (no activation); update switches `current`; gupkg-location is untouched and nothing of the old runtime is carried over."""
+def test_a_download_only_update_populates_the_new_release_and_update_switches(selfworld: SelfWorld) -> None:
+    """update --download-only writes and populates the new version (no activation); update switches `current`; gupkg-location is untouched and nothing of the old runtime is carried over."""
     selfworld.publish(NEW)
     location = (selfworld.root_data / "gupkg-location").read_bytes()
 
-    checked = selfworld.check_updates()
+    checked = selfworld.download_only()
 
     # Assert: the new version was fetched, verified and populated beside the old one without a switch.
     new = selfworld.package / NEW
@@ -201,7 +201,7 @@ def test_the_digest_of_the_zip_is_checked_against_the_row_before_anything_is_unp
     """A ZIP that is not the one the row names is refused: no tree, no App, the active version unchanged."""
     selfworld.publish(NEW, digest="0" * 64)
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     new = selfworld.package / NEW
     assert not result.ok and not (new / "gupkg").exists() and not (new / "App").exists()
@@ -212,7 +212,7 @@ def test_a_row_without_a_digest_is_refused(selfworld: SelfWorld) -> None:
     """RELEASES.md listing the newest release with no SHA-256 stops the check and names the version."""
     selfworld.publish(NEW, digest=None)
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     assert not result.ok and "without a SHA-256" in str(result.error) and not (selfworld.package / NEW).exists()
 
@@ -231,7 +231,7 @@ def test_the_unpacked_tree_must_match_its_own_manifest_exactly(selfworld: SelfWo
     # Publish a release whose tree disagrees with its manifest.
     selfworld.publish(NEW, zip_bytes=release_zip(NEW, files, manifest=manifest))
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     assert not result.ok and "MANIFEST.sha256" in str(result.error)
     assert not (selfworld.package / NEW / "gupkg").exists() and not (selfworld.package / NEW / "App").exists()
@@ -241,7 +241,7 @@ def test_release_txt_must_name_the_commit_of_the_row(selfworld: SelfWorld) -> No
     """A tree built from another commit than the row lists is refused."""
     selfworld.publish(NEW, commit="d" * 40)
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     assert not result.ok and "was built from commit" in str(result.error)
 
@@ -252,7 +252,7 @@ def test_the_declared_version_must_be_the_one_that_is_populated(selfworld: SelfW
     files["gupkg/_version.py"] = b'__version__ = "9.9.9"\n'
     selfworld.publish(NEW, zip_bytes=release_zip(NEW, files))
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     assert not result.ok and "9.9.9" in str(result.error) and not (selfworld.package / NEW / "App").exists()
 
@@ -262,7 +262,7 @@ def test_a_release_of_a_higher_major_version_installs_nothing_and_names_the_boot
     higher = f"{RUNNING_MAJOR + 1}.0.0"
     selfworld.publish(higher)
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     assert not result.ok and "gupkg-bootstrap.cmd" in str(result.error) and "Nothing was changed" in str(result.error)
     assert not (selfworld.package / higher).exists()
@@ -274,7 +274,7 @@ def test_the_newest_row_is_the_one_that_is_checked(selfworld: SelfWorld) -> None
     older = f"{RUNNING_MAJOR}.49.0"
     selfworld.publish(NEW, extra_rows=((older, COMMIT, "a" * 64),))
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     assert result.ok and result.version == NEW and not (selfworld.package / older).exists()
 
@@ -283,7 +283,7 @@ def test_an_unreadable_release_list_is_an_error_not_no_new_version(selfworld: Se
     """When RELEASES.md cannot be fetched the check fails and says so."""
     del selfworld.fake.urls[RELEASES_URL]
 
-    result = selfworld.check_updates()
+    result = selfworld.download_only()
 
     assert not result.ok and "release list" in str(result.error)
 

@@ -2,7 +2,7 @@
 
 Behaviour covered: the command is the ``gupkg.cmd`` of the program's own gupkg tree, never one found on ``PATH`` and never one that resolves outside the tree; an argument with a
 character that could be misinterpreted (``& | < > ^ " % !``, a control character) is refused before anything starts; options go before ``--`` and targets after it; a result is believed only
-when it is one JSON object with ``"api": 2``, an exit code that matches the process and (when an events file was written) a ``run_end``; output beyond the cap and a program that cannot start are failures; the stop request creates the announced marker only inside the program's temporary folder, also when the
+when it is one JSON object with ``"api": 3``, an exit code that matches the process and (when an events file was written) a ``run_end``; output beyond the cap and a program that cannot start are failures; the stop request creates the announced marker only inside the program's temporary folder, also when the
 marker is announced after the request was made.
 
 Real: the client, real subprocesses (the double of ``tests/support/ui.py`` run by the test interpreter) and real files. Mocked: the ``gupkg`` executable itself.
@@ -104,7 +104,7 @@ def test_options_go_before_the_double_dash_and_targets_after_it() -> None:
 
 
 def test_a_good_call_is_ok_and_its_entries_come_from_the_document(fake: FakeGupkg, tmp_path: Path) -> None:
-    """A document with ``api`` 1, the matching exit code and an events file that ends with ``run_end`` is trusted."""
+    """A document with the current ``api``, the matching exit code and an events file that ends with ``run_end`` is trusted."""
     doc = result("update", [entry("p")])
     fake.respond("update", doc=doc, events=one_package(tmp_path, result=doc))
 
@@ -126,11 +126,11 @@ def test_a_result_that_is_not_json_is_a_failure(fake: FakeGupkg) -> None:
 @pytest.mark.parametrize(
     ("document", "message"),
     [
-        pytest.param({"api": 3, "command": "x", "ok": True, "exit_code": 0}, "api 3", id="newer-api"),
-        pytest.param({"api": 1, "command": "x", "ok": True, "exit_code": 0}, "api 1", id="older-api"),
+        pytest.param({"api": 4, "command": "x", "ok": True, "exit_code": 0}, "api 4", id="newer-api"),
+        pytest.param({"api": 2, "command": "x", "ok": True, "exit_code": 0}, "api 2", id="older-api"),
         pytest.param({"command": "x", "ok": True, "exit_code": 0}, "api None", id="no-api"),
-        pytest.param({"api": 2, "command": "x", "ok": "yes", "exit_code": 0}, "lacks command, ok or exit_code", id="ok-not-boolean"),
-        pytest.param({"api": 2, "command": "x", "ok": True, "exit_code": True}, "lacks command, ok or exit_code", id="exit-code-boolean"),
+        pytest.param({"api": 3, "command": "x", "ok": "yes", "exit_code": 0}, "lacks command, ok or exit_code", id="ok-not-boolean"),
+        pytest.param({"api": 3, "command": "x", "ok": True, "exit_code": True}, "lacks command, ok or exit_code", id="exit-code-boolean"),
     ],
 )
 def test_a_document_of_another_interface_version_or_shape_is_refused(document, message) -> None:
@@ -180,9 +180,9 @@ def test_a_program_that_cannot_start_is_a_failure_not_an_exception(tmp_path: Pat
 
 def test_query_returns_the_document_even_for_a_nonzero_exit(fake: FakeGupkg) -> None:
     """A plan with a failed target exits 2 but still has a document: the caller reads it."""
-    fake.respond("update:plan", doc=head("update", ok=False, code=2, plan=True, plans=[]))
+    fake.respond("install:plan", doc=head("install", ok=False, code=2, plan=True, plans=[]))
 
-    document = asyncio.run(fake.client().query(("update", "--plan", "--", "user:p")))
+    document = asyncio.run(fake.client().query(("install", "--plan", "--", "user:p")))
 
     assert document["exit_code"] == 2 and fake.calls()[0]["options"][-2:] == ["--json", "--no-input"]
 

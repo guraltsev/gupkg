@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem Opens the gupkg text interface (check-updates, update, repair, uninstall, logs) for this package.
+rem Opens the gupkg text interface (update, verify, repair, uninstall, logs) for this package.
 rem Copied by gupkg from its templates folder (manage.cmd); do not edit.
 rem
 rem Which gupkg runs, in this order (design 21.3, decision D52):

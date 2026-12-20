@@ -1,12 +1,13 @@
 """Describe who can answer questions during a batch, so the same batch code runs under Textual, on the console and in a schedule.
 
-The CLI is always called with ``--no-input``: every question a batch needs is asked by the UI program *before* the call and the answer travels as
-``--yes`` or as the checksum decision. An ``Interaction`` carries the callbacks that ask (a modal screen, a console prompt) or, when there are none,
-says that nobody can be asked, in which case the policy table of design 9.1 applies (``ask`` behaves as ``refuse``).
+The CLI is always called with ``--no-input``: every question a batch needs is asked by the UI program and the answer travels as ``--yes`` or as
+``--skip-checksum=user-approved``. An ``Interaction`` carries the callbacks that ask (a modal screen, a console prompt) or, when there are none,
+says that nobody can be asked: then ``checksum.missing = "ask"`` behaves as ``refuse`` and a confirmation that nobody gives runs nothing.
 
 Usage and API
 -------------
-Build ``Interaction(confirm=..., ask_checksum=..., interactive=...)``; ``Job`` is the signature of the function a run screen executes.
+Build ``Interaction(confirm=..., ask_checksum=..., interactive=...)``; ``MissingChecksum`` is what ``ask_checksum`` is asked about; ``Job`` is
+the signature of the function a run screen executes.
 
 Implementation Approach
 -----------------------
@@ -21,15 +22,36 @@ from typing import TYPE_CHECKING
 
 from rich.text import Text
 
-from .plans import PlannedTarget
-
 if TYPE_CHECKING:
     from .session import BatchOutcome, BatchSession, Sink
 
-# What the person is asked once for a whole plan: the lines of the plan table and the question. Returns ``True`` to run it.
+
+@dataclass(frozen=True)
+class MissingChecksum:
+    """A package the CLI skipped because nothing vouches for its download (``checksum.missing = "ask"``).
+
+    Attributes
+    ----------
+    target : str
+        The target the CLI was given.
+    package : str
+        The package name.
+    version : str or None
+        The version that would be installed, when the result names it.
+    url : str
+        The address of the download.
+    """
+
+    target: str
+    package: str
+    version: str | None
+    url: str
+
+
+# What the person is asked once for a whole batch: the lines that say what will happen, and the question. Returns ``True`` to run it.
 Confirm = Callable[[list[Text], str], "bool | Awaitable[bool]"]
-# What the person is asked for one package whose checksum is missing: returns ``True`` to install it once without a checksum.
-AskChecksum = Callable[[PlannedTarget], "bool | Awaitable[bool]"]
+# What the person is asked for one package whose download nothing vouches for: returns ``True`` to install it once unverified.
+AskChecksum = Callable[[MissingChecksum], "bool | Awaitable[bool]"]
 
 
 @dataclass(frozen=True)
@@ -39,9 +61,9 @@ class Interaction:
     Attributes
     ----------
     confirm : callable, optional
-        Asked once with the plan; ``None`` means the plan is already confirmed (``--yes``) or nobody can be asked.
+        Asked once with what will happen; ``None`` means the batch is already confirmed (``--yes``) or nobody can be asked.
     ask_checksum : callable, optional
-        Asked once per package whose checksum is missing and whose policy is ``ask``.
+        Asked once per package that the CLI skipped for a missing checksum under ``checksum.missing = "ask"``.
     interactive : bool
         Whether someone can answer at all; ``False`` makes ``ask`` behave as ``refuse`` (a schedule, ``--yes``, no terminal).
     """

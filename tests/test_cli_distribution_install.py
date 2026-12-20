@@ -38,7 +38,7 @@ def test_installing_a_version_folder_of_a_root_uses_that_root_but_a_folder_witho
     games = tmp_path / "Games"
     (games / ".gupkg").mkdir(parents=True)
     (games / ".gupkg" / "settings.toml").write_text(
-        f"schema = 4\n[integration]\nbin = '{games / 'bin'}'\nstart_menu = '{games / 'sm'}'\n", encoding="utf-8"
+        f"schema = 5\n[integration]\nbin = '{games / 'bin'}'\nstart_menu = '{games / 'sm'}'\n", encoding="utf-8"
     )
     source = cli_world.machine.distribution("demo", "1.0.0")
     shutil.move(str(source.parent), str(games / "demo"))

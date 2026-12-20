@@ -488,12 +488,12 @@ def test_a_missing_hash_over_plain_http_never_connects(loopback: tuple[str, list
 
 
 @pytest.mark.parametrize("layer", [LAYER_ROOT, LAYER_APP], ids=["root-layer", "app-layer"])
-def test_a_checksum_missing_skip_setting_has_no_effect_on_the_download_rule(
+def test_the_checksum_missing_setting_never_reaches_the_download_rule(
     system: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str
 ) -> None:
-    """`[manager] checksum_missing = "skip"` in a settings layer, and an environment variable, change nothing."""
-    settings = merge_layers([default_layer("user"), Layer(layer, {"schema": 4, "manager": {"checksum_missing": "skip"}})])
-    assert settings["manager.checksum_missing"] == "skip"
+    """`[checksum] missing = "install"` in a settings layer, and an environment variable, do not waive a hash: only the call's skip does."""
+    settings = merge_layers([default_layer("user"), Layer(layer, {"schema": 5, "checksum": {"missing": "install"}})])
+    assert settings["checksum.missing"] == "install"
     for name in ("GUPKG_SKIP_CHECKSUM", "GUPKG_CHECKSUM_MISSING", "SKIP_CHECKSUM"):
         monkeypatch.setenv(name, "skip")
     serve_both(system)

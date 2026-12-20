@@ -2,7 +2,7 @@
 
 A fingerprint is one SHA-256 over the files of a version directory. The registry tool writes it
 into ``_registry.toml`` under ``[fingerprints]``; gupkg computes it again for a distribution folder
-that is installed without a download, and again in ``check``. The same function serves all three,
+that is installed without a download, and again in ``verify``. The same function serves all three,
 so the algorithm described here is the contract.
 
 Usage and API

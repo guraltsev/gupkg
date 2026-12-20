@@ -2,8 +2,9 @@
 
 The view answers "what is this package and what can I do with it": its identity and active version first (taken from the directory identity, not from
 metadata), then warnings and problems, then the versions in the package root, the registry's versions, the tracker, the link, the data folder and the last receipt and
-log. Operations are keys: check for updates (``c``), update (``u``), repair (``r``), switch version (``s``), uninstall (``x``, purge ``X``), health check (``h``),
-logs (``l``). Every operation is a ``gupkg`` call through the shared flows; after a run the view reloads. Check and update are separate operations (D11, D23).
+log. Operations are keys: update (``u``: look at the vendor, download and switch), look for updates without changing anything (``c``), verify (``v``;
+``V`` also repairs), repair (``r``), switch version (``s``), uninstall (``x``, purge ``X``), logs (``l``). Every operation is a ``gupkg`` call through the
+shared flows; after a run the view reloads.
 
 Usage and API
 -------------
@@ -30,7 +31,7 @@ from textual.widgets import Static
 
 from gupkg.report.documents import InfoRow, VersionRow
 
-from ..plans import PackageRow
+from ..plans import STATUS_WORDS, PackageRow
 from ..render import literal
 from .actions import PackageActions
 from .frame import FrameScreen
@@ -56,7 +57,7 @@ def info_lines(info: InfoRow) -> list[Text]:
     installed = literal(row.version) if row.version else "not installed"
     newer = f" → {literal(row.newest_known)}" if row.newest_known and row.newest_known != row.version else ""
     lines = [Text(f"{literal(row.name)} {literal(row.version or '')}  Installed: {installed}", style="bold")]
-    lines.append(Text(f"status: {literal(row.status)}{newer}"))
+    lines.append(Text(f"status: {literal(STATUS_WORDS.get(row.status, row.status))}{newer}"))
     if row.restriction:
         lines.append(Text(f"{literal(row.restriction)}: {literal(row.restriction_reason or '', limit=400)}", style="yellow"))
 
@@ -80,23 +81,26 @@ def info_lines(info: InfoRow) -> list[Text]:
         problem = f"  PROBLEM: {literal('; '.join(version.problems))}" if version.problems else ""
         lines.append(Text(f"  {name:<14} {literal(version.status, limit=40)}{mark}{extra}{problem}"))
 
-    # What the registry and the tracker say about the package, and where it is linked from.
-    lines.append(Text(f"Registry versions: {literal(', '.join(info.registry_versions)) or 'none'}" + (f"   following: {literal(row.following)}" if row.following else "")))
-    if info.tracker is None:
-        lines.append(Text("Tracker: none"))
+    # What the registry offers, and the recipe `update` asks the vendor with (issue 038: "recipe from main/firefox", not "follows").
+    lines.append(Text(f"Registry versions: {literal(', '.join(info.registry_versions)) or 'none'}"))
+    if info.link is not None and info.link.unlinked:
+        source = "this package's own copy (no registry entry)"
+    else:
+        source = literal(row.following) if row.following else "this package's own copy"
+    if info.tracker is None and row.following:
+        lines.append(Text(f"Recipe from {source}: not copied here yet (the next update copies it if the entry has one)"))
+    elif info.tracker is None:
+        lines.append(Text("Recipe: none (update considers only local versions)"))
     else:
         tracker = info.tracker
-        lines.append(Text(f"Tracker: {'valid' if tracker.valid else 'INVALID: ' + literal('; '.join(tracker.problems))}"))
-    if info.link is not None:
-        link = info.link
-        lines.append(Text(f"Link: {'follows no registry entry' if link.unlinked else f'{literal(link.registry)}/{literal(link.name)}'}"))
+        lines.append(Text(f"Recipe from {source}: {'valid' if tracker.valid else 'INVALID: ' + literal('; '.join(tracker.problems))}"))
 
     # What gupkg last did here.
     data = Path(row.path) / "data" if row.path else None
     lines.append(Text(f"Data folder: {literal(data)}" if data is not None and data.is_dir() else "Data folder: none"))
     lines.append(Text(f"Last receipt: {literal(info.receipts[-1]) if info.receipts else 'none'}"))
     if info.last_check:
-        lines.append(Text(f"Last check for updates: {literal(info.last_check)}"))
+        lines.append(Text(f"Last look for updates: {literal(info.last_check)}"))
     lines.append(Text(f"Log: {literal(info.log) if info.log else 'none yet'}"))
     return lines
 
@@ -125,8 +129,8 @@ class PackageScreen(PackageActions, FrameScreen):
         Focus the view and read the package.
     reload
         Read the package again (in a worker, in-process) and show it.
-    action_check_updates
-        Check for updates of this package.
+    action_look
+        Look for a new version of this package; nothing is downloaded or changed.
     action_update
         Update this package.
     action_repair
@@ -135,10 +139,10 @@ class PackageScreen(PackageActions, FrameScreen):
         Uninstall this package.
     action_purge
         Uninstall this package and delete its folder and data.
-    action_health
-        Run the health check on this package.
-    action_health_fix
-        Run the health check and repair what it finds.
+    action_verify
+        Verify this package; it changes nothing.
+    action_verify_fix
+        Verify this package and repair what is wrong (asked first).
     action_switch
         Choose another local version and activate it.
     action_logs
@@ -155,17 +159,17 @@ class PackageScreen(PackageActions, FrameScreen):
     Attributes
     ----------
     BINDINGS : list of Binding
-        The keys of the screen, as ``key`` (label): ``escape`` (Back), ``q`` (Quit), ``question_mark`` (Help), ``c`` (Check for
-        updates), ``u`` (Update), ``r`` (Repair), ``s`` (Switch version), ``x`` (Uninstall), ``X`` (Purge), ``h`` (Health check),
-        ``H`` (Check and fix), ``l`` (Logs), ``g`` (Reload).
+        The keys of the screen, as ``key`` (label): ``escape`` (Back), ``q`` (Quit), ``question_mark`` (Help), ``u`` (Update),
+        ``c`` (Look for updates), ``r`` (Repair), ``s`` (Switch version), ``x`` (Uninstall), ``X`` (Purge), ``v`` (Verify),
+        ``V`` (Verify and repair), ``l`` (Logs), ``g`` (Reload).
     """
 
     DEFAULT_CSS = "PackageScreen #info { padding: 0 1; }"
     BINDINGS = [
         Binding("escape", "back", "Back"), Binding("q", "quit", "Quit"), Binding("question_mark", "help", "Help"),
-        Binding("c", "check_updates", "Check for updates"), Binding("u", "update", "Update"), Binding("r", "repair", "Repair"),
+        Binding("u", "update", "Update"), Binding("c", "look", "Look for updates"), Binding("r", "repair", "Repair"),
         Binding("s", "switch", "Switch version"), Binding("x", "uninstall", "Uninstall"), Binding("X", "purge", "Purge"),
-        Binding("h", "health", "Health check"), Binding("H", "health_fix", "Check and fix"), Binding("l", "logs", "Logs"),
+        Binding("v", "verify", "Verify"), Binding("V", "verify_fix", "Verify and repair"), Binding("l", "logs", "Logs"),
         Binding("g", "reload", "Reload"),
     ]
 
@@ -188,7 +192,7 @@ class PackageScreen(PackageActions, FrameScreen):
             The text of the top line.
         """
         leave = "Esc quit" if self._root else "Esc back"
-        return f"{leave}  c check  u update  r repair  s switch  x uninstall  l logs  ? help"
+        return f"{leave}  u update  c look only  v verify  r repair  s switch  ? help"
 
     def status_text(self) -> str:
         """Return the package's status and the program's status line.
@@ -199,7 +203,7 @@ class PackageScreen(PackageActions, FrameScreen):
             The text of the bottom line.
         """
         row = self.info.row if self.info is not None else self._row
-        own = f"{literal(row.name)} {literal(row.status)}" if row is not None else literal(self._target, limit=120)
+        own = f"{literal(row.name)} {literal(STATUS_WORDS.get(row.status, row.status))}" if row is not None else literal(self._target, limit=120)
         return str(getattr(self.app, "status_line", lambda own="": own)(own))
 
     def compose_body(self) -> ComposeResult:
@@ -254,10 +258,10 @@ class PackageScreen(PackageActions, FrameScreen):
             return None
         return [self._row]
 
-    def action_check_updates(self) -> None:
-        """Check for updates of this package."""
+    def action_look(self) -> None:
+        """Look for a new version of this package; nothing is downloaded or changed."""
         if (rows := self._rows()) is not None:
-            self.start_check_updates(rows)
+            self.start_look(rows)
 
     def action_update(self) -> None:
         """Update this package."""
@@ -279,15 +283,15 @@ class PackageScreen(PackageActions, FrameScreen):
         if (rows := self._rows()) is not None:
             self.start_uninstall(rows, purge=True)
 
-    def action_health(self) -> None:
-        """Run the health check on this package."""
+    def action_verify(self) -> None:
+        """Verify this package; it changes nothing."""
         if (rows := self._rows()) is not None:
-            self.start_check(rows)
+            self.start_verify(rows)
 
-    def action_health_fix(self) -> None:
-        """Run the health check and repair what it finds."""
+    def action_verify_fix(self) -> None:
+        """Verify this package and repair what is wrong (asked first)."""
         if (rows := self._rows()) is not None:
-            self.start_check(rows, fix=True)
+            self.start_verify(rows, fix=True)
 
     def action_switch(self) -> None:
         """Choose another local version and activate it."""

@@ -1,13 +1,14 @@
 """The operations a person starts from a package list or a package view, as one shared set of actions.
 
 Each action asks the questions it needs in a dialog (uninstall, purge, repair, switching a version), then pushes a run screen whose job is one of the shared
-flows of ``gupkg_ui.flows``: every operation is a ``gupkg`` call (decision D44), with ``--yes`` only for the confirmations already given. Check for updates and
-update are separate operations (D11, D23). When the run screen closes, the screen that started it is told to reload what it shows.
+flows of ``gupkg_ui.flows``: every operation is a ``gupkg`` call (decision D44), with ``--yes`` only for the confirmations already given. Looking for
+updates changes nothing; an update looks, downloads, verifies and switches in one call (issue 038). When the run screen closes, the screen that started it is
+told to reload what it shows.
 
 Usage and API
 -------------
 Mix ``PackageActions`` into a screen that has ``self.app`` as a ``UiApp`` and implements ``reload()`` (to refresh what the screen shows after a run). Call
-``start_check_updates(rows)``, ``start_update(rows)``, ``start_repair(rows)``, ``start_uninstall(rows, purge=...)``, ``start_check(rows, fix=...)`` and
+``start_look(rows)``, ``start_update(rows)``, ``start_repair(rows)``, ``start_uninstall(rows, purge=...)``, ``start_verify(rows, fix=...)`` and
 ``start_switch(row, version)`` and ``start_registry_sync()``; each one runs in a worker so the interface stays responsive.
 
 Implementation Approach
@@ -22,7 +23,7 @@ from collections.abc import Sequence
 
 from rich.text import Text
 
-from ..flows import run_check_updates, run_operation, run_update
+from ..flows import run_operation, run_update
 from ..interaction import Interaction
 from ..plans import PackageRow
 from ..render import literal
@@ -37,18 +38,18 @@ class PackageActions:
     -------
     reload
         Re-read what the screen shows (called after a run).
-    start_check_updates
-        Check *rows* for updates: new versions are written and populated, nothing is activated.
+    start_look
+        Look for new versions of *rows* at their vendors; nothing is downloaded or changed.
     start_update
-        Plan, confirm once and update *rows*.
+        Confirm once, then look for, download and switch to the new versions of *rows*.
     start_repair
         Repair *rows* (``gupkg install`` re-applies the integration and rebuilds a missing App).
     start_uninstall
         Uninstall *rows*; with *purge* also delete their folders and data (asked more strongly).
     start_registry_sync
         Download the registries (``gupkg registry sync``): the packages they list can then be found and installed.
-    start_check
-        Run the health check on *rows*; with *fix* it also repairs them (asked first).
+    start_verify
+        Verify *rows*; with *fix* it also repairs what it finds (asked first).
     start_switch
         Activate another local *version* of *row* (the way back).
     """
@@ -75,24 +76,24 @@ class PackageActions:
 
     # -- the operations ------------------------------------------------------------
 
-    def start_check_updates(self, rows: Sequence[PackageRow]) -> None:
-        """Check *rows* for updates: new versions are written and populated, nothing is activated.
+    def start_look(self, rows: Sequence[PackageRow]) -> None:
+        """Look for new versions of *rows* at their vendors; nothing is downloaded or changed (``gupkg update --check-only``).
 
         Parameters
         ----------
         rows : sequence of PackageRow
-            The packages to check.
+            The packages to look at.
         """
         env = self.app.env
 
         async def _job(session: BatchSession, sink: Sink, interaction: Interaction) -> BatchOutcome:
-            """Run ``check-updates`` for the rows."""
-            return await run_check_updates(env, rows, session=session, interaction=interaction)
+            """Run ``update --check-only`` for the rows."""
+            return await run_update(env, rows, session=session, sink=sink, interaction=interaction, mode="check-only")
 
-        self._start(f"Check for updates: {_names(rows)}", _job)
+        self._start(f"Look for updates: {_names(rows)}", _job)
 
     def start_update(self, rows: Sequence[PackageRow]) -> None:
-        """Plan, confirm once and update *rows*.
+        """Confirm once, then look for, download and switch to the new versions of *rows* (``gupkg update``).
 
         Parameters
         ----------
@@ -102,7 +103,7 @@ class PackageActions:
         env = self.app.env
 
         async def _job(session: BatchSession, sink: Sink, interaction: Interaction) -> BatchOutcome:
-            """Run the planned update."""
+            """Run the update; it asks once, saying what happens and how to go back."""
             return await run_update(env, rows, session=session, sink=sink, interaction=interaction)
 
         self._start(f"Update: {_names(rows)}", _job)
@@ -123,7 +124,11 @@ class PackageActions:
 
         async def _before() -> bool:
             """Ask once, naming the packages."""
-            return await self._confirm(f"Install or repair {_names(rows)}?", [Text("The active version is installed again; shortcuts, shims and PATH entries are re-applied.")])
+            count = f"{len(rows)} package{'' if len(rows) == 1 else 's'}"
+            return await self._confirm(f"Install or repair {_names(rows)}?", [
+                Text(f"Install or repair {count}: the active version is installed again and its shortcuts, shims and PATH entries are written again."),
+                Text("Versions are not changed, so nothing needs undoing; x uninstalls."),
+            ])
 
         self._start(f"Install: {_names(rows)}", _job, before=_before)
 
@@ -168,27 +173,29 @@ class PackageActions:
 
         self._start("Synchronise the registry", _job)
 
-    def start_check(self, rows: Sequence[PackageRow], *, fix: bool = False) -> None:
-        """Run the health check on *rows*; with *fix* it also repairs them (asked first).
+    def start_verify(self, rows: Sequence[PackageRow], *, fix: bool = False) -> None:
+        """Verify *rows* (``gupkg verify``); with *fix* it also repairs what it finds (asked first).
 
         Parameters
         ----------
         rows : sequence of PackageRow
-            The packages to check.
+            The packages to verify.
         fix : bool, default=False
-            Whether to also repair the drift the check finds.
+            Whether to also repair what the verification finds.
         """
         env = self.app.env
 
         async def _job(session: BatchSession, sink: Sink, interaction: Interaction) -> BatchOutcome:
-            """Run ``check`` for the rows."""
-            return await run_operation(env, "check", rows, session=session, options=["--fix", "--yes"] if fix else [])
+            """Run ``verify`` for the rows."""
+            return await run_operation(env, "verify", rows, session=session, options=["--fix", "--yes"] if fix else [])
 
         async def _before() -> bool:
             """Ask once before anything is changed."""
-            return await self._confirm(f"Repair {_names(rows)} where the check finds drift?", [Text("Missing integration is re-applied and a missing App is rebuilt.")])
+            return await self._confirm(f"Verify {_names(rows)} and repair what is wrong?", [
+                Text("Missing shortcuts, shims and PATH entries are written again and a missing App is rebuilt. Versions are not changed."),
+            ])
 
-        self._start(f"Check{' and fix' if fix else ''}: {_names(rows)}", _job, before=_before if fix else None)
+        self._start(f"Verify{' and repair' if fix else ''}: {_names(rows)}", _job, before=_before if fix else None)
 
     def start_switch(self, row: PackageRow, version: str) -> None:
         """Activate another local *version* of *row* (the way back).
@@ -208,7 +215,10 @@ class PackageActions:
 
         async def _before() -> bool:
             """Ask once, naming the version."""
-            return await self._confirm(f"Switch {_names([row])} to {literal(version, limit=60)}?", [Text("The version is activated; the integration follows it.")])
+            return await self._confirm(f"Switch {_names([row])} to {literal(version, limit=60)}?", [
+                Text(f"Version {literal(version, limit=60)} becomes the active one; shortcuts, shims and PATH entries follow it."),
+                Text(f"The current version {literal(row.version or '-', limit=60)} stays on disk: s switches back to it."),
+            ])
 
         self._start(f"Switch: {_names([row])} to {literal(version, limit=60)}", _job, before=_before)
 

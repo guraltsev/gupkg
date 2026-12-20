@@ -9,19 +9,19 @@ rules are in [python_rules.md](python_rules.md), [docstring_schema.md](docstring
 
 ```text
 src/gupkg/            core (the `gupkg` command)
-  model/       pure data, no I/O: versions, pkg.toml format 2, settings (schema 4), the run's scope and mode check, package state, plans, checksum policy
+  model/       pure data, no I/O: versions, pkg.toml format 2, settings (schema 5), the run's scope and mode check, package state, plans, checksum policy
   catalog/     discovery and joins over the run's root and its registry caches; the only place package state is derived
   services/    built-in declarative operations: HTTP client, track providers, unpack, [[prepare]], checksum, fingerprints, hooks
   system/      THE side-effect boundary: port.py (the System protocol), windows.py (real), fake.py (tests and --sandbox)
-  engine/      planner (pure), executor, appbuild (atomic App), effects, portable data, locks, check-updates, health, lifecycle
+  engine/      planner (pure), executor, appbuild (atomic App), effects, portable data, locks, lookup (the vendor look of update), health, lifecycle
   report/      events, the Rich console renderer, log files, the --json documents
   selfmgmt/    gupkg's own tree: where it lives, MANIFEST.sha256 status, elevated-run trust checks
-  launchers/   the code that copies install.cmd, manage.cmd and check-updates.cmd from src/templates/
+  launchers/   the code that copies install.cmd, manage.cmd and check-updates.cmd (the tracker launcher) from src/templates/
   scope.py, settingsload.py, targets.py, distcopy.py   the one Scope of a run (mode from the process token, root), its settings, target -> package, copying a distribution into the root
   cli.py       the grammar -> lifecycle calls -> exit code; --json, --plan, --events-file, --no-input; the pass-through commands tui and manager
 src/gupkg_ui/         shared by the two UI programs; reads through core, never the engine
 src/gupkg_tui/        gupkg-tui: one package's view
-src/gupkg_manager/    gupkg-manager: the browser and the batch commands (check-updates --all, update --all, check)
+src/gupkg_manager/    gupkg-manager: the browser and the batch commands (status, update, verify, repair, install, uninstall, sync)
 src/gupkg_registry/   the registry maintainer tool (separate, not in the bundle)
 ```
 
@@ -68,8 +68,9 @@ Dependency rules:
 
 ## Package launchers and shims
 
-A version directory carries `install.cmd` and `manage.cmd` (a tracker folder carries `check-updates.cmd`), all finished files of `src/templates/`
-(in a release, `templates` beside the `gupkg` package), copied byte for byte by `gupkg.launchers` for whichever gupkg runs `check-updates`,
+A version directory carries `install.cmd` and `manage.cmd` (a tracker folder carries `check-updates.cmd`, which runs
+`gupkg update NAME --download-only`; the file keeps its name because the registry layout names it), all finished files of `src/templates/`
+(in a release, `templates` beside the `gupkg` package), copied byte for byte by `gupkg.launchers` for whichever gupkg runs `update`,
 `pkg new/launchers/adopt/bundle/export`, or the registry tool. Do not name a launcher `gupkg-tui.cmd`: that is the program of a gupkg tree.
 They find a gupkg relative to themselves (the bundled copy, then the folder in `<root>\.gupkg\gupkg-location`, then `PATH`; an elevated launcher takes only admin-only candidates) and forward their arguments through `cmd.exe`, so
 a `%`, `^` or `"` inside a forwarded argument is re-expanded by `cmd`: call `gupkg` directly for such values (documented, not fixed).

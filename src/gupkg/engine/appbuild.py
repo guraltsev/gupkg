@@ -26,16 +26,35 @@ the work.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Any
 
 from ..catalog.local import DATA_DIR_NAME, is_reparse_point
-from ..model.checksum import ChecksumMismatch, ChecksumRecord, git_gate, git_record, unverified_note
+from ..model.checksum import (
+    SKIPPED_SETTING,
+    USER_APPROVED,
+    ChecksumChanged,
+    ChecksumInvalid,
+    ChecksumMismatch,
+    ChecksumRecord,
+    ChecksumSkipped,
+    KnownHash,
+    git_gate,
+    git_record,
+    is_https_url,
+    normalize_sha256,
+    settle_known_hashes,
+    unverified_note,
+)
 from ..model.manifest import INSTALLER_LABEL, Manifest
 from ..model.scope import Scope
-from ..report.events import Step, Warning, emit, phase
+from ..model.state import PackageView
+from ..model.version import MANIFEST_NAME
+from ..report.events import Prompt, Step, Warning, emit, phase
 from ..services.artifact import fetch_artifact, reverify
 from ..services.hooks import HookContext, HookPaths
 from ..services.http import HttpClient
@@ -85,8 +104,15 @@ def populate_version(
     record_manifest: bool,
     replace: bool = False,
     allow_installer: bool = True,
+    known: Sequence[KnownHash] = (),
+    stale_hint: str | None = None,
 ) -> Populated:
     """Build ``<version_dir>\\App`` from the version's ``[source]`` and return the receipt sections.
+
+    The download is checked against every known hash of the version (issue 038 §3.2): the ``sha256`` of its ``pkg.toml``
+    and *known*. They must agree, and the download must match them. With none, the setting ``checksum.missing`` decides
+    unless the call carries ``--skip-checksum``: ``install`` records the download as unverified, ``ask`` asks once (a run
+    that cannot ask refuses), ``refuse`` refuses.
 
     Parameters
     ----------
@@ -108,6 +134,11 @@ def populate_version(
         Replace an ``App`` that exists (``--refresh``).
     allow_installer : bool
         The ``hooks.allow_vendor_installers`` setting; a version that runs a vendor installer is refused when it is false.
+    known : sequence of KnownHash
+        The other hashes that name this version (the registry's pin, the tracker's discovery).
+    stale_hint : str, optional
+        Added to a ``checksum-changed`` refusal of the download: what to run instead (an old version that can no longer be
+        downloaded).
 
     Returns
     -------
@@ -116,6 +147,10 @@ def populate_version(
 
     Raises
     ------
+    ChecksumChanged
+        If two known hashes disagree, or the download matches none of them; nothing is downloaded or nothing is kept.
+    ChecksumMissing
+        If nothing vouches for the download and ``checksum.missing`` (or the answer to its question) refuses it.
     ChecksumError, UnpackError, PrepareError, HookError, HttpError
         From the services; the staged ``App`` and scratch folder are removed.
     AppBuildError
@@ -132,6 +167,21 @@ def populate_version(
     kind = "git" if source.kind == "git" and source.populate == "download" else source.populate
     if kind == "none":
         raise AppBuildError(f"{name} {version} ships its App and has nothing to populate it from")
+
+    # A download is checked against every hash that names this version; they must agree before a byte is fetched. Who vouches
+    # for the hash is named if the download then matches none of them.
+    vouchers = [*([_vouched_by(source.sha256_from)] if source.sha256 else []), *(item.where for item in known)]
+    if kind == "download":
+        manifest = with_known_hash(manifest, name, version, known)
+        source = manifest.source
+    vouched_by = " and ".join(dict.fromkeys(vouchers)) or "the version's pkg.toml"
+
+    # Nothing vouches for the download: the setting decides, unless the call already carries --skip-checksum.
+    unanchored = (kind == "download" and source.sha256 is None and source.installer is None) or (
+        kind == "git" and (source.git is None or source.git.commit is None)
+    )
+    if unanchored and skip is None:
+        skip = missing_checksum_decision(engine, name, version, source.download_url or "")
 
     # An elevated run unpacks archives with 7-Zip only from an admin-only folder, judged before anything starts.
     if kind in ("download", "git"):
@@ -151,7 +201,9 @@ def populate_version(
         # The three ways of filling App: the built-in download script, a git checkout, a custom script.
         if kind == "download":
             # Download, verify and unpack (or run the vendor installer); the receipt keeps the credential-free URL.
-            checksum, ran = _download_and_unpack(engine, client, manifest, paths, name, version, skip, allow_installer)
+            checksum, ran = _download_and_unpack(
+                engine, client, manifest, paths, name, version, skip, allow_installer, vouched_by, stale_hint,
+            )
             sections["source"]["url"] = redact_url(source.download_url)
             if ran is not None:
                 sections["source"]["installer"] = ran
@@ -194,7 +246,7 @@ def populate_version(
 
 def _download_and_unpack(
     engine: Engine, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str, skip: str | None,
-    allow_installer: bool,
+    allow_installer: bool, vouched_by: str, stale_hint: str | None,
 ) -> tuple[ChecksumRecord, list[str] | None]:
     """Fetch the one URL of ``[source]`` under the checksum policy, verify it again, and unpack it into the staged ``App``.
 
@@ -212,9 +264,21 @@ def _download_and_unpack(
 
     # The rule runs before any byte is requested; a refusal starts no download.
     with phase("Fetch"):
-        fetched = fetch_artifact(
-            client, source.download_url, expected_sha256=source.sha256, skip=skip, sha256_from=source.sha256_from,
-        )
+        try:
+            fetched = fetch_artifact(
+                client, source.download_url, expected_sha256=source.sha256, skip=skip, sha256_from=source.sha256_from,
+            )
+        except ChecksumMismatch as error:
+            # A download that matches no known hash of its version is a file the vendor replaced, not a version it published.
+            if isinstance(error, ChecksumChanged) or error.expected is None:
+                raise
+            raise ChecksumChanged(
+                f"{name} {version}: the vendor changed the file of version {version} without changing its version: the "
+                f"download has SHA-256 {error.observed}, but the SHA-256 that {vouched_by} vouched for is "
+                f"{error.expected}. "
+                f"Nothing was installed.{f' {stale_hint}' if stale_hint else ''}",
+                error.url, expected=error.expected, observed=error.observed,
+            ) from error
     with phase("Verify"):
         emit(Step(
             f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})",
@@ -307,11 +371,143 @@ def _move_into_place(staged: Path, target: Path, work_root: Path, replace: bool,
         remove_tree(old)
 
 
+# ---------------------------------------------------------------------------
+# Known hashes and downloads nothing vouches for (issue 038 §3.2)
+# ---------------------------------------------------------------------------
+
+
+def with_known_hash(manifest: Manifest, name: str, version: str, known: Sequence[KnownHash]) -> Manifest:
+    """Return *manifest* with the one hash that every known hash of the version agrees on.
+
+    Parameters
+    ----------
+    manifest : Manifest
+        The version's manifest; its own ``sha256`` is a known hash too.
+    name, version : str
+        The package and the version, for the message.
+    known : sequence of KnownHash
+        The other hashes that name this version.
+
+    Returns
+    -------
+    Manifest
+        *manifest* itself when it declares a hash or nothing vouches for the version, else a copy whose ``[source]`` carries
+        the agreed hash and its origin.
+
+    Raises
+    ------
+    ChecksumChanged
+        If two known hashes disagree.
+    """
+    # The manifest's own hash comes first, so a version directory keeps the origin it records.
+    source = manifest.source
+    declared = [KnownHash(source.sha256, source.sha256_from or "manual", _vouched_by(source.sha256_from))] if source.sha256 else []
+    settled = settle_known_hashes(name, version, [*declared, *known])
+    if settled is None or declared:
+        return manifest
+    return dataclass_replace(manifest, source=dataclass_replace(source, sha256=settled.sha256, sha256_from=settled.sha256_from))
+
+
+def registry_known_hash(view: PackageView, version: str) -> list[KnownHash]:
+    """Return the followed registry's hash of *version* as a known hash, when the registry pins that version with one.
+
+    Parameters
+    ----------
+    view : PackageView
+        The package; its ``registry`` is the entry it follows.
+    version : str
+        The version about to be downloaded. A pin of any other version never applies.
+
+    Returns
+    -------
+    list of KnownHash
+        One entry, or none when the registry does not pin the version or pins it without a hash.
+
+    Raises
+    ------
+    ChecksumInvalid
+        If the registry pins the version but its ``pkg.toml`` cannot be read or its ``sha256`` is malformed.
+    """
+    entry = view.registry
+    pinned = entry.version(version) if entry is not None else None
+    if pinned is None:
+        return []
+    # Only the pin's ``[source] sha256`` is read, so a pin written for a newer format still vouches. A pin that cannot be read,
+    # or whose hash is malformed, fails closed: a hash the registry may hold is never ignored.
+    where = f"{view.name} {version}: registry {entry.registry} pins this version, but"
+    try:
+        data = tomllib.loads((pinned.path / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise ChecksumInvalid(f"{where} its pkg.toml cannot be read ({error}); nothing is installed. Run `gupkg registry sync`.") from error
+    source = data.get("source")
+    raw = source.get("sha256") if isinstance(source, dict) else None
+    if raw is None:
+        return []
+    try:
+        sha256 = normalize_sha256(raw)
+    except ChecksumInvalid as error:
+        raise ChecksumInvalid(f"{where} its sha256 is malformed ({error}); a malformed hash is never skipped, so nothing is installed.") from error
+    return [KnownHash(sha256, "registry", f"registry {entry.registry}")]
+
+
+def missing_checksum_decision(engine: Engine, name: str, version: str, url: str) -> str:
+    """Return the skip decision the setting ``checksum.missing`` makes for a download nothing vouches for, or refuse it.
+
+    Parameters
+    ----------
+    engine : Engine
+        The run: its settings, and whether it can ask (a person at a terminal, no ``--no-input``).
+    name, version, url : str
+        The package, the version and the address, for the question and the message.
+
+    Returns
+    -------
+    str
+        ``skipped-setting`` (``install``) or ``user-approved`` (``ask``, answered yes).
+
+    Raises
+    ------
+    ChecksumMissing
+        For ``refuse``, a declined question, or ``ask`` in a run that cannot ask; the result reports the package as skipped.
+    """
+    # "install": the download goes ahead and the receipt records it as unverified.
+    policy = engine.scope.settings["checksum.missing"]
+    if policy == "install":
+        return SKIPPED_SETTING
+
+    # "ask": once, and only when a person can answer; anything else refuses.
+    if policy == "ask" and engine.can_ask:
+        question = f"{name} {version}: nothing vouches for {redact_url(url)} (no SHA-256 for this version). Install it unverified?"
+        emit(Prompt(question))
+        if engine.confirm(question):
+            return USER_APPROVED
+        reason = "you declined to install it unverified"
+    elif policy == "ask":
+        reason = 'checksum.missing = "ask", and this run cannot ask (no terminal, or --no-input)'
+    else:
+        reason = 'checksum.missing = "refuse"'
+    # Only an https:// download can ever be installed unverified, so only then is --skip-checksum named as the way through.
+    skippable = is_https_url(url)
+    way = ("Run again with --skip-checksum to install it unverified once." if skippable
+           else "It is not an https:// address, so it can never be installed unverified.")
+    raise ChecksumSkipped(
+        f"{name} {version} was skipped: {redact_url(url)} has no SHA-256 for this version, and {reason}. {way}",
+        url, skippable=skippable,
+    )
+
+
+def _vouched_by(sha256_from: str | None) -> str:
+    """Return who vouches for a hash of this origin, for a message."""
+    return {
+        "github-digest": "the vendor's GitHub release", "vendor-sums": "the vendor's checksum file", "registry": "the registry",
+    }.get(sha256_from or "", "the version's pkg.toml")
+
+
 def app_section(files: Mapping[str, str] | None, limit: int = MAX_RECORDED_FILES) -> dict[str, Any]:
     """Return the ``[app]`` receipt section: whether the files are recorded, their count, one digest and the list.
 
     An ``App`` of more than *limit* (``MAX_RECORDED_FILES``) files records the count and the digest but not the list (the receipt
-    stays small enough to be read, see ``MAX_RECEIPT_BYTES``); ``check`` then still sees that something changed, though
+    stays small enough to be read, see ``MAX_RECEIPT_BYTES``); ``verify`` then still sees that something changed, though
     it cannot name the file.
 
     Parameters

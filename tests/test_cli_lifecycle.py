@@ -1,12 +1,16 @@
-"""Cover the lifecycle commands of the 1.0 command line: install, check-updates, update, switch, uninstall, check, cleanup.
+"""Cover the lifecycle commands of the command line: install, update, switch, uninstall, verify, cleanup.
 
 Behaviour covered, always through ``gupkg.cli.main`` (the real argparse grammar): a name and a path give identical
 integration destinations; the mode is chosen as design 6.2 says and printed as ``system (auto: elevated)``;
-``check-updates`` writes a prepared version and changes nothing else, and ``--no-download`` writes no ``App`` and asks only
-the tracker; ``update`` activates a known version without a tracker and, with nothing newer, reports "up to date" without any
-request; ``self check-updates`` and ``check-updates gupkg`` give one result document; ``check`` reports a deleted shim as
-drift and ``--fix`` restores it; ``uninstall --purge`` and a plan with several targets are questions that ``--yes`` answers
-and ``--no-input`` turns into exit code 5; ``switch`` goes back; ``cleanup`` removes old Apps only when asked.
+``update`` asks the vendor with the package's recipe, downloads the newer version and switches to it, keeping the old one;
+``--download-only`` writes a prepared version and changes nothing else, and a later ``update`` switches to it without
+downloading again; ``--check-only`` reports ``update-available``, writes nothing and asks only the tracker, and refuses
+``name@version``; a package with no recipe considers only its local versions and asks no vendor; the registry is
+synchronised before the look, and one that cannot be reached is warned about while its cached copy serves;
+``self update`` and ``update gupkg`` give one result document; ``verify`` reports a deleted shim as drift, ``--fix``
+restores it, and with no name it covers every package; ``uninstall --purge`` and a plan with several targets are
+questions that ``--yes`` answers and ``--no-input`` turns into exit code 5; ``switch`` goes back; ``cleanup`` removes old
+Apps only when asked.
 
 Real: the argument parser, the engine, the catalog, the run session and log files, real folders and junctions below a
 temporary directory. Mocked: ``FakeSystem`` (registry, Start Menu, ``PATH``, URL fixtures, elevation) and the environment
@@ -43,9 +47,14 @@ target = "$App\\\\app.exe"
 """
 
 
-def requests_made(world: World) -> int:
-    """Return how many network requests the fake machine served."""
-    return len(world.fake.fetch_log) + len(world.fake.request_log)
+# Address prefix of the default registry, which update synchronises once per run before it asks any vendor.
+REGISTRY_SYNC = "https://github.com/guraltsev/gupkg-registry/"
+
+
+def vendor_requests(world: World) -> set[str]:
+    """Return the addresses the fake machine served, leaving out the registry synchronisation."""
+    served = set(world.fake.fetch_log) | {item.url for item in world.fake.request_log}
+    return {url for url in served if not url.startswith(REGISTRY_SYNC)}
 
 
 def test_a_name_and_a_path_install_to_identical_destinations(cli_world: CliWorld) -> None:
@@ -110,8 +119,8 @@ def test_an_elevated_gupkg_installs_a_registry_package_in_the_system_root_and_sa
     assert (cli_elevated_world.system_root / "tool" / "current").is_dir()
 
 
-def test_check_updates_writes_a_prepared_version_and_changes_nothing_else(cli_world: CliWorld) -> None:
-    """check-updates writes the new version with its App; current, the install record and the integration stay as they were."""
+def test_download_only_writes_a_prepared_version_and_changes_nothing_else(cli_world: CliWorld) -> None:
+    """update --download-only writes the new version with its App; current, the install record and the integration stay as they were."""
     # Arrange: an installed package and a record of the machine's state.
     cli_world.tracker("tool", tables=FULL)
     cli_world.announce("tool", "1.0.0")
@@ -123,8 +132,8 @@ def test_check_updates_writes_a_prepared_version_and_changes_nothing_else(cli_wo
     # A newer version appears at the vendor.
     cli_world.announce("tool", "1.1.0")
 
-    # Act: check for updates.
-    result = cli_world.cli("check-updates", "tool")
+    # Act: download the update without switching to it.
+    result = cli_world.cli("update", "tool", "--download-only")
 
     # Assert: the new version is prepared and nothing else changed.
     assert result.code == 0, result.err
@@ -134,8 +143,8 @@ def test_check_updates_writes_a_prepared_version_and_changes_nothing_else(cli_wo
     assert (sorted(path.name for path in cli_world.fake.shortcuts()), dict(cli_world.fake.env_values(Mode.USER)), len(cli_world.fake.registry_log)) == state_before
 
 
-def test_check_updates_no_download_writes_no_app_and_asks_only_the_tracker(cli_world: CliWorld) -> None:
-    """With --no-download and the registry off the directory has pkg.toml and no App, and only the tracker's own URL was requested."""
+def test_check_only_reports_the_newer_version_writes_nothing_and_asks_only_the_tracker(cli_world: CliWorld) -> None:
+    """update --check-only reports update-available, writes no version directory and requests only the tracker's addresses."""
     # Arrange: an installed package and a vendor that announces a newer version.
     cli_world.tracker("tool")
     cli_world.announce("tool", "1.0.0")
@@ -146,44 +155,43 @@ def test_check_updates_no_download_writes_no_app_and_asks_only_the_tracker(cli_w
     cli_world.fake.fetch_log.clear()
     cli_world.fake.request_log.clear()
 
-    # Act: check for updates without downloading.
-    result = cli_world.cli("check-updates", "tool", "--no-download", "--check-registry=false")
+    # Act: look for updates without writing anything.
+    result = cli_world.cli("update", "tool", "--check-only", "--json")
 
-    # Assert: no App was written, and only the tracker's addresses were asked for.
+    # Assert: the newer version is reported, nothing was written, and only the tracker's addresses were asked for.
     package = cli_world.user / "tool"
     assert result.code == 0, result.err
-    assert (package / "1.1.0" / "pkg.toml").is_file() and not (package / "1.1.0" / "App").exists()
-    requested = set(cli_world.fake.fetch_log) | {item.url for item in cli_world.fake.request_log}
+    assert result.document()["results"][0]["status"] == "update-available"
+    assert not (package / "1.1.0").exists() and current(package) == "1.0.0"
+    requested = vendor_requests(cli_world)
     assert requested and all(url.endswith("tool-latest.json") or url.endswith(".sha256") for url in requested), requested
 
 
-def test_update_after_check_updates_no_download_fetches_only_what_the_new_pkg_toml_names(cli_world: CliWorld) -> None:
-    """update activates the version that check-updates wrote and contacts only the download URL written in its pkg.toml."""
-    # Arrange: an installed package and a vendor that announces a newer version.
+def test_update_after_download_only_switches_without_downloading_again(cli_world: CliWorld) -> None:
+    """update switches to the version that --download-only prepared and downloads no artifact a second time."""
+    # Arrange: an installed package and a newer version prepared by --download-only.
     cli_world.tracker("tool")
     cli_world.announce("tool", "1.0.0")
     cli_world.publish("tool", "1.0.0")
     assert cli_world.cli("install", "tool").code == 0
-    # A new version is announced and recorded without being downloaded.
     cli_world.announce("tool", "1.1.0")
-    assert cli_world.cli("check-updates", "tool", "--no-download").code == 0
+    assert cli_world.cli("update", "tool", "--download-only").code == 0
     cli_world.fake.fetch_log.clear()
     cli_world.fake.request_log.clear()
 
     # Act: update to it.
     result = cli_world.cli("update", "tool")
 
-    # Assert: only what the new ``pkg.toml`` names was fetched.
+    # Assert: the prepared version is active, and no archive was fetched again.
     package = cli_world.user / "tool"
     assert result.code == 0, result.err
     assert current(package) == "1.1.0" and (package / "1.1.0" / "App" / "app.exe").is_file()
-    written = (package / "1.1.0" / "pkg.toml").read_text(encoding="utf-8")
-    contacted = set(cli_world.fake.fetch_log) | {item.url for item in cli_world.fake.request_log}
-    assert contacted and all(url in written for url in contacted), contacted
+    contacted = vendor_requests(cli_world)
+    assert contacted and not any(url.endswith(".zip") for url in contacted), contacted
 
 
-def test_update_with_nothing_newer_says_up_to_date_and_makes_no_request(cli_world: CliWorld) -> None:
-    """update of a package with no newer known version reports it and makes no network request at all."""
+def test_update_without_a_recipe_considers_only_local_versions_and_asks_no_vendor(cli_world: CliWorld) -> None:
+    """update of a package with no recipe and nothing newer locally says so, reports up-to-date and asks no vendor."""
     cli_world.publish("tool", "1.0.0")
     assert cli_world.cli("install", "tool").code == 0
     cli_world.fake.fetch_log.clear()
@@ -192,25 +200,39 @@ def test_update_with_nothing_newer_says_up_to_date_and_makes_no_request(cli_worl
     result = cli_world.cli("update", "tool")
 
     assert result.code == 0 and "up-to-date" in result.out
-    assert requests_made(cli_world) == 0
+    assert "no recipe" in result.out + result.err
+    assert vendor_requests(cli_world) == set()
 
 
-def test_update_never_runs_a_tracker(cli_world: CliWorld) -> None:
-    """A tracker that would find a newer version is not run by update: the version stays and nothing is requested."""
+def test_update_asks_the_vendor_and_switches_to_its_newest_version(cli_world: CliWorld) -> None:
+    """A plain update runs the tracker, downloads the vendor's newer version and switches to it; the old version stays."""
     cli_world.tracker("tool")
     cli_world.announce("tool", "1.0.0")
     cli_world.publish("tool", "1.0.0")
     assert cli_world.cli("install", "tool").code == 0
     cli_world.announce("tool", "2.0.0")
-    cli_world.fake.fetch_log.clear()
-    cli_world.fake.request_log.clear()
 
     result = cli_world.cli("update", "tool")
 
-    assert result.code == 0 and current(cli_world.user / "tool") == "1.0.0" and requests_made(cli_world) == 0
+    package = cli_world.user / "tool"
+    assert result.code == 0, result.err
+    assert current(package) == "2.0.0" and (package / "1.0.0" / "App").is_dir()
 
 
-def test_self_check_updates_and_check_updates_gupkg_give_the_same_result_document(tmp_path: Path) -> None:
+def test_update_of_a_named_version_with_check_only_is_refused(cli_world: CliWorld) -> None:
+    """--check-only asks the vendor for its newest version, so name@version with it is refused and nothing changes."""
+    cli_world.publish("tool", "1.0.0")
+    cli_world.publish("tool", "2.0.0")
+    assert cli_world.cli("install", "tool@1.0.0").code == 0
+
+    result = cli_world.cli("update", "tool@2.0.0", "--check-only", "--json")
+
+    assert result.code == 2, result.out + result.err
+    assert "--check-only" in result.document()["results"][0]["error"]["message"]
+    assert current(cli_world.user / "tool") == "1.0.0"
+
+
+def test_self_update_and_update_gupkg_give_the_same_result_document(tmp_path: Path) -> None:
     """The self alias is the lifecycle command applied to the package gupkg: the two result documents are equal."""
     # Arrange: two machines, each with an installed gupkg and a newer version announced.
     first, second = CliWorld(tmp_path / "a", installed=False), CliWorld(tmp_path / "b", installed=False)
@@ -222,9 +244,9 @@ def test_self_check_updates_and_check_updates_gupkg_give_the_same_result_documen
         assert world.cli("install", "gupkg").code == 0
         world.announce("gupkg", "1.1.0")
 
-    # Act: check for updates through both spellings.
-    alias = first.cli("self", "check-updates", "--json")
-    direct = second.cli("check-updates", "gupkg", "--json")
+    # Act: prepare the update through both spellings.
+    alias = first.cli("self", "update", "--download-only", "--json")
+    direct = second.cli("update", "gupkg", "--download-only", "--json")
 
     # Assert: the two spellings give the same result.
     assert alias.code == direct.code == 0, (alias.err, direct.err)
@@ -239,38 +261,39 @@ def test_self_check_updates_and_check_updates_gupkg_give_the_same_result_documen
         for item in document["results"]:
             item.pop("log"), item.pop("receipt")
     assert comparable(one, tmp_path / "a") == comparable(two, tmp_path / "b")
-    assert one["command"] == "check-updates"
+    assert one["command"] == "update" and one["results"][0]["status"] == "prepared"
 
 
-def test_check_reports_a_deleted_shim_as_drift_and_fix_restores_it(cli_world: CliWorld) -> None:
-    """check names the deleted shim and changes nothing; check --fix puts it back and then reports healthy."""
+def test_verify_reports_a_deleted_shim_as_drift_and_fix_restores_it(cli_world: CliWorld) -> None:
+    """verify names the deleted shim and changes nothing; verify --fix puts it back and then reports healthy."""
     # Arrange: an installed package.
     cli_world.publish("tool", "1.0.0", tables=FULL)
     assert cli_world.cli("install", "tool").code == 0
     shim = cli_world.fake.scope_folders(Mode.USER).bin_dir / "tool.exe"
     shim.unlink()
 
-    # Act: check after the shim was deleted.
-    report = cli_world.cli("check", "tool")
+    # Act: verify after the shim was deleted.
+    report = cli_world.cli("verify", "tool")
 
     assert report.code == 3 and "tool.exe" in report.out + report.err
     assert not shim.exists()
-    # Repair the drift and check again.
-    fixed = cli_world.cli("check", "tool", "--fix", "--yes")
+    # Repair the drift and verify again.
+    fixed = cli_world.cli("verify", "tool", "--fix", "--yes")
     assert fixed.code == 0, fixed.err
     assert shim.is_file()
-    assert cli_world.cli("check", "tool").code == 0
+    assert cli_world.cli("verify", "tool").code == 0
 
 
-def test_check_without_targets_checks_every_package(cli_world: CliWorld) -> None:
-    """With no target check covers every package of the roots and reports one result per package."""
+def test_verify_without_targets_verifies_every_package(cli_world: CliWorld) -> None:
+    """With no target verify covers every package of the root and reports one result per package."""
     cli_world.publish("one", "1.0.0")
     cli_world.publish("two", "1.0.0")
     assert cli_world.cli("install", "one", "two", "--yes").code == 0
 
-    result = cli_world.cli("check", "--json")
+    result = cli_world.cli("verify", "--json")
 
     assert result.code == 0
+    assert result.document()["command"] == "verify"
     assert sorted(item["package"] for item in result.document()["results"]) == ["one", "two"]
 
 
@@ -451,132 +474,27 @@ def test_a_populate_hook_that_needs_an_unavailable_module_fails_naming_it_and_st
     assert cli_world.fake.process_log == [] and not (cli_world.user / "tool" / "current").exists()
 
 
-def tracked_with_registry(world: CliWorld) -> None:
-    """Make a package root that holds only its tracker, following a registry that pins 1.0.0 while upstream offers 2.0.0."""
-    world.tracker("tool")
-    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
-    world.announce("tool", "2.0.0")
-
-
-def root_setting(world: CliWorld, sources: str) -> None:
-    """Write the setting check_updates.sources into the root's own settings file."""
-    file = world.user / ".gupkg" / "settings.toml"
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(f'schema = 4\n[check_updates]\nsources = "{sources}"\n', encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("sources", "options", "expected"),
-    [
-        pytest.param("upstream", (), "2.0.0", id="the-root-says-upstream"),
-        pytest.param("registry", (), "1.0.0", id="the-root-says-registry"),
-        pytest.param("both", (), "1.0.0", id="the-root-says-both-and-nobody-can-answer"),
-        pytest.param("upstream", ("--check-upstream=false",), "1.0.0", id="switching-off-the-configured-source-leaves-the-other"),
-        pytest.param("both", ("--check-registry=false",), "2.0.0", id="an-option-overrides-the-root"),
-    ],
-)
-def test_the_root_chooses_the_default_sources_and_the_options_override_it(
-    cli_world: CliWorld, sources: str, options: tuple[str, ...], expected: str
-) -> None:
-    """check_updates.sources in the root's settings.toml is the default of every check in that root."""
-    tracked_with_registry(cli_world)
-    root_setting(cli_world, sources)
-
-    result = cli_world.cli("check-updates", *options, "tool", "--no-input", stdin=None)
-
-    assert result.code == 0 and (cli_world.user / "tool" / expected).is_dir()
-
-
-def test_a_root_set_to_both_asks_about_a_disagreement(cli_world: CliWorld) -> None:
-    """With both sources on in the root, the run compares them and the user decides, with no option given."""
-    tracked_with_registry(cli_world)
-    root_setting(cli_world, "both")
-
-    result = cli_world.cli("check-updates", "tool", stdin="y\n")
-
-    assert result.code == 0 and "upstream offers 2.0.0" in result.out + result.err and (cli_world.user / "tool" / "2.0.0").is_dir()
-
-
-def test_a_root_set_to_upstream_still_serves_a_package_with_no_tracker_from_the_registry(cli_world: CliWorld) -> None:
-    """A source the package does not have is no reason to find nothing: it falls back to the other one."""
-    cli_world.publish("tool", "0.9.0")
-    cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
-    root_setting(cli_world, "upstream")
-
-    result = cli_world.cli("check-updates", "tool")
-
-    assert result.code == 0 and (cli_world.user / "tool" / "1.0.0").is_dir()
-
-
-def test_a_bad_value_for_the_sources_setting_is_refused_before_it_is_written(cli_world: CliWorld) -> None:
-    """The schema checks the value, so a typo cannot silently leave a root on the default."""
-    refused = cli_world.cli("settings", "set", "check_updates.sources", "everywhere")
-    accepted = cli_world.cli("settings", "set", "check_updates.sources", "both")
-
-    assert refused.code == 2 and "registry, upstream, both" in refused.out + refused.err
-    assert accepted.code == 0 and "both" in (cli_world.user / ".gupkg" / "settings.toml").read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("options", "expected"),
-    [
-        pytest.param((), "1.0.0", id="the-registry-by-default"),
-        pytest.param(("--check-upstream", "--check-registry=false"), "2.0.0", id="bare-switch-does-not-take-the-target"),
-        pytest.param(("--check-registry=false", "--check-registry=true"), "1.0.0", id="the-later-option-overrides-the-former"),
-        pytest.param(("--check-registry", "false"), "2.0.0", id="a-value-after-a-space-is-the-value"),
-    ],
-)
-def test_the_check_options_choose_the_source_and_a_later_one_overrides(cli_world: CliWorld, options: tuple[str, ...], expected: str) -> None:
-    """--check-registry and --check-upstream take =true or =false, mean true when bare, and the last one given counts."""
-    tracked_with_registry(cli_world)
-
-    result = cli_world.cli("check-updates", *options, "tool", "--no-input", stdin=None)
-
-    assert result.code == 0 and (cli_world.user / "tool" / expected).is_dir()
-
-
-def test_switching_off_both_sources_is_a_usage_error(cli_world: CliWorld) -> None:
-    """A check with no source at all is refused before anything runs."""
-    result = cli_world.cli("check-updates", "tool", "--check-registry=false", "--check-upstream=false")
-
-    assert result.code == 2 and "nothing to check" in result.err
-
-
-def test_the_user_is_asked_when_the_sources_disagree_and_can_choose_upstream(cli_world: CliWorld) -> None:
-    """With both sources on and different versions the terminal asks, and yes takes upstream's version."""
-    tracked_with_registry(cli_world)
-
-    result = cli_world.cli("check-updates", "tool", "--check-upstream", stdin="y\n")
-
-    assert result.code == 0 and "upstream offers 2.0.0" in result.out + result.err and (cli_world.user / "tool" / "2.0.0").is_dir()
-
-
 def test_a_registry_that_cannot_be_reached_is_warned_about_and_its_copy_is_used(cli_world: CliWorld) -> None:
-    """The registry is synchronised before it is asked; when that fails the user is told and the cached copy still serves."""
-    tracked_with_registry(cli_world)
+    """update synchronises the registry first; when that fails the user is told and the cached recipe still serves."""
+    cli_world.tracker("tool")
+    cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
+    cli_world.announce("tool", "2.0.0")
 
-    result = cli_world.cli("check-updates", "tool")
+    result = cli_world.cli("update", "tool", "--download-only")
 
-    assert result.code == 0 and "could not be synchronised" in result.err and (cli_world.user / "tool" / "1.0.0").is_dir()
-
-
-def test_a_root_that_does_not_ask_the_registry_does_not_synchronise_it(cli_world: CliWorld) -> None:
-    """A root set to upstream makes no registry request, so an unreachable registry is no warning there."""
-    tracked_with_registry(cli_world)
-    root_setting(cli_world, "upstream")
-
-    result = cli_world.cli("check-updates", "tool")
-
-    assert result.code == 0 and "could not be synchronised" not in result.err
+    assert result.code == 0, result.out + result.err
+    assert "could not be synchronised" in result.err and (cli_world.user / "tool" / "2.0.0" / "App").is_dir()
 
 
-def test_check_only_writes_no_version_and_plan_shows_the_sources(cli_world: CliWorld) -> None:
-    """--check-only exits 0 with the versions on offer and an empty package root; --plan names the registry step without syncing."""
-    tracked_with_registry(cli_world)
+def test_an_update_plan_writes_nothing_and_synchronises_nothing(cli_world: CliWorld) -> None:
+    """update --download-only --plan shows the look at the vendor and a skipped switch; it writes no version and syncs no registry."""
+    cli_world.tracker("tool")
+    cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
+    cli_world.announce("tool", "2.0.0")
 
-    result = cli_world.cli("check-updates", "tool", "--check-only", "--check-upstream")
-    planned = cli_world.cli("check-updates", "tool", "--plan")
+    planned = cli_world.cli("update", "tool", "--download-only", "--plan")
 
-    assert result.code == 0 and "registry offers 1.0.0, upstream offers 2.0.0" in result.out
-    assert not (cli_world.user / "tool" / "1.0.0").exists() and not (cli_world.user / "tool" / "2.0.0").exists()
-    assert planned.code == 0 and "registry's newest pinned version" in planned.err + planned.out and "synchronised" not in planned.err
+    assert planned.code == 0, planned.out + planned.err
+    assert "look for a new version at the vendor" in planned.out and "Activate (skipped)" in planned.out
+    assert "synchronised" not in planned.err
+    assert not (cli_world.user / "tool" / "2.0.0").exists()

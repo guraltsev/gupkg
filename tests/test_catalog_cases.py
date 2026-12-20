@@ -115,7 +115,7 @@ CASES = {
         lambda c: write_tracker(c.foo),
         status="local", install=NoVersionKnown.__name__, update=NotInstalled.__name__, check="run",
     ),
-    "T-installed-with-version-written-by-check-updates": Case(
+    "T-installed-with-version-written-by-download-only": Case(
         lambda c: [installed(c, "1.0", ("1.0", "1.1")), write_tracker(c.foo)],
         status="outdated", install="local:1.0", update="local:1.1", candidates=("1.1@local",), check="run",
     ),
@@ -131,7 +131,7 @@ CASES = {
     ),
     "RVT-linked-installed-registry-newer": Case(
         lambda c: [c.registry(foo={"versions": ["1.0", "1.1", "1.2"]}), installed(c, "1.0", ("1.0",))],
-        status="outdated", install="local:1.0", update="registry:1.2", following="main/foo",
+        status="outdated", install="local:1.0", update="None", following="main/foo",
         candidates=("1.2@registry", "1.1@registry"),
     ),
     "RVT-linked-installed-local-newer-than-registry": Case(
@@ -151,7 +151,7 @@ CASES = {
             c.registry(foo={"versions": ["1.9"]}, bar={"versions": ["2.0"]}), installed(c, "1.0", ("1.0",)),
             write_record(c.foo, link_record("user", registry="main", name="bar")),
         ],
-        status="outdated", install="local:1.0", update="registry:2.0", following="main/bar", candidates=("2.0@registry",),
+        status="outdated", install="local:1.0", update="None", following="main/bar", candidates=("2.0@registry",),
     ),
     "Broken-current-dangles": Case(
         broken_dangling,

@@ -1,7 +1,7 @@
 """Cover that a run never considers the other root, even when that root is poisoned.
 
 Behavior covered: with the other mode's root holding a ``settings.toml`` that is not TOML, a ``state.toml`` of junk, a package whose
-populate script would write a marker file and a registry cache of another revision, the commands ``list``, ``check``, ``install``,
+populate script would write a marker file and a registry cache of another revision, the commands ``list``, ``verify``, ``install``,
 ``update``, ``cleanup`` and ``registry sync`` and a manager started on the browser all succeed, open no file and list no folder
 below the other root, print nothing that names it, start no process of it and leave the marker unwritten. It holds both ways: an
 elevated run (system root) with a poisoned user root, and a normal run (user root) with a poisoned system root.
@@ -123,7 +123,7 @@ def test_a_run_never_considers_the_poisoned_root_of_the_other_mode(tmp_path: Pat
         assert result.code == 0, (argv, result.out, result.err)
         outputs.append(result.out + result.err)
 
-    # Run every command that could consult a root: registry, install, update, check and cleanup.
+    # Run every command that could consult a root: registry, install, update, verify and cleanup.
     run("registry", "remove", "main")
     run("registry", "add", "main", SOURCE)
     run("registry", "sync")
@@ -131,7 +131,7 @@ def test_a_run_never_considers_the_poisoned_root_of_the_other_mode(tmp_path: Pat
     run("install", "tool", "--yes")
     world.publish("tool", "2.0.0", mode=own)
     run("update", "tool", "--yes")
-    run("check")
+    run("verify")
     run("cleanup", "--yes")
 
     # The run's own listing holds the run's package and none of the poison package.
@@ -192,7 +192,7 @@ def test_the_program_root_carve_out_covers_that_folder_and_nothing_below_it(cli_
     """The user run may look at the folder its gupkg is installed in; a read of its ``.gupkg\\settings.toml`` is still a violation."""
     program = cli_world.location.root
     (program / ".gupkg").mkdir(parents=True, exist_ok=True)
-    (program / ".gupkg" / "settings.toml").write_text("schema = 4\n", encoding="utf-8")
+    (program / ".gupkg" / "settings.toml").write_text("schema = 5\n", encoding="utf-8")
     touches = Touches(program, monkeypatch, program_root=program)
 
     program.exists()

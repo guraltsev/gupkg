@@ -51,7 +51,7 @@ def main() -> None:
         (work / "temp").mkdir()
         settings = work / "settings.toml"
         settings.write_text(
-            f"schema = 4\n[integration]\nbin = '{work}\\home\\bin'\nstart_menu = '{work}\\home\\sm'\n"
+            f"schema = 5\n[integration]\nbin = '{work}\\home\\bin'\nstart_menu = '{work}\\home\\sm'\n"
             '[[registry]]\nname = "main"\nsource = "https://example.org/main.zip"\n',
             encoding="utf-8",
         )
@@ -79,7 +79,7 @@ def main() -> None:
         keep("info.json", run("info", "alpha", "--json"))
         keep("registry_status.json", run("registry", "status", "--json"))
         # Record machine-readable plans and results of installs, including a failure.
-        keep("check.json", run("check", "--json", "--no-input", "--", "alpha"))
+        keep("verify.json", run("verify", "--json", "--no-input", "--", "alpha"))
         keep("install_plan.json", run("install", "--plan", "--json", "--no-input", "--", "copyq"))
         keep("install_result.json", run("install", "--yes", "--json", "--no-input", "--", "gamma@1.0.0"))
         keep("install_failure.json", run("install", "--yes", "--json", "--no-input", "--", "nothere"))

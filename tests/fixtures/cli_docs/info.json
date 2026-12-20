@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "command": "info",
   "ok": true,
   "exit_code": 0,
@@ -39,7 +39,7 @@
       "notes": [],
       "checksum": null,
       "self_reported": false,
-      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261029T175519Z-install.log",
+      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261217T210359Z-install.log",
       "receipts": [
         "1.0.0"
       ],

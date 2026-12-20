@@ -33,5 +33,5 @@ def scope_of(system, root: Path | str = "scope-root", *, mode: Mode | None = Non
         The scope.
     """
     chosen = mode if mode is not None else process_mode(system)
-    layer = Layer(LAYER_APP, {"schema": 4, "integration": {"integrate": "none"}})
+    layer = Layer(LAYER_APP, {"schema": 5, "integration": {"integrate": "none"}})
     return make_scope(chosen, Path(root), "test", merge_layers([default_layer(chosen.value), layer]), {}, system=system)

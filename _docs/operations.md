@@ -12,7 +12,7 @@ lists every error message.
 | --- | --- | --- |
 | `gupkg` | The command line: every operation, no screens, no `--all`. | `gupkg ...` |
 | `gupkg-tui` | One package's interactive view. A separate program that only calls `gupkg`. | `gupkg-tui NAME` or `gupkg tui NAME` (`--root DIR` names the root) |
-| `gupkg-manager` | The browser over every package, and the batch commands for schedules (`check-updates --all`, `update --all`, `check`). A separate program that only calls `gupkg`. | `gupkg-manager` or `gupkg manager ...` (`gupkg-manager --root DIR` opens it on another root) |
+| `gupkg-manager` | The browser over every package, and the batch commands for schedules (`status`, `update --all`, `verify --all`, `repair --all`). A separate program that only calls `gupkg`. | `gupkg-manager` or `gupkg manager ...` (`gupkg-manager --root DIR` opens it on another root) |
 
 All four live in one gupkg tree, and the UI programs call the `gupkg.cmd` of **their own tree**, never one found on
 `PATH`. `gupkg tui` and `gupkg manager` are pass-through commands that start them. Each program runs in one scope, the mode of its own process (an administrator shell manages the system root, any other shell the user's root).
@@ -50,10 +50,10 @@ runs; see [the troubleshooting entry](troubleshooting.md#a-security-warning-when
 
 ## Settings
 
-There is one format, `settings.toml` (`schema = 4`), in layers. A run has one scope (one mode, one root) and reads only its own
+There is one format, `settings.toml` (`schema = 5`), in layers. A run has one scope (one mode, one root) and reads only its own
 layers, lowest priority first:
 
-1. built-in defaults of the mode (system: `C:\opt`, `C:\bin`; user: `%USERPROFILE%\opt`, `%USERPROFILE%\bin`);
+1. built-in defaults of the mode (system: `C:\opt`, `C:\bin`; user: `%USERPROFILE%\opt`, `%APPDATA%\bin`);
 2. `$App\settings.toml` of the running gupkg (shipped with a release; optional);
 3. `<root>\.gupkg\settings.toml`, the data folder of the run's root;
 4. `--settings PATH`, **user mode only** (a system-mode run refuses the option).
@@ -66,21 +66,28 @@ exist. The root of the run comes from `--root DIR` first (in system mode it must
 `--settings`, the root this gupkg is installed in when it is not admin-only, `[roots].user` of `$App\settings.toml`,
 `%USERPROFILE%\opt`); the Resolve phase prints the root and what named it. Commands: `gupkg settings show` (every effective value and the layer
 it came from), `settings path` (the file of each layer), `settings init` and `settings set KEY VALUE` (write layer 3, the run's
-root; the schema checks a value before it is written). A file with `schema = 3` is refused with a message that says what to change.
+root; the schema checks a value before it is written). An older file is refused with a message that says what to change.
+
+A file with `schema = 4` (gupkg 1.1.17 and earlier) is refused. To fix it, write `schema = 5`, remove `[check_updates] sources`
+(`gupkg update` always asks the vendor now) and `[manager] checksum_missing`, and, if the default `install` is not what you want,
+set `[checksum] missing` (`gupkg settings set checksum.missing ask` after the file is accepted).
 
 ```toml
-schema = 4
+schema = 5
 
 [roots]                       # read only from $App\settings.toml and --settings
 system = 'C:\opt'
 user = '%USERPROFILE%\opt'
 
 [integration]
-bin = '%USERPROFILE%\bin'     # default C:\bin in system mode
+bin = '%APPDATA%\bin'         # default C:\bin in system mode
 start_menu = '%APPDATA%\Microsoft\Windows\Start Menu\opt'   # default is the %ProgramData% one in system mode
 integrate = "full"            # full | none (none: shims in <root>\bin, no Start Menu, no environment)
-[manager]                     # read only by gupkg-manager
-checksum_missing = "ask"      # ask | refuse | skip
+
+[checksum]
+missing = "install"           # install | ask | refuse: a download whose version has no known SHA-256 (gupkg, gupkg-tui, gupkg-manager)
+
+[manager]
 keep_screen = true            # print the last run's summary after a UI program closes
 
 [[registry]]
@@ -105,13 +112,7 @@ record_manifest = true        # false: no package records the SHA-256 of every A
 
 [adopt]
 shortcut_prefix = ""          # `gupkg pkg adopt`: a folder put before each shortcut name, relative to integration.start_menu; "" for none
-
-[check_updates]
-sources = "registry"          # registry | upstream | both: where check-updates looks in this root; --check-registry and --check-upstream override it
 ```
-
-`check_updates.sources` applies to every way of running a check in that root: `gupkg check-updates`, `gupkg-manager check-updates
---all` and the `c` key of the TUI. Set it with `gupkg settings set check_updates.sources both`.
 
 `shortcut_prefix` is relative to `integration.start_menu`, never a full path, and may not contain `..`; `pkg adopt --prefix`
 overrides it for one call. Where a root's shortcuts go is `integration.start_menu`. Put it in the root's own
@@ -136,7 +137,7 @@ the Start Menu entry "gupkg manager (administrator)" that installing the gupkg p
 there is only system mode.
 
 A package says which modes it may be installed in (`modes`). It is checked in the planner, before any download or file change,
-for `install`, `update`, `switch`, repair and `check-updates` with download; `uninstall`, `check` and `cleanup` are never refused
+for `install`, `update`, `switch` and repair; `uninstall`, `verify` and `cleanup` are never refused
 by it. The refusal says "This package installs only for a single user. Run gupkg without administrator rights." or "This package installs only system-wide. Run gupkg as administrator: use the Start Menu entry "gupkg manager (administrator)", or run in an administrator shell: gupkg <command> <name>", and names nothing of the other mode. An `update` of a package that is already installed in the user root, to a version that allows only the system, says "<name> <version> installs only system-wide, so it cannot be installed in this user root. The installed version <installed> keeps working." and gives no administrator advice. A **portable** package (`modes = ["portable"]`, with a `[portable]` table, state
 in `<package>\data`) installs in user mode only, and is a package of its own (`<name>-portable`); nothing in the system root keeps
 state a standard user can write.
@@ -152,11 +153,17 @@ stick with `integrate = "none"` in its own `.gupkg\settings.toml` touches neithe
 portable setup is carried. The user's manager does not list another root's packages.
 ## Checksum policy
 
-A declared SHA-256 is always verified; a mismatch always fails. A download with none is refused by the command line unless
-the call carries `--skip-checksum` (https only, this call only); `gupkg-manager` decides with `[manager] checksum_missing`:
-`ask` (a question per package at a terminal; `refuse` in a schedule), `refuse`, or `skip` (relayed as
-`--skip-checksum=setting`). A malformed declared hash and a plain `http://` address are never skippable, and a version with
-a vendor installer needs a pinned hash. In a system-mode run `--settings` is refused, so only the system root's own settings count. `check` and `list --details` flag installs that were not verified.
+A hash belongs to one version. For the version \(V\) about to be downloaded, the known hashes are the checksum the tracker
+discovered for \(V\), the registry's pin of \(V\) and the `sha256` of a local version directory \(V\); a hash of another version
+is never used. When two known hashes disagree, or the download matches none, nothing is installed: exit code 3, error code
+`checksum-changed` ("the vendor changed the file of version \(V\) without changing its version"). When there is no known hash, the
+setting `checksum.missing` decides, the same for `gupkg`, `gupkg-tui` and `gupkg-manager`: `install` (the default; installed and
+recorded as unverified, `skipped-setting` in the receipt), `ask` (a question per package at a terminal; with no terminal or
+`--no-input` it acts as `refuse` and the package is reported `skipped`), or `refuse`. `--skip-checksum` overrides the setting for
+one call (`skipped-cli`; the manager relays `--skip-checksum=user-approved` after a yes). A malformed declared hash and a plain
+`http://` address are never installed unverified, and a version with a vendor installer needs a pinned hash. In a system-mode run
+`--settings` is refused, so only the system root's own settings count. `verify` and `list --details` flag installs that were not
+verified.
 
 ## Registries
 
@@ -167,11 +174,14 @@ a Git URL (cloned shallow over HTTPS, no hooks, only when `git.exe` lives in an 
 URL, or a ZIP on a share. Registry data is untrusted metadata: manifests are validated, never executed, and one invalid package
 is reported and skipped. `registry status` and `registry list` read only the cache, `search` takes `--offline`, and
 `name` or `registry/name` selects an entry (the first registry that has a name wins, otherwise use the prefix `registry/`).
-A local package follows the registry entry of the same name automatically; `gupkg link NAME [registry/name]` follows another
-entry and `--unlink` follows none.
+The registry is a book of recipes: a local package takes its recipe (the tracker that `update` runs) from the registry entry of
+the same name, and the registry's pinned versions vouch for the hashes of those versions (see the checksum policy). `update` and
+`install` synchronise the registries once per run; offline, the last synchronised copy is used with a warning. A recipe edited in
+the package's own `_check_updates` folder is kept and used instead. `gupkg link NAME [registry/name]` takes the recipe from another
+entry and `--unlink` from none; these are command-line commands only.
 
 A registry package install is verified against its **fingerprint** (`_registry.toml`) when it is installed without a download;
-`gupkg check` reports a mismatch.
+`gupkg verify` reports a mismatch.
 
 ### The registry tool
 
@@ -201,13 +211,15 @@ ended (a crash or a closed window), or one older than a day, is taken over by th
 
 ## Scheduled updates
 
-Update is two commands on purpose, so a schedule can look first and switch later:
+`update` asks each vendor, downloads, verifies and switches in one command. A schedule that should prepare first and switch later
+uses `--download-only`:
 
 ```bat
-gupkg-manager check-updates --all --json   :: find and prepare new versions; activates nothing
-gupkg-manager update --all --yes --json    :: activate what is prepared
-gupkg-manager check --json                 :: health: drift, fingerprints
-gupkg-manager repair --all --yes           :: install every installed package again (shortcuts, shims, PATH entries)
+gupkg-manager update --all --check-only --json             :: which packages have a newer version; changes nothing
+gupkg-manager update --all --download-only --yes --json    :: find and prepare new versions; switches nothing
+gupkg-manager update --all --yes --json                    :: ask the vendors again and switch to the newest version, prepared or not
+gupkg-manager verify --all --json                          :: health: drift, fingerprints, unverified installs
+gupkg-manager repair --all --yes                           :: install every installed package again (shortcuts, shims, PATH entries)
 ```
 
 Run them as the account whose packages they manage. From a normal shell they act on the user's root. A Task Scheduler task with "Run
@@ -218,9 +230,10 @@ needs `--yes` under `--no-input` (otherwise exit 5). `[cleanup] auto = true` end
 updated.
 ## The health check
 
-`gupkg check [TARGET...]` reports a package that drifted from its install record (a missing shortcut, shim or `PATH` entry), an
-`App` whose files differ from the recorded fingerprint, a version that differs from its registry fingerprint, and installs that
-nothing verified. `check --fix` repairs drift without downloading. `gupkg list --broken --details` and `gupkg info NAME` show the
+`gupkg verify [TARGET...]` (every package of the root when no target is named) reports a package that drifted from its install
+record (a missing shortcut, shim or `PATH` entry), an `App` whose files differ from the recorded fingerprint, a version that
+differs from its registry fingerprint, and installs that nothing verified. `verify --fix` re-applies the integration and rebuilds
+a missing `App`. `gupkg-manager verify <names>|--all [--fix]` does the same from the manager. `gupkg list --broken --details` and `gupkg info NAME` show the
 same facts. `gupkg self status` checks gupkg's own tree against its `MANIFEST.sha256`.
 
 ## Logs
@@ -246,13 +259,14 @@ without touching it, and for the smoke tests in [`tests/manual_smoke.md`](../tes
 ```bat
 gupkg self status            :: the interpreter, and every file of the running version against its MANIFEST.sha256
 gupkg self repair            :: re-apply gupkg's own commands, shims and PATH entry from the installed version
-gupkg self check-updates     :: the same as gupkg check-updates gupkg
-gupkg self update            :: the same as gupkg update gupkg
+gupkg self update --check-only    :: is there a newer release? changes nothing
+gupkg self update --download-only :: download, verify and prepare it; switch nothing
+gupkg self update            :: the same as gupkg update gupkg: look, download, verify and switch
 ```
 
 `self status` is read-only; exit code 3 means the install is damaged (the installed `App` and `Icons` folders, `__pycache__` and
-other install state are not release content). `self check-updates` runs gupkg's own tracker, which finds the newest row of
-`RELEASES.md`; `self update` then activates the prepared version. The release ZIP is checked against the SHA-256 of its row
+other install state are not release content). `self update` runs gupkg's own tracker, which finds the newest row of
+`RELEASES.md`, and then downloads, verifies and switches to that version (`--download-only` stops before the switch). The release ZIP is checked against the SHA-256 of its row
 before anything is unpacked, a row without a digest is refused, the unpacked tree is checked against its own `MANIFEST.sha256`
 and the recorded commit, nothing of the old runtime is carried over, and a failed check leaves the active version unchanged.
 A release of a newer **major** version than the running gupkg is never installed this way: the tracker names the bootstrap.
@@ -266,7 +280,7 @@ never installs a dependency.
 
 When a call fails, preserve the evidence before changing anything:
 
-1. `gupkg check` and `gupkg registry status`; keep `gupkg list --details --json`.
+1. `gupkg verify` and `gupkg registry status`; keep `gupkg list --details --json`.
 2. `gupkg logs NAME --path` and read the newest log; the receipt (`<name>\<version>\App.info`) describes the App only and holds no log.
 3. For a registry problem retry `gupkg registry sync`; a failed sync keeps the previous validated cache, and `--offline` uses it.
 4. For a package problem fix `pkg.toml`, run `gupkg pkg check <path>`, then `gupkg install NAME`.

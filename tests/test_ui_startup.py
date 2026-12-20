@@ -2,7 +2,7 @@
 
 Behaviour covered: ``build_environment`` on an elevated machine with the gupkg installed in an admin-only root succeeds and its scope is the system's, on that root;
 on a normal machine the scope is the user's; an elevated run from a tree that standard users can change is refused with ``StartupError`` (exit code 2) and the
-message of the scope; ``scope_label`` is ``system · <root>`` or ``user · <root>``; ``checksum_policy`` is taken from the run's own layers.
+message of the scope; ``scope_label`` is ``system · <root>`` or ``user · <root>``; ``checksum_policy`` (``checksum.missing``, ``install`` by default) is taken from the run's own layers only.
 
 Real: ``gupkg_ui.startup`` and ``gupkg.scope.build_scope`` on files below pytest's temporary folder. Fake: ``FakeSystem`` answers the elevation and admin-only questions.
 Out of scope: the screens that show the label (``test_ui_screens.py``) and the command lines (``test_manager_cli.py``).
@@ -112,13 +112,25 @@ def test_each_program_stops_at_startup_with_the_scopes_message_for_an_unsuitable
     assert code == 2 and "is not admin-only" in capsys.readouterr().err and list(chosen.iterdir()) == []
 
 
-@pytest.mark.parametrize("value", ["ask", "refuse", "skip"])
+@pytest.mark.parametrize("value", [pytest.param(value, id=value) for value in ("install", "ask", "refuse")])
 def test_the_checksum_policy_is_read_from_the_layers_of_the_run(tmp_path: Path, value: str) -> None:
-    """``[manager] checksum_missing`` of the app layer (which an elevated run reads too) is the policy, with no per-target rule."""
+    """``checksum.missing`` of the app layer (which an elevated run reads too) is the policy; a user root's own setting never reaches an elevated run.
+
+    The policy decides whether an unverified download may be installed, so a file that a standard user can edit must not loosen it for an
+    administrator: the elevated run reads only admin-only layers.
+    """
     machine = Machine(tmp_path, installed=True, elevated=True)
-    machine.write_app_settings(tables=f'[manager]\nchecksum_missing = "{value}"\n')
+    machine.write_app_settings(tables=f'[checksum]\nmissing = "{value}"\n')
+    loosened = "install" if value != "install" else "refuse"
+    (machine.user_root / ".gupkg").mkdir(parents=True)
+    (machine.user_root / ".gupkg" / "settings.toml").write_text(f'schema = 5\n[checksum]\nmissing = "{loosened}"\n', encoding="utf-8")
 
     assert environment(machine).settings.checksum_policy == value
+
+
+def test_without_a_setting_an_unverified_download_is_installed(tmp_path: Path) -> None:
+    """The default of ``checksum.missing`` is ``install``: the download is installed and recorded as unverified."""
+    assert environment(Machine(tmp_path, installed=True)).settings.checksum_policy == "install"
 
 
 @pytest.mark.parametrize(

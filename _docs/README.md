@@ -10,7 +10,7 @@ Start at the top and stop when you have what you need.
    scheduled updates, rollback, uninstall, CI checks, adopting existing programs, repairs.
 3. [troubleshooting.md](troubleshooting.md) — every error message with its fix.
 4. [operations.md](operations.md) — the operator runbook: bootstrap, settings
-   layers, registries and the registry tool, schedules, the health check, logs,
+   layers, registries and the registry tool, schedules, the health check (`verify`), logs,
    sandbox runs, self-repair, and releasing.
 5. [../README.md](../README.md) — the complete format 2 `pkg.toml` and command reference.
 
@@ -37,7 +37,9 @@ options for the version you have installed.
   implements**: package state model, one scope per run (system or user mode, portable packages), `pkg.toml`
   format 2, built-in services, checksum policy, unified CLI, events and logs, UI
   and testability, with the deviations listed at its top. Implemented by issues
-  020–033, amended by issue 035 (one scope per run).
+  020–033, amended by issue 035 (one scope per run) and by issue 038 (one `update`
+  that asks the vendor, `verify`, `checksum.missing`, settings schema 5, `"api": 3`;
+  [issue 038](../_issues/issue038-direct-updates-and-plain-commands.md)).
 - [../_issues/_closed/](../_issues/_closed/) — design records and acceptance
   criteria for finished work, including the 1.0 epic
   ([issue 020](../_issues/_closed/issue020-rehaul-epic.md)).

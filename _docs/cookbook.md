@@ -14,7 +14,7 @@ Commands assume `gupkg` is on `PATH`; in scheduled tasks use the full path.
   target. `--plan` shows what a call would do without doing it.
 - **Options go after the command**, except `--version`, `--help`, `--settings PATH`,
   `--root DIR` and `--sandbox DIR`.
-- **Safe to repeat:** `install`, `update`, `check-updates` and `check --fix` can be
+- **Safe to repeat:** `install`, `update` and `verify --fix` can be
   rerun at any time; work already done is recognised and skipped.
 - **Targets** are names (`firefox`, `firefox@135.0`, `main/firefox`)
   or paths. The command line has no `--all`; `gupkg-manager` is the program for
@@ -35,8 +35,8 @@ The registry is the separate repository
 ## Install a program from GitHub Releases
 
 Create `<root>\<name>\_check_updates\pkg.toml` with a tracker (see
-[Getting started](getting_started.md)), then `gupkg check-updates <name>` followed by
-`gupkg install <name>`. `gupkg pkg new <name> --track github:OWNER/REPO` writes the
+[Getting started](getting_started.md)), then `gupkg update <name> --download-only` (ask
+the vendor, download and prepare the version) followed by `gupkg install <name>`. `gupkg pkg new <name> --track github:OWNER/REPO` writes the
 starter.
 
 ## User, system and portable installs
@@ -74,57 +74,65 @@ make it a root of its own, `gupkg install <folder> --root <folder above the pack
 
 ```bat
 gupkg list                         :: every package, version and status
-gupkg list --outdated              :: a newer version is waiting
+gupkg list --outdated              :: a newer version is known here
 gupkg list --broken --details      :: problems, with the App kind and checksum notes
 gupkg info firefox                 :: everything known about one package
-gupkg check                        :: health: drift, App fingerprint, registry fingerprint
+gupkg verify                       :: health: drift, App fingerprint, registry fingerprint, unverified installs
+gupkg-manager status               :: one line per package from what is known here
 ```
 
-`list`, `info` and `check` read only the local disk and are instant. Asking upstream is
-`check-updates`.
+`list`, `info`, `verify` and `gupkg-manager status` read only the local disk and the cached
+registry, and are instant. Asking the vendors is `gupkg update NAME --check-only`, or
+`gupkg-manager update --all --check-only` for every installed package.
 
 ## Update everything
 
 ```bat
-gupkg-manager check-updates --all      :: find and prepare new versions of every package
-gupkg-manager update --all             :: show the plan, ask once, then activate them
-gupkg-manager update --all --yes       :: no questions (for scripts)
+gupkg-manager update --all --check-only   :: which packages have a newer version? changes nothing
+gupkg-manager update --all                :: say what will happen, ask once, then ask each vendor, download, verify and switch
+gupkg-manager update --all --yes          :: no questions (for scripts)
 ```
 
 A failing package never stops the others; each package's outcome is reported and the
 exit status is the worst one. Re-running after fixing a failure picks up what is left.
-For a handful of packages, name them: `gupkg check-updates a b c` then `gupkg update a b c`.
+For a handful of packages, name them: `gupkg update a b c`. The registries are synchronised
+once per run; offline, the last synchronised copy is used, with a warning.
 
 ## Update unattended every night
 
-Run both commands in Task Scheduler as the account whose packages they manage; a task that runs as a
-normal user manages that user's root:
+Run the commands in Task Scheduler as the account whose packages they manage; a task that runs as a
+normal user manages that user's root. The first prepares new versions every night and switches
+nothing; the second switches once a week (it asks the vendors again and switches to the newest
+version, whether it was prepared or not):
 
 ```bat
-schtasks /Create /TN "gupkg check" /SC DAILY /ST 03:00 ^
-  /TR "C:\bin\gupkg-manager.exe check-updates --all --json"
+schtasks /Create /TN "gupkg prepare" /SC DAILY /ST 03:00 ^
+  /TR "C:\bin\gupkg-manager.exe update --all --download-only --yes --json"
 schtasks /Create /TN "gupkg update" /SC WEEKLY /D SUN /ST 04:00 ^
   /TR "C:\bin\gupkg-manager.exe update --all --yes --json"
 ```
 
+`C:\bin` holds the system root's shims; for a user root use its own `bin` (`%APPDATA%\bin` by default).
+
 For **system** packages (`C:\opt`) create the task with "Run with highest privileges": it then
 works in system mode on the system root, and needs the gupkg installed in `C:\opt` (an elevated
 run refuses any other gupkg tree). gupkg never asks for administrator rights itself.
-gupkg never updates anything on its own; only a task you create does. A package whose
-download has no checksum is refused in a schedule (`ask` behaves as `refuse`); see
+gupkg never updates anything on its own; only a task you create does. A download that nothing
+vouches for is installed and recorded as unverified under the default `checksum.missing = "install"`;
+under `ask` it is skipped in a schedule (`ask` behaves as `refuse`); see
 [the checksum policy](operations.md#checksum-policy).
 
 ## Prepare now, switch during a maintenance window
 
 ```bat
-gupkg-manager check-updates --all     :: now: download and verify; nothing changes yet
-gupkg-manager update --all --yes      :: later: activate what is prepared
+gupkg-manager update --all --download-only --yes   :: now: download and verify; nothing changes yet
+gupkg-manager update --all --yes                   :: later: switch to the newest version (prepared ones are used)
 ```
 
 ## Alert on problems from a script or CI job
 
 ```bat
-gupkg check || echo gupkg found problems
+gupkg verify || echo gupkg found problems
 gupkg list --outdated --json > outdated.json
 ```
 
@@ -142,7 +150,7 @@ versions are kept until `gupkg cleanup`. The version you switch away from stays 
 ```bat
 gupkg install <name>                  :: re-create shortcuts, PATH, shims without downloading
 gupkg install <name> --refresh        :: also rebuild the program files
-gupkg check --fix                     :: repair what check reported
+gupkg verify --fix                    :: repair what verify reported
 gupkg self repair                     :: gupkg's own launch metadata
 ```
 
@@ -170,7 +178,8 @@ gupkg pkg adopt --no-install           :: only write pkg.toml; look at it, then 
 gupkg pkg adopt --force                :: replace an old-format pkg.toml (kept as pkg.toml.old)
 ```
 
-The shortcuts go into the root's Start Menu folder, `integration.start_menu` (default `...\Start Menu\opt`). Give the games root
+The written `pkg.toml` lists every key of the format: what adopt found is active, everything else is commented out with an
+explanation and an example, so adding a shim or a `PATH` entry means removing the leading `#` of its lines. The shortcuts go into the root's Start Menu folder, `integration.start_menu` (default `...\Start Menu\opt`). Give the games root
 its own once, `gupkg --root C:\Games settings set integration.start_menu "%APPDATA%\Microsoft\Windows\Start Menu\Games"`. A
 folder before each name is `adopt.shortcut_prefix` (empty by default) or `--prefix` for one call.
 
@@ -181,10 +190,11 @@ the same program with the same arguments make one shortcut (the first found); th
 be writable by your account, because
 gupkg keeps its state in `<root>\.gupkg`.
 
-## Pin a hash after a skipped install
+## Pin a hash after an unverified install
 
 ```bat
-gupkg install tool --skip-checksum     :: the download had no checksum; https only
+gupkg install tool                     :: nothing vouched for the download: installed, recorded as unverified
+gupkg install tool --skip-checksum     :: the same under checksum.missing = "refuse", this call only; https only
 gupkg pkg pin tool                     :: shows URL, final URL, size and date, then writes the hash into pkg.toml
 ```
 

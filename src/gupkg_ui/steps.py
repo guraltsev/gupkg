@@ -1,24 +1,21 @@
-"""Turn the targets of an operation into the ``gupkg`` calls that run it: one call, or one per distinct ``--skip-checksum`` argument.
+"""Turn the targets of an operation into the ``gupkg`` call that runs it.
 
-A run has one scope, so the CLI never has to guess a mode and a batch is **one** call of the CLI that carries every target. The only reason to
-make a second call is the checksum policy: ``--skip-checksum`` is a flag of the call, so targets that need a different one are not put together.
+A run has one scope, so the CLI never has to guess a mode and a batch is **one** call of the CLI that carries every target. A package re-run
+with an approved ``--skip-checksum`` is a second operation of its own (``gupkg_ui.flows.approval_follow_up``), not a second step here.
 
 Usage and API
 -------------
-``make_steps(command, subjects, settings=..., options=..., skips=...)`` returns the ``Step`` list. ``subject_of(row)`` turns an inventory row into
+``make_steps(command, subjects, settings=..., options=..., trailing=...)`` returns the ``Step`` list. ``subject_of(row)`` turns an inventory row into
 the thing an operation acts on, and ``safe_subjects(command, subjects)`` splits off the targets the launcher cannot be given.
 
 Implementation Approach
 -----------------------
-Targets are package names. ``--skip-checksum`` only ever covers a missing hash (a declared hash is always verified, with or without it), and a
-target that needed a skip was approved while the others were not run without one. So targets that need no skip join the one call that carries it,
-which keeps a batch at one call; only a second, different skip reason would need a call of its own. The events folder of a call is the
-``.gupkg\\logs`` of its first target's root.
+Targets are package names. The events folder of a call is the ``.gupkg\\logs`` of its first target's root.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,10 +23,6 @@ from .client import ClientError, refuse_unsafe, targets_after_options
 from .plans import PackageRow
 from .session import EXIT_USAGE, Step, synthetic_entry
 from .settings import UiSettings
-
-# What a call is called in the output, where the CLI word reads badly.
-LABELS = {"check-updates": "check for updates"}
-
 
 @dataclass(frozen=True)
 class Subject:
@@ -128,47 +121,29 @@ def make_steps(
     *,
     settings: UiSettings,
     options: Sequence[str] = (),
-    skips: Mapping[str, tuple[str, ...]] | None = None,
     trailing: Sequence[str] = (),
 ) -> list[Step]:
-    """Group *subjects* into calls of *command*: one call, or one per distinct ``--skip-checksum`` argument.
+    """Return the one call of *command* that carries every subject, or no call for no subjects.
 
     Parameters
     ----------
     command : str
-        The CLI command word (``update``, ``install``, ``uninstall``, ``check-updates``, ``check``, ``cleanup`` ...).
+        The CLI command word (``update``, ``install``, ``uninstall``, ``verify``, ``cleanup`` ...).
     subjects : sequence of Subject
         What to act on, in order.
     settings : UiSettings
         Where the root is (for the events folder).
     options : sequence of str
-        Options of every call (``--yes``, ``--keep``, ``--no-download`` ...); targets are added after ``--``.
-    skips : mapping, optional
-        Per target, the extra ``--skip-checksum=<reason>`` arguments the policy decided.
+        Options of the call (``--yes``, ``--download-only``, ``--skip-checksum=user-approved`` ...); targets are added after ``--``.
     trailing : sequence of str
         Arguments that follow the targets after ``--`` (the version of ``switch``).
 
     Returns
     -------
     list of Step
-        The calls to make, in order; empty for no subjects.
+        The call to make; empty for no subjects. Its events folder is that of the first target.
     """
-    # Group subjects by the skip arguments the policy decided for them.
-    groups: dict[tuple[str, ...], list[Subject]] = {}
-    for subject in subjects:
-        groups.setdefault(tuple((skips or {}).get(subject.target, ())), []).append(subject)
-
-    # Targets that need no skip join the one call that carries it.
-    needing = [key for key in groups if key]
-    if len(needing) == 1 and () in groups:
-        groups[needing[0]] = [*groups.pop(()), *groups[needing[0]]]
-
-    # One step per group; its events folder is that of the group's first target.
-    steps: list[Step] = []
-    for extra, members in groups.items():
-        targets = tuple(item.target for item in members)
-        steps.append(Step(
-            LABELS.get(command, command) + (f" ({' '.join(extra)})" if extra else ""), targets_after_options(command, [*options, *extra], [*targets, *trailing]), targets,
-            events_dir_for(members[0], settings),
-        ))
-    return steps
+    if not subjects:
+        return []
+    targets = tuple(item.target for item in subjects)
+    return [Step(command, targets_after_options(command, options, [*targets, *trailing]), targets, events_dir_for(subjects[0], settings))]

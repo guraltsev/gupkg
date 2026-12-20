@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "command": "update",
   "ok": true,
   "exit_code": 0,
@@ -14,11 +14,16 @@
       "mode": "user",
       "exit_code": 0,
       "receipt": "@ROOT@\\home\\opt\\alpha\\2.0.0\\App.info",
-      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261029T142430Z-update.log",
+      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261217T211955Z-update.log",
       "warnings": [],
       "details": {
         "origin": "local",
-        "populated": false
+        "populated": false,
+        "look": {
+          "found": "2.0.0",
+          "reason": "no recipe: only local versions are considered",
+          "recipe": "no recipe: only local versions are considered"
+        }
       }
     },
     {
@@ -31,11 +36,16 @@
       "mode": "user",
       "exit_code": 0,
       "receipt": "@ROOT@\\home\\opt\\beta\\2.0.0\\App.info",
-      "log": "@ROOT@\\home\\opt\\beta\\.gupkg\\logs\\20261029T142430Z-update.log",
+      "log": "@ROOT@\\home\\opt\\beta\\.gupkg\\logs\\20261217T211955Z-update.log",
       "warnings": [],
       "details": {
         "origin": "local",
-        "populated": false
+        "populated": false,
+        "look": {
+          "found": "2.0.0",
+          "reason": "no recipe: only local versions are considered",
+          "recipe": "no recipe: only local versions are considered"
+        }
       }
     }
   ],
