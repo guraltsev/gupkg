@@ -624,7 +624,7 @@ def test_a_registry_that_was_never_downloaded_is_announced_in_the_hint_line_and_
 def test_the_s_key_synchronises_the_registry_with_one_cli_call_and_no_package(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
     """In the manager, ``s`` runs ``gupkg registry sync`` once with the machine options, names no package, and returns to the browser."""
     doc = result("registry sync", [])
-    recorded_fake.respond("registry", doc=doc, events={"dir": str(tmp_path / "home" / "opt" / ".gupkg" / "logs"), "result": doc, "packages": []})
+    recorded_fake.respond("registry", doc=doc, events={"dir": str(tmp_path / "roots" / "user" / ".gupkg" / "logs"), "result": doc, "packages": []})
 
     async def scenario(app, pilot) -> None:
         """Press ``s`` in the browser, wait for the run to finish and leave the run view."""
@@ -639,6 +639,28 @@ def test_the_s_key_synchronises_the_registry_with_one_cli_call_and_no_package(tm
 
     (call,) = [item for item in recorded_fake.calls() if item["key"] == "registry" and "sync" in item["argv"]]
     assert call["targets"] == [] and "--no-input" in call["options"] and "--json" in call["options"] and "--events-file" in call["options"]
+
+
+def test_a_finished_registry_sync_does_not_say_nothing_to_do(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """A sync returns no package results; its status line says it finished, never ``nothing to do`` for a call that ran."""
+    doc = result("registry sync", [])
+    # The manager writes the events of a sync into the logs of the run's root (the user root of ``make_env``).
+    recorded_fake.respond("registry", doc=doc, events={"dir": str(tmp_path / "roots" / "user" / ".gupkg" / "logs"), "result": doc, "packages": []})
+    seen: dict[str, str] = {}
+
+    async def scenario(app, pilot) -> None:
+        """Press ``s`` and read the status line once the run has finished."""
+        await open_browser(app, pilot)
+        await pilot.press("s")
+        await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run")
+        await pilot.pause()
+        seen["status"] = screen_text(app)[-1]
+
+    # Act: synchronise the registry from the manager.
+    run_app(tmp_path, recorded_fake, scenario)
+
+    # Assert: the status line reports the finished run without claiming that nothing was done.
+    assert "Finished" in seen["status"] and "nothing to do" not in seen["status"]
 
 
 def test_every_operation_is_one_cli_call_with_the_machine_options(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
