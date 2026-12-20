@@ -99,6 +99,7 @@ row.
 
 | Version | Commit | Date | SHA-256 | Notes |
 |---|---|---|---|---|
+| 1.1.19 | `016218cbdf6e2a364e8e1341ec1515570b0463e3` | 2026-12-19 | eacfef8c4c3e2cf8357bcc1d8a0395a56e0ffa3bfc331647c9fe928bad634970 | verify --fix rewrites launchers of an older gupkg; no stray folders for packages that are not installed; sync status line |
 | 1.1.18 | `ebc2c68041621e3317a8a32f77b044998240cde9` | 2026-12-19 | 11ae479b4abae449009dcb62581d3c88fdef0002768887dd2f7b07b31d61c9d2 | Updates straight from the vendor, one update command (--check-only, --download-only), verify, gupkg-manager command line, settings schema 5 |
 | 1.1.17 | `0ea2c0dec1a06bebbbc3b8cbbfb7735775c852f1` | 2026-11-11 | c46ec706001fbd4b0509bcda29aaa02ec44b658ea9a2e4fc9dd6507b17b1cd08 | gupkg 1.1.17 |
 | 1.1.16 | `f1493dfaf4e69c40acc2efcd21efdf19260e3467` | 2026-11-07 | 8ef9172a50999070e455a487dd7bf1b9afcd791bcdc3f41f6e03d0aeadb98f0a | Shims: search_path finds a bare target on PATH; prefer_targets (e.g. $App\.venv) before the target; .bat/.cmd targets get their arguments |
