@@ -4,8 +4,9 @@
 on named packages or on ``--all``:
 
 - ``status [--json]``: one line per package (installed version, newest version known here, status, registry entry); it never contacts a vendor;
-- ``update <names>|--all [--check-only|--download-only]``: ask each package's vendor, download and verify the new version and switch to it;
-  ``--check-only`` reports and changes nothing, ``--download-only`` prepares and switches nothing;
+- ``update <names>|--all [--check-only|--download-only] [--refresh-recipe]``: ask each package's vendor, download and verify the new version and
+  switch to it; ``--check-only`` reports and changes nothing, ``--download-only`` prepares and switches nothing, ``--refresh-recipe`` first
+  replaces each package's own update recipe with its registry's;
 - ``verify <names>|--all [--fix]``, ``repair <names>|--all``, ``install <names>``, ``uninstall <names> [--purge]``;
 - ``sync``: refresh the registry's recipes.
 
@@ -169,7 +170,8 @@ async def _command(args: argparse.Namespace, environment: UiEnvironment, stdin: 
         confirm = None if args.yes else (console_confirm(stdin, stream) if can_ask else _no_answer(stream))
         ask = console_ask_checksum(stdin, stream) if can_ask else None
         interaction = Interaction(confirm=confirm, ask_checksum=ask, interactive=ask is not None)
-        outcome = await update_all(environment, chosen, session=session, sink=sink, interaction=interaction, mode=mode)
+        outcome = await update_all(environment, chosen, session=session, sink=sink, interaction=interaction, mode=mode,
+                                   refresh_recipe=args.refresh_recipe)
     else:
         outcome = await _confirmed_command(args, environment, chosen, session, stdin, stream, can_ask)
 
@@ -348,10 +350,15 @@ def _parser() -> argparse.ArgumentParser:
             variant = leaf.add_mutually_exclusive_group()
             variant.add_argument("--check-only", action="store_true", help="only report which packages have a newer version; change nothing")
             variant.add_argument("--download-only", action="store_true", help="download and prepare the new versions; switch nothing")
+            leaf.add_argument(
+                "--refresh-recipe", action="store_true",
+                help="replace each package's own update recipe (_check_updates) with its registry's; the old one is saved in the package's .gupkg\\recipes",
+            )
         if name == "verify":
             leaf.add_argument("--fix", action="store_true", help="repair what is wrong (asked first)")
         if name == "uninstall":
             leaf.add_argument("--purge", action="store_true", help="also delete the package folders, every version and their data")
     # Defaults for options that only some commands define, so every command can read them.
-    parser.set_defaults(names=[], all=False, json=False, yes=False, fix=False, purge=False, check_only=False, download_only=False)
+    parser.set_defaults(names=[], all=False, json=False, yes=False, fix=False, purge=False, check_only=False, download_only=False,
+                        refresh_recipe=False)
     return parser

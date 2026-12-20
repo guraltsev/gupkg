@@ -1903,7 +1903,9 @@ persisted paths.
 (into a root with no `gupkg-location` file it carries the package's own bundled `gupkg\` folder from the
 active version, like a `check-updates` directory),
 and its tracker when the package follows the registry and has none or an unedited older one (the hash
-and the revision recorded in the install record's `[link]` say whether the local copy was edited). A
+and the revision recorded in the install record's `[link]` say whether the local copy was edited; every copy records
+them, the one an `update` makes too). A kept copy that differs from the registry's is warned about, and
+`update --refresh-recipe` replaces it, saving the old one in `<package>\.gupkg\recipes\`. A
 distribution folder is copied by `copy_distribution` (with bounds on entries, bytes, depth and the
 size of `pkg.toml`), the copy's `pkg.toml` must equal the one that was planned, and an existing
 directory that differs from the source is never overwritten: the install is refused and says so.

@@ -249,11 +249,14 @@ class TrackerSync:
         Why that action was chosen.
     registry_tracker : RegistryTracker | None
         The registry's tracker the action refers to, if any.
+    replaces_own : bool
+        A ``refresh`` that replaces a recipe gupkg would keep (``update --refresh-recipe``): the old one is saved, not deleted.
     """
 
     action: str
     reason: str
     registry_tracker: RegistryTracker | None = None
+    replaces_own: bool = False
 
 
 @dataclass(frozen=True)

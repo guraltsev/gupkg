@@ -174,6 +174,8 @@ class Request:
     overwrite : tuple of str
         ``--overwrite=KINDS`` of ``install``, ``update``, ``switch`` and repairs: the kinds of unowned file that may be replaced
         (``OVERWRITE_KINDS``).
+    refresh_recipe : bool
+        ``update --refresh-recipe``: replace the package's own update recipe with the followed registry's, keeping the old one.
     """
 
     operation: str
@@ -191,6 +193,7 @@ class Request:
     link_to: str | None = None
     unlink: bool = False
     overwrite: tuple[str, ...] = ()
+    refresh_recipe: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an operation the engine does not know and a negative or non-integer ``keep``.

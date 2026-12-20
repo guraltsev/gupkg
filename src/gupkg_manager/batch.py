@@ -121,6 +121,7 @@ def named(rows: Sequence[PackageRow], names: Sequence[str]) -> list[PackageRow]:
 
 async def update_all(
     env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession, sink: Sink, interaction: Interaction, mode: str = "switch",
+    refresh_recipe: bool = False,
 ) -> BatchOutcome:
     """Confirm once and run the update of *rows*, ending with a cleanup when ``[cleanup] auto`` is on and something was switched.
 
@@ -138,13 +139,15 @@ async def update_all(
         How the batch is confirmed and missing checksums are asked about.
     mode : str
         ``switch``, ``download-only`` or ``check-only`` (see ``gupkg_ui.flows.run_update``).
+    refresh_recipe : bool
+        Replace each package's own update recipe with its registry's (``--refresh-recipe``).
 
     Returns
     -------
     BatchOutcome
         The exit code and the per-package results.
     """
-    return await run_update(env, rows, session=session, sink=sink, interaction=interaction, mode=mode)
+    return await run_update(env, rows, session=session, sink=sink, interaction=interaction, mode=mode, refresh_recipe=refresh_recipe)
 
 
 async def repair_all(env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession) -> BatchOutcome:

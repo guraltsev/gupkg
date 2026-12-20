@@ -584,9 +584,11 @@ def sync_registry_tracker(engine: Engine, view: PackageView, package_path: Path,
         shutil.copytree(sync.registry_tracker.path, staged, symlinks=True)
         _refuse_links(staged)
 
-        # Move the old tracker aside, put the new one in place, and restore the old one if that fails.
-        old = work / "old"
+        # Move the old tracker aside, put the new one in place, and restore the old one if that fails. A recipe that gupkg
+        # would keep (the package's own) is saved in the package's .gupkg folder, never deleted.
+        old = _saved_recipe_folder(engine, package_path) if sync.replaces_own else work / "old"
         if os.path.lexists(destination):
+            old.parent.mkdir(parents=True, exist_ok=True)
             os.replace(destination, old)
         try:
             os.replace(staged, destination)
@@ -599,8 +601,45 @@ def sync_registry_tracker(engine: Engine, view: PackageView, package_path: Path,
         remove_tree(work)
 
     # Report the sync and return the hash that the install record keeps for the tracker.
-    emit(Step(f"{'Refreshed' if sync.action == 'refresh' else 'Copied'} the registry's tracker into the package", "add"))
+    if sync.replaces_own:
+        emit(Step(f"replaced the package's update recipe with the one of registry {view.registry.registry}", "add"))
+        if old.exists():
+            emit(Step(f"the old recipe is saved in {old}", "info"))
+    else:
+        emit(Step(f"{'refreshed' if sync.action == 'refresh' else 'copied'} the registry's update recipe into the package", "add"))
     return tree_hash(destination)
+
+
+def _saved_recipe_folder(engine: Engine, package_path: Path) -> Path:
+    """Return a new folder name below ``<package>\\.gupkg\\recipes`` for a replaced update recipe, named by the time."""
+    base = package_path / DATA_DIR_NAME / "recipes" / f"{engine.now().strftime('%Y%m%dT%H%M%SZ')}-_check_updates"
+    folder, number = base, 1
+    while os.path.lexists(folder):
+        number += 1
+        folder = base.with_name(f"{base.name}-{number}")
+    return folder
+
+
+def record_registry_tracker(view: PackageView, package_path: Path, digest: str) -> None:
+    """Record in the install record the hash of the registry's recipe just copied into an installed package.
+
+    The hash is what later tells an unedited copy (refreshed when the registry's changes) from one the person edited (kept).
+    A package with no install record is not installed; its install records the hash.
+
+    Parameters
+    ----------
+    view : PackageView
+        The package, as described before the copy.
+    package_path : Path
+        The package root.
+    digest : str
+        The content hash of the copied recipe (``sync_registry_tracker``).
+    """
+    if view.record is None:
+        return
+    link = view.record.link or Link()
+    revision = view.registry.revision if view.registry is not None else link.revision
+    write_install_record(package_path, replace(view.record, link=replace(link, revision=revision, tracker_sha256=digest)))
 
 
 def _refuse_links(folder: Path) -> None:

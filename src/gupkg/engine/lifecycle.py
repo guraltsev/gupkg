@@ -151,7 +151,7 @@ def install(
 
 def update(
     engine: Engine, selectors: Sequence[str], *, skip: str | None = None, check_only: bool = False,
-    download_only: bool = False, overwrite: Sequence[str] = (),
+    download_only: bool = False, overwrite: Sequence[str] = (), refresh_recipe: bool = False,
 ) -> BatchResult:
     """Ask each package's vendor for its newest version, download and verify it, and switch to it (issue 038 §3.1).
 
@@ -171,6 +171,8 @@ def update(
         Write and prepare the newer version without switching to it.
     overwrite : sequence of str
         The kinds of unowned file that may be replaced (``--overwrite=KINDS``).
+    refresh_recipe : bool
+        Replace each package's own update recipe with the followed registry's, keeping the old one.
 
     Returns
     -------
@@ -178,7 +180,8 @@ def update(
         One ``PackageResult`` per target, in order.
     """
     return run_batch(engine, [
-        Request("update", item, skip=skip, check_only=check_only, download_only=download_only, overwrite=tuple(overwrite))
+        Request("update", item, skip=skip, check_only=check_only, download_only=download_only, overwrite=tuple(overwrite),
+                refresh_recipe=refresh_recipe)
         for item in selectors
     ])
 

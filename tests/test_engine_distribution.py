@@ -335,9 +335,9 @@ def test_the_registrys_tracker_is_refreshed_when_it_changed_and_kept_when_the_lo
     assert local.read_text(encoding="utf-8").endswith("# my edit\n")
 
 
-def test_an_invalid_recipe_names_its_file_and_moving_it_out_brings_the_registrys_recipe_back(world: World) -> None:
-    """A copied recipe with no recorded hash that this gupkg rejects fails with its file named and a hint that guesses no
-    cause; moving the folder out, as the hint says, makes the next update copy the registry's recipe again."""
+def test_an_invalid_recipe_names_its_file_and_refreshing_it_brings_the_registrys_recipe_back(world: World) -> None:
+    """A copied recipe with no recorded hash that this gupkg rejects fails with its file named and a hint that offers both
+    ways out; ``--refresh-recipe`` puts the registry's recipe in its place and saves the old one in the package's .gupkg."""
     # Arrange: a package that follows a registry recipe, whose local copy has no recorded hash and is invalid now.
     recipe = world.tracker("tool", root=world.base / "scratch").joinpath("pkg.toml").read_text(encoding="utf-8")
     world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}, "tracker": recipe, "tables": SHIM}}, revision="a" * 40)
@@ -347,18 +347,41 @@ def test_an_invalid_recipe_names_its_file_and_moving_it_out_brings_the_registrys
     record.write_text("".join(line for line in record.read_text(encoding="utf-8").splitlines(keepends=True)
                               if not line.startswith("tracker_sha256")), encoding="utf-8")
     local = package / "_check_updates" / "pkg.toml"
-    local.write_text(recipe.replace("format = 2", 'format = 2\nmodes = ["system", "user", "portable"]', 1), encoding="utf-8")
+    invalid = recipe.replace("format = 2", 'format = 2\nmodes = ["system", "user", "portable"]', 1)
+    local.write_text(invalid, encoding="utf-8")
 
     # Act: update, then do what the hint says.
     failed = world.one("update", "tool")
-    shutil.move(str(package / "_check_updates"), str(world.base / "moved-recipe"))
-    world.one("update", "tool")
+    world.one("update", "tool", refresh_recipe=True)
 
-    # Assert: the error names the file, the hint offers both ways out, and the registry's recipe is back.
+    # Assert: the error names the file, the hint offers both ways out, the registry's recipe is back and the old one is saved.
     message, hint = failed.error["message"], failed.error.get("hint") or ""
     assert not failed.ok and f"{local} is not valid for gupkg" in message and "modes:" in message
-    assert f'gupkg pkg check "{package / "_check_updates"}"' in hint and "if you did not write or edit it, move the folder" in hint
+    assert f'gupkg pkg check "{package / "_check_updates"}"' in hint and "`gupkg update tool --refresh-recipe`" in hint
     assert local.read_text(encoding="utf-8") == recipe
+    saved = list((package / ".gupkg" / "recipes").glob("*/pkg.toml"))
+    assert len(saved) == 1 and saved[0].read_text(encoding="utf-8") == invalid
+
+
+def test_a_recipe_an_update_copies_in_is_refreshed_when_the_registrys_changes(world: World) -> None:
+    """An installed package that gets its recipe from an update (not from its install) records the recipe's hash, so the
+    registry's next recipe replaces the unedited copy."""
+    # Arrange: a package installed before its registry entry had a recipe; then the registry publishes one.
+    recipe = world.tracker("tool", root=world.base / "scratch").joinpath("pkg.toml").read_text(encoding="utf-8")
+    world.publish("tool", "1.0.0", tables=SHIM)
+    assert world.one("install", "tool").ok
+    world.announce("tool", "1.0.0")
+    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}, "tracker": recipe, "tables": SHIM}}, revision="a" * 40)
+    assert world.one("update", "tool").ok
+
+    # Act: the registry changes the recipe, and the package is updated again.
+    second = recipe + "# second\n"
+    world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}, "tracker": second, "tables": SHIM}}, revision="b" * 40)
+    assert world.one("update", "tool").ok
+
+    # Assert: the copy follows the registry, and the record names the new recipe's revision.
+    assert (world.user / "tool" / "_check_updates" / "pkg.toml").read_text(encoding="utf-8") == second
+    assert read_install_record(world.user / "tool").record.link.revision == "b" * 40
 
 
 @pytest.mark.parametrize("location", [False, True], ids=["bundled-install", "root-with-a-gupkg-location"])

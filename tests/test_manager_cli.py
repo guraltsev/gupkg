@@ -321,3 +321,15 @@ def test_the_browser_needs_a_terminal(fake: FakeGupkg, tmp_path: Path) -> None:
     code, _, err = manager(tmp_path, fake)
 
     assert code == 2 and "needs a terminal" in err and "update --all --yes" in err
+
+
+def test_update_relays_refresh_recipe_to_the_one_call(fake: FakeGupkg, tmp_path: Path) -> None:
+    """``update --all --refresh-recipe --yes`` makes one ``gupkg update`` call that carries ``--refresh-recipe``; without it, the call does not."""
+    inventory(fake, tmp_path, ("a", "installed"))
+    schedule_run(fake, tmp_path, ["a"])
+    schedule_run(fake, tmp_path, ["a"])
+
+    manager(tmp_path, fake, "update", "--all", "--yes", "--refresh-recipe")
+    manager(tmp_path, fake, "update", "--all", "--yes")
+
+    assert [("--refresh-recipe" in call["options"], call["targets"]) for call in fake.calls()] == [(True, ["a"]), (False, ["a"])]

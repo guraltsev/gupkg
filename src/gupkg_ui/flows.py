@@ -50,7 +50,7 @@ APPROVED = f"{SKIP_FLAG}={SKIP_REASON_OF[USER_APPROVED]}"
 
 async def run_update(
     env: UiEnvironment, rows: Sequence[PackageRow], *, session: BatchSession, sink: Sink, interaction: Interaction, mode: str = "switch",
-    auto_cleanup: bool | None = None,
+    auto_cleanup: bool | None = None, refresh_recipe: bool = False,
 ) -> BatchOutcome:
     """Confirm an update of *rows* once, in plain words, and run it in one call.
 
@@ -71,6 +71,8 @@ async def run_update(
         nothing, so nothing is asked).
     auto_cleanup : bool, optional
         Whether a ``switch`` ends with a cleanup; the ``[cleanup] auto`` setting by default.
+    refresh_recipe : bool, optional
+        Pass ``--refresh-recipe``: each package's own update recipe is replaced with its registry's (the old one is saved).
 
     Returns
     -------
@@ -99,7 +101,7 @@ async def run_update(
             return await session.run([], extra_entries=[*unsafe, *declined])
 
     # Run: one call for every target; the confirmation answers the CLI's own question (--yes).
-    options = ["--yes", *UPDATE_MODES[mode]]
+    options = ["--yes", *UPDATE_MODES[mode], *(["--refresh-recipe"] if refresh_recipe else [])]
     steps = make_steps("update", subjects, settings=env.settings, options=options)
     retry = approval_follow_up(env, subjects, interaction, options) if mode != "check-only" else None
     cleanup = env.settings.cleanup_auto if auto_cleanup is None else auto_cleanup

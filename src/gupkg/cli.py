@@ -502,6 +502,7 @@ def _requests(args: argparse.Namespace, command: str) -> Callable[[str], Request
     if command == "update":
         return lambda target: Request(
             "update", target, overwrite=args.overwrite, check_only=args.check_only, download_only=args.download_only,
+            refresh_recipe=getattr(args, "refresh_recipe", False),
         )
     if command == "switch":
         return lambda target: Request("switch", target, version=args.version, overwrite=args.overwrite)
@@ -1445,6 +1446,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub.add_argument("targets", nargs="+", metavar="TARGET")
     _update_options(sub)
+    sub.add_argument(
+        "--refresh-recipe", action="store_true",
+        help="replace the package's own update recipe (_check_updates) with the followed registry's; "
+             "the old one is saved in the package's .gupkg\\recipes folder",
+    )
     _version_questions(sub)
     _overwrite_option(sub)
     _options(sub, mutating=True, plan=True, skip=True, events=True)

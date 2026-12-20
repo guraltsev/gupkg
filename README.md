@@ -210,7 +210,7 @@ no `--all` and no interactive screen: `gupkg-manager` is the program for batches
 
 ```text
 gupkg install  <target>... [--skip-checksum] [--refresh] [--yes] [--allow-downgrade] [--allow-other-broken-versions]
-gupkg update   <target>... [--check-only | --download-only] [--skip-checksum] [--yes] [--allow-downgrade] [--allow-other-broken-versions]
+gupkg update   <target>... [--check-only | --download-only] [--refresh-recipe] [--skip-checksum] [--yes] [--allow-downgrade] [--allow-other-broken-versions]
                                                         ask the vendor, download and verify the new version, switch to it
 gupkg switch   <target> <version>                       activate another local version (rollback)
 gupkg uninstall <target>... [--purge] [--yes]           remove the integration; --purge also deletes the package folder and its data
@@ -233,7 +233,11 @@ gupkg tui <target> | gupkg manager ...     start gupkg-tui, gupkg-manager of thi
 
 1. **Recipe.** The registries are synchronised once per run (offline, the last synchronised copy is used, with a warning).
    The recipe is the registry entry's tracker, or the package's own `_check_updates` folder when no registry has one or it
-   was edited locally. The result says which (`recipe from main/firefox`).
+   was edited locally. The result says which (`recipe from main/firefox`). The registry's recipe is copied into the
+   package, and the install record keeps its hash: while the copy is unedited it follows the registry's changes. A copy
+   that was edited, or that gupkg did not record (an older gupkg did not), is kept; when it differs from the registry's,
+   the run warns and names `gupkg update NAME --refresh-recipe`, which replaces it with the registry's and saves the old
+   one in `<root>\<name>\.gupkg\recipes\`. `gupkg-manager update --all --refresh-recipe` does it for every package.
 2. **Ask the vendor.** The tracker runs and its version is compared with the installed one and the local version directories.
 3. **Pick** the newest of the vendor's version and any newer local version that is already prepared (one left by
    `--download-only`, or a version directory you added by hand).
@@ -334,7 +338,7 @@ prompt that switches scope, and the programs never ask for administrator rights.
 gupkg-tui PATH|NAME                        the package view of one package (versions, link, data folder, receipt, log)
 gupkg-manager [tui]                        the browser over every package
 gupkg-manager status [--json]                                  one line per package, from what is known here; asks no vendor
-gupkg-manager update  <names>|--all [--check-only|--download-only] [--yes] [--json]
+gupkg-manager update  <names>|--all [--check-only|--download-only] [--refresh-recipe] [--yes] [--json]
 gupkg-manager verify  <names>|--all [--fix] [--yes] [--json]
 gupkg-manager repair  <names>|--all [--yes] [--json]
 gupkg-manager install <names> [--yes] [--json]                  from the registry
@@ -428,7 +432,8 @@ crystaldiskinfo
   Track     ✗  failed
   ERROR: the update recipe C:\opt\crystaldiskinfo\_check_updates\pkg.toml is not valid for gupkg 1.2.0:
       modes: a package is portable or not; publish a separate "<name>-portable" package
-    hint: fix C:\opt\crystaldiskinfo\_check_updates\pkg.toml; `gupkg pkg check ...` lists its problems
+    hint: fix C:\opt\crystaldiskinfo\_check_updates\pkg.toml (`gupkg pkg check ...` lists its problems); or replace it
+          with the recipe of registry main: `gupkg update crystaldiskinfo --refresh-recipe` (the old one is saved)
   ✗  crystaldiskinfo failed
 ffmpeg
   Track     +  new version 9.2 at the vendor (newest here: 9.1)

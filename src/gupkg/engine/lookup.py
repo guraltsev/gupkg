@@ -43,7 +43,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from ..catalog.catalog import Catalog, CheckPlan, NotInstalled, NoVersionKnown
+from ..catalog.catalog import Catalog, CheckPlan, NotInstalled, NoVersionKnown, TrackerSync
 from ..catalog.local import DATA_DIR_NAME, is_reparse_point
 from ..launchers import LAUNCHERS, write_launchers
 from ..model.checksum import ChecksumError, KnownHash
@@ -73,7 +73,7 @@ from .appbuild import populate_version, registry_known_hash, with_known_hash
 from .context import Engine, require_trusted_tools, require_work_folder, tracker_tools
 from .effects import LOCATION_FILE, EffectError, desired_effects, effect_context
 from .errors import describe
-from .executor import carry_forward, copy_registry_version, emit_skipped, sync_registry_tracker
+from .executor import carry_forward, copy_registry_version, emit_skipped, record_registry_tracker, sync_registry_tracker
 from .planner import NameConflict, PlanError, check_names, name_owners, plan_look
 from .portable import scratch_name
 from .receipts import update_receipt
@@ -109,7 +109,7 @@ def plan_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
         If the target has no package root.
     """
     view = _local_view(request, resolved)
-    checking = catalog.check_updates_plan(view)
+    checking = _checking(catalog, view, request)
     unfinished = catalog.unfinished_version(view)
     return plan_look(
         request, view, resolved.scope, tracker_action=checking.tracker.action, recipe=_recipe(view, checking),
@@ -154,7 +154,7 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
     context = resolved.scope
     view = _local_view(request, resolved)
     package_path = view.local.path
-    checking = catalog.check_updates_plan(view)
+    checking = _checking(catalog, view, request)
     unfinished = catalog.unfinished_version(view)
     recipe = _recipe(view, checking)
 
@@ -171,7 +171,13 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
     notes: tuple[str, ...] = ()
     with phase("Resolve"):
         if checking.action == "run" and checking.tracker.action in ("copy", "refresh"):
-            sync_registry_tracker(engine, view, package_path, checking.tracker)
+            digest = sync_registry_tracker(engine, view, package_path, checking.tracker)
+            if digest is not None:
+                record_registry_tracker(view, package_path, digest)
+        stale = _stale_recipe(view, checking)
+        if stale is not None:
+            notes = (stale,)
+            emit(Warning(stale))
     if checking.action == "run":
         with phase("Track"):
             tracker_manifest, tracker_dir = _tracker(view, checking.tracker, package_path, engine.version)
@@ -185,13 +191,13 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
                     raise
                 warning = (f"the vendor could not be asked ({describe(error)[1]['message']}); registry {view.registry.registry} "
                            f"pins {fallback.name}, which is newer than the local versions, so that version is used")
-                notes = (warning,)
+                notes = (*notes, warning)
                 emit(Warning(warning))
 
             # What the tracker waived (an optional checksum source that held nothing) was shown by the tracker; it is returned
             # and kept in the receipt. A newer version is said here, where it was found.
             if result is not None:
-                notes = tuple(result.notes)
+                notes = (*notes, *result.notes)
                 comparison = catalog.compare(view, result)
                 if comparison.newer:
                     emit(Step(f"new version {result.version} at the vendor (newest here: {comparison.newest_known or 'none'})", "add"))
@@ -392,6 +398,37 @@ def _local_view(request, resolved: ResolvedTarget) -> PackageView:
     return view
 
 
+def _checking(catalog: Catalog, view: PackageView, request) -> CheckPlan:
+    """Return what the look does with the recipe: the catalog's decision, or a replacement asked for with ``--refresh-recipe``."""
+    checking = catalog.check_updates_plan(view)
+    registry = view.registry.tracker if view.registry is not None else None
+    if getattr(request, "refresh_recipe", False) and checking.tracker.action == "keep" and registry is not None:
+        reason = "--refresh-recipe replaces the package's own recipe with the registry's"
+        return CheckPlan("run", TrackerSync("refresh", reason, registry, replaces_own=True))
+    return checking
+
+
+def _stale_recipe(view: PackageView, checking: CheckPlan) -> str | None:
+    """Return the warning for a kept recipe that differs from a registry recipe newer than the one it was copied from, if any."""
+    local = view.local.tracker if view.local is not None else None
+    registry = view.registry.tracker if view.registry is not None else None
+    if checking.tracker.action != "keep" or local is None or registry is None or local.sha256 == registry.sha256:
+        return None
+    recorded = view.link.tracker_sha256 if view.link is not None else None
+    if recorded is not None and recorded == registry.sha256:
+        return None
+    # The recipe was edited after a copy of an older registry recipe, or gupkg never recorded where it came from.
+    why = "it was edited here" if recorded is not None else "gupkg did not record that it came from the registry"
+    return (f"the update recipe {local.path} differs from the one of registry {view.registry.registry} "
+            f"and is kept because {why}; `{_refresh_command(view)}` replaces it (the old one is saved)")
+
+
+def _refresh_command(view: PackageView) -> str:
+    """Return the command that replaces the package's recipe with the registry's."""
+    name = f'"{view.name}"' if " " in view.name else view.name
+    return f"gupkg update {name} --refresh-recipe"
+
+
 def _recipe(view: PackageView, checking: CheckPlan) -> str:
     """Return the words that say which recipe the run uses (issue 038 §3.1 step 1)."""
     if checking.action != "run":
@@ -455,13 +492,12 @@ def _tracker(view: PackageView, sync, package_path: Path, gupkg_version: str) ->
             *(f"  {problem}" for problem in local.problems),
         ])
         error.args = ("\n".join(error.problems),)
-        replaceable = (view.registry is not None and view.registry.tracker is not None and sync.action == "keep"
-                       and view.link is not None and view.link.tracker_sha256 is None)
-        # The hint never guesses who wrote the recipe: a folder gupkg keeps may still be one the person wrote, so it is renamed, not deleted.
+        replaceable = view.registry is not None and view.registry.tracker is not None and sync.action == "keep"
+        # The hint never guesses who wrote the recipe: the replaced one is saved, not deleted.
         check = f'`gupkg pkg check "{local.path}"` lists its problems'
         error.hint = (
-            f"fix {local.path / MANIFEST_NAME} ({check}); or, if you did not write or edit it, move the folder {local.path} "
-            f"out of the package's folder and update again to use the recipe of registry {view.registry.registry}" if replaceable else
+            f"fix {local.path / MANIFEST_NAME} ({check}); or replace it with the recipe of registry {view.registry.registry}: "
+            f"`{_refresh_command(view)}` (the old one is saved in {package_path / DATA_DIR_NAME / 'recipes'})" if replaceable else
             f"fix {local.path / MANIFEST_NAME}; {check}"
         )
         raise error

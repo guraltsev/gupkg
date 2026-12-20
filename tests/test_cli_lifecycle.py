@@ -525,3 +525,30 @@ def test_the_run_log_keeps_the_report_of_a_package_that_has_no_folder(cli_world:
     assert len(logs) == 1 and result.code != 0
     error = next(line for line in result.err.splitlines() if "not installed" in line)
     assert "ERROR: " + error.split("ERROR: ", 1)[-1] in [line.strip() for line in logs[0].read_text(encoding="utf-8").splitlines()]
+
+
+def test_a_recipe_gupkg_did_not_record_is_warned_about_and_refresh_recipe_replaces_it(cli_world: CliWorld) -> None:
+    """A package's recipe that differs from its registry's and has no recorded hash is kept with a warning that names
+    ``--refresh-recipe``; that option replaces it, saves the old one, and the next update is quiet."""
+    # Arrange: an installed package whose recipe differs from the registry's, with no recorded hash (as an older gupkg left it).
+    recipe = cli_world.tracker("tool", root=cli_world.base / "scratch").joinpath("pkg.toml").read_text(encoding="utf-8")
+    cli_world.publish("tool", "1.0.0")
+    assert cli_world.cli("install", "tool").code == 0
+    cli_world.announce("tool", "1.0.0")
+    cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}, "tracker": recipe}})
+    package = cli_world.user / "tool"
+    (package / "_check_updates").mkdir()
+    (package / "_check_updates" / "pkg.toml").write_text(recipe + "# an older copy\n", encoding="utf-8")
+
+    # Act: update, update with the option the warning names, and update again.
+    warned = cli_world.cli("update", "tool")
+    refreshed = cli_world.cli("update", "tool", "--refresh-recipe")
+    quiet = cli_world.cli("update", "tool")
+
+    # Assert: the warning names the command; the option puts the registry's recipe in place and saves the old one.
+    assert warned.code == 0 and "`gupkg update tool --refresh-recipe` replaces it" in warned.err
+    assert refreshed.code == 0 and "replaced the package's update recipe" in refreshed.out
+    assert (package / "_check_updates" / "pkg.toml").read_text(encoding="utf-8") == recipe
+    saved = [path.read_text(encoding="utf-8") for path in (package / ".gupkg" / "recipes").glob("*/pkg.toml")]
+    assert saved == [recipe + "# an older copy\n"]
+    assert quiet.code == 0 and "--refresh-recipe" not in quiet.out + quiet.err
