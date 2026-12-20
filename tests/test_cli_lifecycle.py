@@ -10,7 +10,7 @@ synchronised before the look, and one that cannot be reached is warned about whi
 ``self update`` and ``update gupkg`` give one result document; ``verify`` reports a deleted shim as drift, ``--fix``
 restores it, and with no name it covers every package; ``uninstall --purge`` and a plan with several targets are
 questions that ``--yes`` answers and ``--no-input`` turns into exit code 5; ``switch`` goes back; ``cleanup`` removes old
-Apps only when asked.
+Apps only when asked; a command that cannot create a package leaves the folder of one that is not installed missing.
 
 Real: the argument parser, the engine, the catalog, the run session and log files, real folders and junctions below a
 temporary directory. Mocked: ``FakeSystem`` (registry, Start Menu, ``PATH``, URL fixtures, elevation) and the environment
@@ -498,3 +498,17 @@ def test_an_update_plan_writes_nothing_and_synchronises_nothing(cli_world: CliWo
     assert "look for a new version at the vendor" in planned.out and "Activate (skipped)" in planned.out
     assert "synchronised" not in planned.err
     assert not (cli_world.user / "tool" / "2.0.0").exists()
+
+
+def test_a_command_on_a_registry_package_that_is_not_installed_creates_no_package_folder(cli_world: CliWorld) -> None:
+    """update, uninstall, verify, cleanup and link of a package only the registry knows report it and leave its folder missing."""
+    cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
+
+    # Act: every command that cannot create a package, on the package that is not installed.
+    results = [cli_world.cli(*argv) for argv in (
+        ("update", "tool"), ("update", "tool", "--check-only"), ("uninstall", "tool"), ("verify", "tool"), ("cleanup", "tool"), ("link", "tool", "--unlink"),
+    )]
+
+    # Assert: each says the package is not installed, and the root holds no folder for it (not even a log folder).
+    assert all("not installed" in result.out + result.err or "not-installed" in result.out + result.err for result in results)
+    assert not (cli_world.user / "tool").exists()

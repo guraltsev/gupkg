@@ -568,8 +568,10 @@ class RunLog:
         if self._run_sink is None and package_root:
             self.bind(Path(str(package_root)), name if event.view.get("sole") else None)
 
-        # A package gets its log on first use, linked from the run log.
-        if path not in self._packages:
+        # A package gets its log on first use, linked from the run log; one whose folder must not be created keeps none.
+        if path not in self._packages and event.view.get("log") is False:
+            self._packages[path] = None
+        elif path not in self._packages:
             try:
                 sink = self._open_sink(
                     Path(path), f"{_utc_stamp(self._started)}-{_slug(self._command)}", record_start=True

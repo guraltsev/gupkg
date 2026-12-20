@@ -562,10 +562,12 @@ def _run_one(engine: Engine, target: _Target, sole: bool) -> PackageResult:
         path = context.package_dir(name) if _safe_name(name) else context.root
     else:
         path = view.path if view is not None and view.path is not None else context.package_dir(name) if _safe_name(name) else context.root
+    # An operation that cannot create a package leaves a missing folder missing: no package log, no lock (the run log has it all).
+    absent = request.operation not in ("install", "repair", "switch") and not Path(path).exists()
     # Run under the package's log scope and lock; every outcome, including failure, becomes the result.
-    with package_scope(name, path, root=str(context.root), sole=sole) as scope:
+    with package_scope(name, path, root=str(context.root), sole=sole, **({"log": False} if absent else {})) as scope:
         try:
-            with _held(engine, request, context, name, path):
+            with nullcontext() if absent else _held(engine, request, context, name, path):
                 result = _dispatch(engine, target)
         except PackageBusy as busy:
             # A sweep over a whole root leaves a busy package alone; a package the user named, like every other operation,
