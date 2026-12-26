@@ -1,7 +1,7 @@
 # Issue 041: Packed versions, and sources with the layout of a root
 
-Status: steps 0 and 1 of section 9 are released in 1.1.21. Steps 2 to 6 are built, not released; section 14 says where they differ from the text. Two questions
-for the owner are open (section 10).
+Status: steps 0 and 1 of section 9 are released in 1.1.21. Steps 2 to 6 are released in 1.1.22; section 14 says where they differ from the text. The owner
+has answered the open questions (section 10).
 
 ## 1. Problem
 
@@ -63,9 +63,9 @@ The root itself is where your versions are kept. A folder source is the copy els
   receipt notes that the archive is proven. This needs no space for a second `App`.
 - The active version is not packed in place, nor a newer one that waits to be activated, nor gupkg itself.
 - **Settings are not packed.** What `persist` names lives in `<package>\data`, is shared by all versions, and may already have been converted by a newer one.
-  `-o` says so. `-o backup --with-data` copies `data` too, as `data.7z`; it is used only where the package has no
-  `data` yet. It is not the default, because settings may hold passwords and a source may be shared. Without it some portable programs come back
-  without their plugins or themes, since those are in `data`.
+  `-o` says so. There is no option to copy them: settings may hold passwords,
+  and a source may be shared. Copy `data` yourself for a complete backup. Some portable programs come back without their plugins or themes, since
+  those are in `data`.
 - With `-o`, a version that is packed already is copied without compressing again; otherwise the archive is written directly to the source, never
   through the local disk. If the source has that version with other files, it is refused and `--as` is named (section 6).
 - 7-Zip's settings are those of issue 040.
@@ -356,7 +356,7 @@ A root cannot be a source: activating a version there would take its archive awa
 
 - Update a program, pack the old version, switch back without a network; the archive is gone and the settings are still there.
 - Pull the plug in every step of packing and of activating: one good copy always remains and `current` works.
-- Pack to a drive, lose the root, install everything again from the drive without a network, with and without `--with-data`.
+- Pack to a drive, lose the root, install everything again from the drive without a network.
 - Install from a drive with less free space than archive and `App` together; unplug it halfway.
 - Pack an old version while its program is still running.
 - Go back after a bad update, then `update --all`.
@@ -364,13 +364,14 @@ A root cannot be a source: activating a version there would take its archive awa
 - A program made by an installer, a portable one, and one with `[[prepare]]`: packed, switched back, started.
 - The recipe fixes a shortcut: `update` says so and changes nothing; the command applies it. An edited definition stays.
 
-## 10. Questions for the owner
+## 10. Decided by the owner on 2026-12-26
 
-**Q1. May a version in any source replace any package?** A folder source with a `firefox 999` would be taken by `update`. Proposal: yes, except gupkg
-itself: you added that folder, the result names it, and `link` ties a package down. Recipes are never taken over.
+**Q1. May a version in any source replace any package?** Yes, except gupkg itself: you added that folder, the result names it, and `link` ties a package down.
+Recipes are never taken over.
 
-**Q2. Should `pack -o` copy the settings too?** Proposal: only with `--with-data`, as in section 3. The other way round, a backup would be complete by default,
-but a shared folder would get everybody's settings.
+**Q2. Should `pack -o` copy the settings too?** No, and there is no option for it (`--with-data` is dropped).
+
+**Q3. Does `update` apply a recipe's correction to the installed version?** No. It names the command, `install NAME --refresh-definition`.
 
 ## 11. What is given up, and what was rejected
 
@@ -441,7 +442,7 @@ not noticed and `App` would have been half deleted; a `cleanup` could have dropp
 sizes only; portable programs lost their marker files; the log of a used `App` could block a correct download; `update` undid a `switch` back.
 
 At the same time the owner required that installing from an external drive extracts directly. That `update` never changes an existing version is the
-author's proposal and still needs the owner's word. After the review the owner decided: `App` holds no data, so a difference is a fault; and only `cleanup` deletes. The text
+author's proposal, which the owner accepted later (section 10). After the review the owner decided: `App` holds no data, so a difference is a fault; and only `cleanup` deletes. The text
 after this third review was not reviewed again.
 
 ## 14. Where steps 2 to 6 differ from the text
@@ -463,4 +464,4 @@ after this third review was not reviewed again.
   them its `tool` is. The file lists still prevent one from being taken for the other's files.
 - `list --available` does not show for which mode a package is that only a folder has; `install` refuses the wrong one.
 - `pkg pack -o` compares only the lists of files when the source has the version already, and says so. `cleanup` reads the archive completely before it deletes an `App`.
-- Not built: `--with-data`, `--free-first`, `cleanup --packed`, the date of the last check in `info`, a warning when `update` leaves a changed `App`.
+- Not built: `--free-first`, `cleanup --packed`, the date of the last check in `info`, a warning when `update` leaves a changed `App`.
