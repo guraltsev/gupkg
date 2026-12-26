@@ -352,11 +352,28 @@ def root_of_path(path: str | os.PathLike[str]) -> Path | None:
     if package.name.casefold() == CURRENT_DIR_NAME or (package / MANIFEST_NAME).is_file():
         package = package.parent
 
+    folder = above_groups(package)
+    return folder if (folder / DATA_DIR_NAME).is_dir() and not looks_like_package(folder) else None
+
+
+def above_groups(package: Path) -> Path:
+    """Return the folder that a package folder stands in, passing over marked grouping folders.
+
+    Parameters
+    ----------
+    package : Path
+        The absolute path of a package folder; it need not exist.
+
+    Returns
+    -------
+    Path
+        The first folder above it without a grouping marker: the place of its root, whether or not gupkg has used that yet.
+    """
     # Climb through marked grouping folders only, the ones ``scan_root`` descends through.
     folder = package.parent
     while (folder / GROUP_MARKER).is_file() and folder.parent != folder:
         folder = folder.parent
-    return folder if (folder / DATA_DIR_NAME).is_dir() and not looks_like_package(folder) else None
+    return folder
 
 
 def looks_like_package(path: Path) -> bool:

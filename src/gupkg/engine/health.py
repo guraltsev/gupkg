@@ -2,7 +2,8 @@
 
 ``diagnose`` answers what ``gupkg verify`` reports for one package: whether ``current`` is valid and the active ``App`` is
 non-empty, whether every effect of the install record is on the machine (a deleted shim, a missing ``PATH`` entry, a changed
-shortcut), whether the files of ``App`` still match the fingerprint recorded at install time (decision D41), whether the
+shortcut), whether the install record has every effect that the active version declares (one that could not be applied is not
+in it), whether the files of ``App`` still match the fingerprint recorded at install time (decision D41), whether the
 version directory still matches the fingerprint that the followed registry publishes (decision D29), and what is
 unverified about the install (skipped checksums, an origin that was not verified). A version directory whose only
 difference from the registry's copy is a launcher written by an older gupkg is a fixable ``launchers`` problem
@@ -11,7 +12,7 @@ difference from the registry's copy is a launcher written by an older gupkg is a
 
 Usage and API
 -------------
-Call ``diagnose(system, view, mode=..., record_manifest=..., owners=...)``; the ``Diagnosis`` lists problems (what
+Call ``diagnose(system, view, mode=..., context=..., owners=...)``; the ``Diagnosis`` lists problems (what
 makes the package unhealthy), notes (what is only worth knowing) and the keys of drifted effects, which the repair plan
 applies again.
 
@@ -25,20 +26,20 @@ is read, except the machine state that the install record names.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..model.checksum import unverified_note
-from ..model.plan import effect_key
-from ..model.state import PackageFilesError, PackageView
+from ..model.plan import effect_key, effect_label
+from ..model.state import Effect, PackageFilesError, PackageView
 from ..system.port import Mode, System
-from .effects import verify_each
+from .effects import EffectContext, EffectError, desired_effects, verify_each
 from ..launchers import VERSION_LAUNCHERS, launcher_text
 from ..services.fingerprint import FingerprintError, differences, verify_directory
 from .filelog import NO_LOG, compare_app, is_self_updating, settled_log, skipped_paths
 from .packed import advice
-from .planner import provided_names
+from .planner import diff_effects, provided_names
 from .receipts import read_receipt, receipt_checksum
 
 
@@ -110,7 +111,7 @@ class Diagnosis:
 
 def diagnose(
     system: System, view: PackageView, *, mode: Mode, full: bool = False,
-    owners: Mapping[tuple[str, str], str] | None = None,
+    owners: Mapping[tuple[str, str], str] | None = None, context: EffectContext | None = None,
 ) -> Diagnosis:
     """Diagnose one package.
 
@@ -127,6 +128,8 @@ def diagnose(
     owners : mapping, optional
         Which other installed package provides each name (``planner.name_owners``); a name the package's record shares with
         another package is reported as a ``name-conflict`` problem. Nothing is changed.
+    context : EffectContext, optional
+        Where the effects of the package go; with it, what the active version declares is compared with the install record.
 
     Returns
     -------
@@ -168,6 +171,15 @@ def diagnose(
             problems.append(Problem("drift", drift, True))
         if unverified:
             notes.append(Problem("unverified-effect", f"not verified: {unverified}"))
+
+    # An effect that an install could not apply is not in the record, so only the version's declarations tell that it is missing.
+    if context is not None and view.record is not None and manifest is not None:
+        try:
+            declared, _ = desired_effects(manifest, context)
+        except EffectError as error:
+            notes.append(Problem("unverified-effect", f"not verified: what {version} declares cannot be worked out: {error}"))
+        else:
+            problems.extend(_unapplied(view, version, declared))
 
     # A name that another installed package of the root also claims (two install records on disk): a problem of both packages.
     for key, item in provided_names(view.installed.effects).items():
@@ -346,6 +358,19 @@ def stale_launchers(directory: Path, reference: Path | None) -> tuple[str, ...]:
 
 
 # --- supporting helpers ---
+
+
+def _unapplied(view: PackageView, version: str, declared: Sequence[Effect]) -> list[Problem]:
+    """Return one fixable problem for every difference between what *version* declares and what the install record says is applied."""
+    texts = {
+        "add": f"is declared by {version} but was not applied",
+        "update": f"was not updated to what {version} declares",
+        "remove": f"is not declared by {version} but was not removed",
+    }
+    return [
+        Problem("not-applied", f"{effect_label(item.effect)} {texts[item.action]}; `gupkg verify {view.name} --fix` repairs it", True)
+        for item in diff_effects(view.record.effects, declared) if item.action != "keep"
+    ]
 
 
 def _current_missing_text(view: PackageView) -> str:

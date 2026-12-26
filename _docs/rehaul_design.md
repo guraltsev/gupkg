@@ -446,7 +446,7 @@ One status is derived for display and filtering:
 > `--check-only` to report): it always runs the recipe (the registry entry's tracker, or the package's own edited copy)
 > and asks no registry-or-upstream question. A full `update <name>` asks the vendor, writes, verifies and switches; it no
 > longer installs only already-known versions. When the vendor cannot be asked and the registry pins a newer version,
-> that pin is installed with a warning.
+> that pin is installed with a warning. A package without a recipe takes the registry's newer pin as its update.
 
 The owner listed four cases (registry-only, local versions only, local
 tracker, registry plus local), each installed or not. Every combination has
@@ -1896,7 +1896,8 @@ is moved aside first and restored if the new one cannot be put in place. The rec
 
 **Repair.** `install` of an installed package, `repair` and `check --fix` rebuild a missing `App`
 (from the `download_url`, or the script when its inputs exist, whatever `shipped` says) and apply
-again every recorded effect that `check` finds missing; `--refresh` also rebuilds an `App` that can
+again every recorded effect that `check` finds missing, and every difference between what the active version declares and the
+install record (an effect that failed is not in the record; `verify` reports it as `not-applied`); `--refresh` also rebuilds an `App` that can
 be rebuilt and never a shipped one. A shipped `App` with neither URL nor script cannot be recovered:
 `App is missing and no way to recover it.`.
 
@@ -1907,7 +1908,8 @@ prepared), and Apps of script-populated versions whose recorded inputs (the top-
 version directory and the files of `pkg.local`, listed in the receipt) are no longer all there. It
 removes receipts of versions that no longer exist and the entries of `.gupkg\work`. `cleanup_root`
 prunes the root's logs and every package's logs beyond `[logs]` and the registry trees that are not
-the active revision.
+the active revision. `cleanup --plan` names all of this in a `Cleanup` phase per package and, without a target, for the root
+(`root_cleanup` in the document).
 
 **Uninstall.** It removes every recorded effect and `current`, keeps the version directories (and
 every `App`) and `data\`, and leaves the install record with its mode and link and no effects.

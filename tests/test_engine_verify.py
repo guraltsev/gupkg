@@ -1,7 +1,8 @@
 """Cover ``gupkg verify`` (the health check): drift of integration effects, ``--fix`` and unverified installs.
 
 Behaviour covered: a deleted shim and a missing ``PATH`` entry are reported and ``--fix`` restores both; a changed shortcut and
-a lost environment value are drift too; a dangling ``current`` and a missing ``App`` are reported; unverified installs
+a lost environment value are drift too; an effect that the install could not add, change or remove is reported until it is
+repaired; a dangling ``current`` and a missing ``App`` are reported; unverified installs
 (skipped checksum, origin not verified) are listed and a recorded ``verified`` in a user-writable receipt is shown as a
 self-report, not proof; an elevated run does not consult the user's
 environment; a package that is not installed is not unhealthy.
@@ -87,6 +88,31 @@ def test_a_changed_shortcut_and_a_lost_environment_value_are_drift_too(world_wit
     assert world_with_tool_installed.one("verify", "tool", fix=True).ok
     assert world_with_tool_installed.fake.read_shortcut(link).target_path.endswith("app.exe")
     assert world_with_tool_installed.fake.env_values(Mode.USER)["TOOL_HOME"].value.endswith("App")
+
+
+@pytest.mark.parametrize(("failing", "before", "after", "words"), [
+    pytest.param("write_shortcut", None, FULL, "was not applied", id="added"),
+    pytest.param("write_shortcut", FULL, FULL.replace('app.exe"\n\n[[shim]]', 'app.exe"\narguments = "-new"\n\n[[shim]]', 1), "was not updated", id="changed"),
+    pytest.param("delete_env", FULL, FULL.split("[[env]]")[0], "was not removed", id="removed"),
+])
+def test_verify_reports_what_the_install_could_not_do_and_fix_does_it(
+    world: World, failing: str, before: str | None, after: str, words: str,
+) -> None:
+    """A package with an effect that could not be added, changed or removed needs repair until ``--fix`` or an install succeeds."""
+    # Arrange: the machine refuses one change of the install, or of the update from an older version.
+    if before is not None:
+        world.publish("tool", "1.0.0", tables=before)
+        assert world.one("install", "tool").ok
+    world.publish("tool", "2.0.0", tables=after)
+    world.fake.failures[failing] = OSError("access denied")
+    assert world.one("install" if before is None else "update", "tool").error["code"] == "integrate-failed"
+
+    # Act and assert: verify names the difference, and --fix ends it.
+    result = world.one("verify", "tool")
+    assert not result.ok and result.exit_code == 3 and "not-applied" in kinds(result)
+    assert words in result.error["message"]
+    assert world.one("verify", "tool", fix=True).ok
+    assert world.one("verify", "tool").status == "healthy"
 
 
 def test_install_again_repairs_drift(world_with_tool_installed: World) -> None:

@@ -255,6 +255,24 @@ def effect_key(effect: Effect) -> tuple[str, ...]:
     return (effect.kind, os.path.normcase(os.path.normpath(str(fields.get("path", "")))))
 
 
+def effect_label(effect: Effect) -> str:
+    """Return a short name of an effect for messages, such as ``shortcut Tool.lnk``.
+
+    Parameters
+    ----------
+    effect : Effect
+        The effect to name.
+
+    Returns
+    -------
+    str
+        Its kind, and its name, ``PATH`` entry or file name.
+    """
+    fields = effect.fields
+    name = str(fields.get("name") or fields.get("entry") or fields.get("path") or "")
+    return f"{effect.kind} {name.rsplit(chr(92), 1)[-1] if effect.kind in ('shortcut', 'shim', 'file') else name}"
+
+
 def normalize_entry(entry: str) -> str:
     """Return a ``PATH`` entry in the form used to compare entries: normalised, no trailing separator, lower case.
 

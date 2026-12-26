@@ -5,12 +5,12 @@ integration destinations; the mode is chosen as design 6.2 says and printed as `
 ``update`` asks the vendor with the package's recipe, downloads the newer version and switches to it, keeping the old one;
 ``--download-only`` writes a prepared version and changes nothing else, and a later ``update`` switches to it without
 downloading again; ``--check-only`` reports ``update-available``, writes nothing and asks only the tracker, and refuses
-``name@version``; a package with no recipe considers only its local versions and asks no vendor; the registry is
+``name@version``; a package with no recipe takes the registry's newer version, else only its local ones, and asks no vendor; the registry is
 synchronised before the look, and one that cannot be reached is warned about while its cached copy serves;
 ``self update`` and ``update gupkg`` give one result document; ``verify`` reports a deleted shim as drift, ``--fix``
 restores it, and with no name it covers every package; ``uninstall --purge`` and a plan with several targets are
 questions that ``--yes`` answers and ``--no-input`` turns into exit code 5; ``switch`` goes back; ``cleanup`` removes old
-Apps only when asked; a command that cannot create a package leaves the folder of one that is not installed missing.
+Apps only when asked, and ``--plan`` names everything it would delete; a command that cannot create a package leaves the folder of one that is not installed missing.
 
 Real: the argument parser, the engine, the catalog, the run session and log files, real folders and junctions below a
 temporary directory. Mocked: ``FakeSystem`` (registry, Start Menu, ``PATH``, URL fixtures, elevation) and the environment
@@ -22,6 +22,7 @@ the reading commands (``test_cli_reading.py``).
 from __future__ import annotations
 
 import json
+import os
 import socket
 from pathlib import Path
 
@@ -201,6 +202,23 @@ def test_update_without_a_recipe_considers_only_local_versions_and_asks_no_vendo
 
     assert result.code == 0 and "up to date (no update source: only the versions here count)" in result.out
     assert vendor_requests(cli_world) == set()
+
+
+def test_update_without_a_recipe_takes_the_newer_version_of_the_registry(cli_world: CliWorld) -> None:
+    """What ``list`` calls outdated is updated: ``--check-only`` names the registry's version, and ``update`` installs it."""
+    cli_world.publish("tool", "1.0.0")
+    assert cli_world.cli("install", "tool").code == 0
+    cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "from the registry"}}}})
+    package = cli_world.user / "tool"
+    assert "outdated -> 1.2.0" in cli_world.cli("list").out
+
+    checked = cli_world.cli("update", "tool", "--check-only", "--json").document()["results"][0]
+    assert (checked["status"], checked["version"]) == ("update-available", "1.2.0") and not (package / "1.2.0").exists()
+
+    result = cli_world.cli("update", "tool")
+    assert result.code == 0, result.err
+    assert current(package) == "1.2.0" and (package / "current" / "App" / "app.exe").read_text() == "from the registry"
+    assert "outdated" not in cli_world.cli("list").out
 
 
 def test_update_asks_the_vendor_and_switches_to_its_newest_version(cli_world: CliWorld) -> None:
@@ -431,6 +449,35 @@ def test_cleanup_removes_old_apps_only_when_asked(cli_world: CliWorld) -> None:
     assert result.code == 0, result.err
     assert not (package / "1.0.0" / "App").exists() and (package / "1.0.0" / "pkg.toml").is_file()
     assert (package / "2.0.0" / "App").is_dir()
+
+
+def test_cleanup_plan_names_everything_that_cleanup_deletes(cli_world: CliWorld) -> None:
+    """``--plan`` lists the old App, leftover work, old logs and old registry copies, with why the rest stays, and deletes nothing."""
+    # Arrange: an old App, a leftover of a crashed run, a log beyond the retention time and a registry copy nothing reads.
+    cli_world.publish("tool", "1.0.0")
+    cli_world.publish("tool", "2.0.0")
+    assert cli_world.cli("install", "tool@1.0.0").code == 0
+    assert cli_world.cli("update", "tool").code == 0
+    package = cli_world.user / "tool"
+    leftover, log = package / ".gupkg" / "work" / "unpack-crashed", package / ".gupkg" / "logs" / "20200101T000000Z-install.log"
+    tree = cli_world.registry({}) / "trees" / ("b" * 40)
+    for folder in (leftover, tree):
+        folder.mkdir(parents=True)
+    os.utime(leftover, (0, 0))
+    log.write_text("old", encoding="utf-8")
+    doomed = [package / "1.0.0" / "App", leftover, log, tree]
+
+    # Act and assert: the plan names all of it and deletes nothing.
+    planned = cli_world.cli("cleanup", "--keep", "0", "--plan")
+    assert planned.code == 0, planned.err
+    for line in ("remove the App of 1.0.0", "remove the leftover work folder unpack-crashed", "keep the App of 2.0.0: current",
+                 f"remove 1 old log file in {log.parent}", f"remove the old registry copy {tree}"):
+        assert line in planned.out
+    assert all(path.exists() for path in doomed)
+
+    # Act and assert: the run deletes what the plan named.
+    assert cli_world.cli("cleanup", "--keep", "0").code == 0
+    assert not any(path.exists() for path in doomed)
 
 
 def test_a_root_wide_cleanup_leaves_a_busy_package_alone_but_a_named_one_fails(cli_world: CliWorld) -> None:

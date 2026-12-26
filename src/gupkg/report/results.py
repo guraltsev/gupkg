@@ -21,7 +21,9 @@ guess whether a missing key means "not needed" or "forgotten".
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from ..model.plan import EXIT_FAILED, EXIT_OK, BatchResult, InstallPlan, PackageResult
@@ -292,6 +294,28 @@ def format_plan(entry: Mapping[str, Any]) -> str:
         lines.append(f"  sha256: {plan['sha256']}" + (f"  url: {plan['url']}" if plan.get("url") else ""))
     lines.extend(f"  note: {note}" for note in plan["notes"])
     return "\n".join(lines)
+
+
+def format_root_cleanup(root: Path, planned: Mapping[str, Sequence[str]]) -> str:
+    """Return the text of what a root-wide ``cleanup`` would delete beside the packages.
+
+    Parameters
+    ----------
+    root : Path
+        The root.
+    planned : mapping
+        ``log_files`` and ``registry_trees``: the paths that would go.
+
+    Returns
+    -------
+    str
+        The text: a line for every registry tree, and the old log files counted by folder.
+    """
+    lines = [f"Plan: cleanup of the root {root}"]
+    lines += [f"    remove the old registry copy {tree}" for tree in planned["registry_trees"]]
+    folders = Counter(str(Path(item).parent) for item in planned["log_files"])
+    lines += [f"    remove {count} old log file{'' if count == 1 else 's'} in {folder}" for folder, count in folders.items()]
+    return "\n".join(lines if len(lines) > 1 else [*lines, "    nothing to remove"])
 
 
 # --- supporting helpers ---

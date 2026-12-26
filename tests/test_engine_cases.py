@@ -163,7 +163,7 @@ def test_case_t_installed_after_a_download_only_update(world: World) -> None:
 
 
 def test_case_linked_without_a_recipe_update_takes_the_newest_local_version(world: World) -> None:
-    """With no tracker anywhere, update activates the newest local directory; the registry's pinned versions are not candidates."""
+    """With no tracker anywhere, update activates the newest local directory when the registry has only older versions."""
     world.publish("tool", "1.0.0", tables=ENV)
     world.one("install", "tool")
     world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}, "1.2.0": {"app.exe": "registry"}}, "tables": ENV}})

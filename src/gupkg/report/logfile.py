@@ -194,6 +194,29 @@ def prune_logs(directory: Path, keep_runs: int, keep_days: int, now: datetime) -
     now : datetime
         The current time.
     """
+    for item in expired_logs(directory, keep_runs, keep_days, now):
+        item.unlink(missing_ok=True)
+
+
+def expired_logs(directory: Path, keep_runs: int, keep_days: int, now: datetime) -> list[Path]:
+    """Return the files that ``prune_logs`` would delete with the same arguments; nothing is changed.
+
+    Parameters
+    ----------
+    directory : Path
+        The log directory.
+    keep_runs : int
+        Number of runs that remain after the next run adds its own.
+    keep_days : int
+        Age limit in days.
+    now : datetime
+        The current time.
+
+    Returns
+    -------
+    list of Path
+        The files of the runs beyond the limits, newest run first.
+    """
     # Group the files of each run by name stem, ignoring everything else.
     runs: dict[str, list[Path]] = {}
     for item in directory.iterdir():
@@ -203,12 +226,13 @@ def prune_logs(directory: Path, keep_runs: int, keep_days: int, now: datetime) -
 
     # Newest first by timestamp name; keep the allowed number and drop the aged ones.
     ordered = sorted(runs, reverse=True)
+    expired: list[Path] = []
     cutoff = now.astimezone(timezone.utc) - timedelta(days=max(keep_days, 0))
     for index, stem in enumerate(ordered):
         stamp = datetime.strptime(stem[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         if index >= max(keep_runs - 1, 0) or stamp < cutoff:
-            for item in runs[stem]:
-                item.unlink(missing_ok=True)
+            expired += runs[stem]
+    return expired
 
 
 # --- supporting helpers ---

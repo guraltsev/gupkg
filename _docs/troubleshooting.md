@@ -106,6 +106,7 @@ never starts an elevated copy of itself, so none of these messages can be answer
 | `hook-error` | A hook raised, imported something it may not, or its folder is not admin-only in an elevated run. Hooks may import only the standard library, what the bundle ships, `gupkg.hooklib` and their own `pkg.local` folder. |
 | `installer-failed` | The vendor installer failed or timed out; the stage is discarded. |
 | `integrate-failed`: `These effects were not applied: ...` | The files are in place but a shortcut, shim, variable or `PATH` entry failed (listed). Fix the cause and run `gupkg install <name>` again. |
+| `verify`: `shortcut X.lnk is declared by <version> but was not applied` (or `was not updated`, `was not removed`) | An earlier install could not make this change, or `pkg.toml` was edited since. `gupkg verify <name> --fix` or `gupkg install <name>` applies it. |
 | `effect-error` / `portable-error` | An effect or portable data hand-over was refused (for example a link in the way). The message names the path. |
 | `package-busy`: `x is being changed by ... Wait for it to finish and run the command again.` | Another gupkg run holds the package. If it is gone, the next run removes the stale lock (`<package>\.gupkg\locks\package.lock`) once its process has ended. |
 | `io-error` | A file operation failed (permissions, a file in use, a path that is too long). The message names it; enable long paths and keep roots short for deep packages. |

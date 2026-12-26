@@ -41,7 +41,7 @@ from ..distcopy import COPIED, DIVERGED, CopyResult, DistributionRefused, copy_d
 from ..model.checksum import ORIGIN_NOT_VERIFIED, REGISTRY_FINGERPRINT, ChecksumMismatch, ChecksumRecord
 from ..model.manifest import parse_manifest
 from ..model.scope import Scope
-from ..model.plan import OVERWRITE_SHORTCUTS, InstallPlan, PackageResult, Request
+from ..model.plan import OVERWRITE_SHORTCUTS, InstallPlan, PackageResult, Request, effect_label
 from ..model.settings import Settings
 from ..model.state import Effect, InstallRecord, Link, PackageView
 from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, compare_versions
@@ -882,7 +882,7 @@ def _integrate(engine: Engine, run: ExecutionInput) -> tuple[list[Effect], list[
                 result = apply_effect(engine.system, item.effect, effect_ctx, item.previous)
             except (OSError, ValueError) as error:
                 # A failed effect is reported; the previous version of it, if any, stays in the record.
-                failures.append(f"{_label(item.effect)}: {error}")
+                failures.append(f"{effect_label(item.effect)}: {error}")
                 if item.previous is not None:
                     applied.append(item.previous)
                 emit(Warning(failures[-1]))
@@ -892,7 +892,7 @@ def _integrate(engine: Engine, run: ExecutionInput) -> tuple[list[Effect], list[
             applied.append(result)
             changed_environment = changed_environment or changes_environment(result)
             # The step's kind draws the + mark; an update says so in words, as the plan does.
-            emit(Step(f"{_label(result)}" + ("" if item.action == "add" else "  updated"), "add"))
+            emit(Step(f"{effect_label(result)}" + ("" if item.action == "add" else "  updated"), "add"))
             for path in (item.effect.fields.get("path"), item.effect.fields.get("config")):
                 if path and name_key("shortcut" if item.effect.kind == "shortcut" else "file", str(path)) in replacing:
                     emit(Step(f"replaced {path} (no installed package owned it)", "info"))
@@ -907,12 +907,12 @@ def _integrate(engine: Engine, run: ExecutionInput) -> tuple[list[Effect], list[
                 emit(Warning(run.warnings[-1]))
                 continue
             except (OSError, ValueError) as error:
-                failures.append(f"{_label(item.effect)}: {error}")
+                failures.append(f"{effect_label(item.effect)}: {error}")
                 applied.append(item.effect)
                 emit(Warning(failures[-1]))
                 continue
             changed_environment = changed_environment or (removed and changes_environment(item.effect))
-            emit(Step(f"{_label(item.effect)}  stale" + (", removed" if removed else ", left in place"), "remove"))
+            emit(Step(f"{effect_label(item.effect)}  stale" + (", removed" if removed else ", left in place"), "remove"))
 
         # One broadcast for the whole change of the environment.
         warning = None
@@ -925,13 +925,6 @@ def _integrate(engine: Engine, run: ExecutionInput) -> tuple[list[Effect], list[
         if failures:
             integrating.fail()
     return applied, failures, warning
-
-
-def _label(effect: Effect) -> str:
-    """Return a short name of an effect for events and messages."""
-    fields = effect.fields
-    name = fields.get("name") or fields.get("entry") or fields.get("path") or ""
-    return f"{effect.kind} {str(name).rsplit(chr(92), 1)[-1] if effect.kind in ('shortcut', 'shim', 'file') else name}"
 
 
 def _link_after(run: ExecutionInput) -> Link | None:
@@ -1044,12 +1037,12 @@ def execute_uninstall(engine: Engine, run: ExecutionInput) -> PackageResult:
                     emit(Warning(run.warnings[-1]))
                     continue
                 except (OSError, ValueError) as error:
-                    failures.append(f"{_label(item.effect)}: {error}")
+                    failures.append(f"{effect_label(item.effect)}: {error}")
                     remaining.append(item.effect)
                     emit(Warning(failures[-1]))
                     continue
                 changed_environment = changed_environment or (removed and changes_environment(item.effect))
-                emit(Step(f"{_label(item.effect)}" + ("" if removed else "  (left in place)"), "remove"))
+                emit(Step(f"{effect_label(item.effect)}" + ("" if removed else "  (left in place)"), "remove"))
 
             # One broadcast for the whole change of the environment.
             if changed_environment:

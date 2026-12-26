@@ -127,7 +127,7 @@ def test_a_bad_copy_in_the_first_store_falls_through_to_the_next(cli_world: CliW
 
 
 def test_install_prefers_the_registrys_copy_of_a_version_and_update_takes_the_packed_one(cli_world: CliWorld, tmp_path: Path) -> None:
-    """``install`` copies pins from the registry, which vouches for them; ``update`` never does, so there the store is the source."""
+    """A new install takes the version that the registry vouches for; ``update`` takes the same version from the store, which has the files."""
     # Arrange: the registry publishes the version that the store also has.
     published = cli_world.publish("Game", "2.0", members={"game.txt": "2.0 from registry"})
     cli_world.registry({"Game": {"versions": {"2.0": published}}})

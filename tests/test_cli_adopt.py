@@ -4,7 +4,7 @@ Behaviour covered: the links in the ``shortcuts`` folder, or without it the Star
 Menu shortcuts of the installed package (paths inside ``App``, ``current\\App`` or another version's ``App`` follow the
 package, uninstallers and links outside ``App`` are skipped and reported); the written ``pkg.toml`` lists every key of the
 format, those adopt did not set commented out with an example; the install happens where
-the version directory stands, with the root taken from the folder's position; an existing ``pkg.toml`` is never replaced without
+the version directory stands, with the root taken from the folder's position (above any grouping folders); an existing ``pkg.toml`` is never replaced without
 ``--force`` (and then kept as ``pkg.toml.old``); a run whose root is not the folder's root, or with no usable link, changes
 nothing; ``--no-install`` writes only the file and the launchers (``install.cmd`` and ``manage.cmd``, those the folder lacks).
 
@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from gupkg.catalog.local import GROUP_MARKER
 from gupkg.launchers import launcher_text
 from gupkg.system.port import Mode, ShortcutSpec
 from gupkg.tomlio import read_toml
@@ -91,6 +92,21 @@ def test_adopt_makes_a_package_of_the_unpacked_program_and_installs_it_in_place(
     }
     assert (tmp_path / "Games" / "Teardown" / "current").exists()
     assert not (cli_world.user / "Teardown").exists()
+
+
+@pytest.mark.parametrize("options", [pytest.param([], id="root-found"), pytest.param(["--root", "Games"], id="root-given")])
+def test_adopt_inside_a_grouping_folder_installs_into_the_root_above_it(cli_world: CliWorld, tmp_path: Path, options: list[str]) -> None:
+    """A game in ``Games\\Indie`` belongs to the root ``Games`` as ``Indie/Teardown``; the grouping folder does not become a root."""
+    # Arrange: a marked grouping folder in a root that gupkg has not used yet.
+    games = tmp_path / "Games"
+    folder = make_game(cli_world, games / "Indie")
+    (games / "Indie" / GROUP_MARKER).write_text("", encoding="utf-8")
+
+    result = cli_world.cli(*(str(games) if item == "Games" else item for item in options), "pkg", "adopt", str(folder), "--json")
+
+    assert result.code == 0, result.err
+    assert result.document()["results"][0]["package"] == "Indie/Teardown"
+    assert (folder.parent / "current").exists() and (games / ".gupkg").is_dir() and not (games / "Indie" / ".gupkg").exists()
 
 
 def test_adopt_lists_every_pkg_toml_key_and_comments_out_those_it_does_not_set(cli_world: CliWorld, tmp_path: Path) -> None:

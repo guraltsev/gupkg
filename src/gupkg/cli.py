@@ -39,7 +39,7 @@ from . import authoring, settingsedit
 from ._version import __version__
 from .authoring import AuthoringError
 from .catalog.catalog import Catalog, CatalogError, ListFilter, parse_selector
-from .catalog.local import canonical_path, root_of_path
+from .catalog.local import GROUP_MARKER, above_groups, canonical_path, root_of_path
 from .catalog.registry import cache_state, load_registry, registry_cache_dir, sync_registry
 from .catalog.stores import connect_stores, read_index, write_index
 from .engine import lifecycle
@@ -276,11 +276,11 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
             machine = FakeSystem.sandbox(args.sandbox, machine)
         scope, layers = None, ()
 
-        # `pkg adopt` and `pkg pack` work on the root the version directory stands in (two levels up unless --root says otherwise):
-        # adopt installs there, and both read that root's settings and registries. Pack also sees through grouping folders.
+        # `pkg adopt` and `pkg pack` work on the root the version directory stands in, unless --root says otherwise: adopt installs
+        # there, and both read that root's settings and registries. Grouping folders between the root and the package are passed over.
         if args.command == "pkg" and (args.pkg_command == "adopt" or into_store) and args.root is None:
-            above = root_of_path(args.directory) if into_store else None
-            args.root = above or Path(os.path.abspath(args.directory)).parent.parent
+            folder = Path(os.path.abspath(args.directory))
+            args.root = above_groups(folder.parent) if not into_store else root_of_path(folder) or folder.parent.parent
         # Commands that work on a root get their scope and the settings layers behind it.
         if _needs_scope(args):
             scope, layers = build_scope_and_layers(
@@ -451,8 +451,12 @@ def _lifecycle(run: _Run, command: str, targets: list[str], make: Callable[[str]
                 engine = _engine(run, session, stop_path)
                 plans = lifecycle.plan(engine, [replace(make(item), skip=skip) for item in targets])
                 document = results.plan_document(command, plans, targets)
+                if sweep:
+                    document["root_cleanup"] = {run.scope.mode.value: lifecycle.plan_cleanup_root(engine, run.scope, run.scope.settings)}
                 # The plan is the answer, so it is shown before the closing line (a step of the run, so the log keeps it).
                 emit(Step("\n".join(results.format_plan(entry) for entry in document["plans"])))
+                for planned in document.get("root_cleanup", {}).values():
+                    emit(Step(results.format_root_cleanup(run.scope.root, planned)))
                 session.finish("", document["exit_code"], document)
             else:
                 code, document, text = _execute(run, session, command, targets, make, skip, stop_path, sweep)
@@ -1194,11 +1198,17 @@ def _pkg_adopt(run: _Run) -> int:
     args = run.args
     folder = Path(os.path.abspath(args.directory))
 
+    # The package is named by the grouping folders below the root and its own folder, such as `Indie/Teardown`.
+    names, above = [folder.parent.name], folder.parent.parent
+    while canonical_path(above) != canonical_path(run.scope.root) and (above / GROUP_MARKER).is_file() and above.parent != above:
+        names.insert(0, above.name)
+        above = above.parent
+
     # Installing a path outside the run's root would copy the whole program into it: refuse before anything is written.
-    if not args.no_install and canonical_path(folder.parent.parent) != canonical_path(run.scope.root):
+    if not args.no_install and canonical_path(above) != canonical_path(run.scope.root):
         raise AuthoringError(
             f"{folder} is not inside the root of this run ({run.scope.root}), so installing it would copy it there. "
-            f"Run with `--root {folder.parent.parent}`, or pass --no-install."
+            f"Run with `--root {above}`, or pass --no-install."
         )
 
     # The prefix of the shortcut names is --prefix when given (empty: none), else the root's `adopt.shortcut_prefix`.
@@ -1234,7 +1244,7 @@ def _pkg_adopt(run: _Run) -> int:
         return EXIT_OK
 
     # The install result is the run's result document (and its exit code); the adopt summary above went to the human output.
-    return _lifecycle(run, "install", [folder.parent.name], lambda target: Request("install", target, overwrite=args.overwrite))
+    return _lifecycle(run, "install", ["/".join(names)], lambda target: Request("install", target, overwrite=args.overwrite))
 
 
 def _pkg_pack(run: _Run) -> int:

@@ -15,12 +15,15 @@ match them (``checksum-changed`` otherwise). A version nothing vouches for is le
 the vendor cannot be asked and the registry pins a version newer than the local ones, that version is copied in from the
 registry with a warning naming the tracker's error (Q1); otherwise the tracker's error is the package's failure.
 
+A package without a recipe has no vendor to ask: the newest version of the registry entry it follows is taken instead, when it is
+newer than every local one. The setting ``checksum.missing`` decides about one without a hash, as for ``install``.
+
 The root's stores (``store.paths``) are asked too, with or without a recipe. Between the vendor, the stores and the registry's
 pin the highest version wins; for one and the same version a store is preferred to the vendor, because its archive is here and
 its hash is known. A packed version is copied in like a registry's pin.
 
 When the vendor offers nothing newer and the newest local version has no ``App`` (a failed, refused or skipped download), that
-version is prepared instead. A package without a recipe only has its local versions. A run that would leave the package root
+version is prepared instead. A run that would leave the package root
 with no version directory is a failure, except under ``--check-only``.
 
 Usage and API
@@ -242,6 +245,16 @@ def look_one(
                 comparison = catalog.compare(view, result)
                 if comparison.newer:
                     emit(Step(f"new version {result.version} at the vendor (newest here: {comparison.newest_known or 'none'})", "add"))
+    # Without a recipe the registry's own versions are the update source, the ones that make ``list`` say outdated. A store that
+    # has the same version is preferred, because it has the files.
+    elif wanted is None:
+        fallback = catalog.registry_update(view)
+        if fallback is not None and stored is not None:
+            if compare_versions(fallback.name, stored.version) > 0:
+                stored = None
+            else:
+                fallback = None
+
     vendor = result.version if comparison is not None and comparison.newer else None
     if wanted is not None:
         vendor = result.version if result is not None and result.version.casefold() == wanted.casefold() else None
@@ -446,7 +459,7 @@ def _nothing_new(
     emit(Step(f"{view.name}: {reason}", "detail"))
     # The note a person reads with the outcome says where the package stands, in their words.
     if comparison is None:
-        note = "nothing newer in the sources" if context.stores else "no update source: only the versions here count"
+        note = "nothing newer in the sources" if context.stores or _registry_versions(view) else "no update source: only the versions here count"
     elif comparison.newest_known and result.version.casefold() != comparison.newest_known.casefold():
         note = f"the vendor's newest is {result.version} (newest here: {comparison.newest_known})"
         # A vendor that withdrew a release or numbers anew offers a lower number, which update never takes by itself.
@@ -591,7 +604,9 @@ def plan_first_look(request, view: PackageView, context: Scope):
 def _recipe(view: PackageView, checking: CheckPlan, context: Scope) -> str:
     """Return the words that say which recipe the run uses (issue 038 §3.1 step 1)."""
     if checking.action != "run":
-        return f"no recipe: only local versions{' and the folder sources' if context.stores else ''} are considered"
+        others = [f"those of registry {view.registry.registry}"] if _registry_versions(view) else []
+        others += ["the folder sources"] if context.stores else []
+        return f"no recipe: only {' and '.join(['local versions', *others])} are considered"
     local = f"{view.name}\\{TRACKER_DIR_NAME}"
     if checking.tracker.action == "keep":
         return f"recipe from {local} ({checking.tracker.reason})"
@@ -600,6 +615,11 @@ def _recipe(view: PackageView, checking: CheckPlan, context: Scope) -> str:
     if view.registry is not None:
         return f"recipe from {local} (registry entry {view.registry.registry}/{view.registry.name} has no recipe)"
     return f"recipe from {local} (no registry lists this package)"
+
+
+def _registry_versions(view: PackageView) -> bool:
+    """Return whether the registry entry that the package follows has versions of its own."""
+    return view.registry is not None and bool(view.registry.versions)
 
 
 def _refuse_an_empty_root(request, view: PackageView, reason: str) -> None:

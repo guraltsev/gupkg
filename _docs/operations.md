@@ -188,7 +188,8 @@ URL, or a ZIP on a share. Registry data is untrusted metadata: manifests are val
 is reported and skipped. `registry status` and `registry list` read only the cache, `search` takes `--offline`, and
 `name` or `registry/name` selects an entry (the first registry that has a name wins, otherwise use the prefix `registry/`).
 The registry is a book of recipes: a local package takes its recipe (the tracker that `update` runs) from the registry entry of
-the same name, and the registry's pinned versions vouch for the hashes of those versions (see the checksum policy). `update` and
+the same name, and the registry's pinned versions vouch for the hashes of those versions (see the checksum policy). For a
+package without a recipe, the pinned versions are what `update` takes. `update` and
 `install` synchronise the registries once per run; offline, the last synchronised copy is used with a warning. A recipe edited in
 the package's own `_check_updates` folder is kept and used instead. `gupkg link NAME [registry/name]` takes the recipe from another
 entry and `--unlink` from none; these are command-line commands only.
@@ -244,7 +245,8 @@ updated.
 ## The health check
 
 `gupkg verify [TARGET...]` (every package of the root when no target is named) reports a package that drifted from its install
-record (a missing shortcut, shim or `PATH` entry), an `App` whose files differ from its file log `App.files`, a version that
+record (a missing shortcut, shim or `PATH` entry), an effect that its version declares but that could not be applied, updated
+or removed (also after you edit `pkg.toml`), an `App` whose files differ from its file log `App.files`, a version that
 differs from its registry fingerprint, and installs that nothing verified. It reads only the files whose size or time changed;
 `--files` reads all. `verify --fix` re-applies the integration, rebuilds a missing `App`, and restores changed files when `App.7z` is still
 there. For other changed files the message names the commands to choose from. When the only difference from the registry is a launcher (`install.cmd`, `manage.cmd`) written by an older gupkg,

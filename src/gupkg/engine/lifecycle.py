@@ -77,11 +77,11 @@ from ..model.settings import Settings
 from ..system.port import Mode
 from ..model.state import InstallRecord, Link, PackageView, Root
 from ..core import write_bytes_atomic
-from ..model.version import MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions
 from ..targets import ResolvedTarget, TargetRequest, resolve_target
 from ..report.events import Diagnostic, Error, Prompt, Step, Warning, emit, package_scope
 from ..launchers import write_launchers
-from ..report.logfile import prune_logs
+from ..report.logfile import expired_logs, prune_logs
 from ..services.safepath import remove_tree
 from .context import Engine
 from .definitions import refresh_definition
@@ -710,15 +710,18 @@ def _plan_one(engine: Engine, target: _Target) -> InstallPlan:
     view = _view(target)
     if request.operation == "uninstall":
         return plan_uninstall(request, view, context)
-    # Cleanup and link add their own details to the plan.
-    extra = {"cleanup": _cleanup_plan(engine, target, view).to_data()} if request.operation == "cleanup" else {}
+    # Cleanup and link add their own details to the plan; cleanup also a phase that names everything it would delete.
+    extra: dict[str, object] = {}
+    phases = (Phase("Resolve", (PlanStep(f"{request.operation} {view.name}"), PlanStep(context.describe()))),)
+    if request.operation == "cleanup":
+        cleanup_plan, steps = _describe_cleanup(engine, target, view)
+        extra = {"cleanup": cleanup_plan.to_data()}
+        phases = (*phases, Phase("Cleanup", steps))
     if request.operation == "link":
         extra = {"link": {"to": request.link_to, "unlink": request.unlink}}
     return InstallPlan(
         request.operation, view.name, view.path or context.package_dir(view.name), context.root, context.mode, None,
-        view.installed.version if view.installed else None, None, None, (),
-        (Phase("Resolve", (PlanStep(f"{request.operation} {view.name}"), PlanStep(context.describe()))),),
-        (), False, extra,
+        view.installed.version if view.installed else None, None, None, (), phases, (), False, extra,
     )
 
 
@@ -1396,18 +1399,61 @@ def _confirm(engine: Engine, question: str, *, allowed: bool = False, flag: str 
 
 def _cleanup(engine: Engine, target: _Target) -> PackageResult:
     """Plan and run ``cleanup`` for one package (never automatically, decision D43)."""
-    context = target.resolved.scope
     view = _view(target)
-    # Plan the cleanup, and find how an elevated launcher would locate gupkg.
     cleanup_plan = _cleanup_plan(engine, target, view)
+    return execute_cleanup(
+        engine, view, cleanup_plan, _another_gupkg_found(engine, target.resolved.scope), _copies_in_sources(target, view, cleanup_plan),
+    )
+
+
+def _another_gupkg_found(engine: Engine, context: Scope) -> bool:
+    """Return whether a launcher of the root would find a gupkg other than the bundled one, so that bundled copies may go."""
     path_value = next((value for name, value in engine.env.items() if name.upper() == "PATH"), None)
     judge = None
     if context.mode is Mode.SYSTEM:
         # An elevated launcher refuses a gupkg that standard users can change, so it would not find it (design 21.3, 21.8).
         judge = context.system.directory_untrusted_reason if context.system is not None else (lambda folder: "cannot be judged")
-    copies = {state.name: copy for state in view.local.versions
-              if state.name in cleanup_plan.drop_apps and (copy := find_copy(context, view.name, state)) is not None}
-    return execute_cleanup(engine, view, cleanup_plan, launchers_find_gupkg(context.root, path_value, judge), copies)
+    return launchers_find_gupkg(context.root, path_value, judge)
+
+
+def _copies_in_sources(target: _Target, view: PackageView, cleanup_plan: CleanupPlan) -> dict[str, Path]:
+    """Return, for every version that loses its ``App``, the folder in a source that has the same files, when there is one."""
+    return {state.name: copy for state in view.local.versions
+            if state.name in cleanup_plan.drop_apps and (copy := find_copy(target.resolved.scope, view.name, state)) is not None}
+
+
+def _describe_cleanup(engine: Engine, target: _Target, view: PackageView) -> tuple[CleanupPlan, tuple[PlanStep, ...]]:
+    """Return what ``cleanup --plan`` shows for one package: the plan, and a line for everything that goes or stays."""
+    cleanup_plan = _cleanup_plan(engine, target, view)
+    copies = _copies_in_sources(target, view, cleanup_plan)
+    steps: list[PlanStep] = []
+
+    # The files of versions: the unneeded one of two copies, then each App that can come back.
+    for version, needed in cleanup_plan.settle:
+        gone, stays = (ARCHIVE_NAME, "App") if needed else ("App", ARCHIVE_NAME)
+        steps.append(PlanStep(f"remove the {gone} of {version}, once {stays} is known to have the same files", "remove"))
+    for version in cleanup_plan.drop_apps:
+        why = f"its files are in {copies[version]}" if version in copies else "from then on this version depends on the vendor still having it"
+        steps.append(PlanStep(f"remove the App of {version}: {why}", "remove"))
+    if steps:
+        steps.append(PlanStep("(the run keeps an App that is in use, or whose files differ from the installed ones)"))
+
+    # What gupkg itself left behind, and the bundled copies, which go only when a launcher would find another gupkg.
+    steps += [PlanStep(f"remove the receipt of {version}", "remove") for version in cleanup_plan.drop_receipts]
+    steps += [PlanStep(f"remove the leftover work folder {name}", "remove") for name in cleanup_plan.drop_work]
+    if cleanup_plan.drop_bundled:
+        own = view.name.casefold() == "gupkg"
+        if own or not _another_gupkg_found(engine, target.resolved.scope):
+            why = "it is the populate script's input" if own else "no launcher of this root would find another gupkg"
+            steps.append(PlanStep(f"keep the bundled gupkg of {', '.join(cleanup_plan.drop_bundled)}: {why}"))
+            cleanup_plan = replace(cleanup_plan, drop_bundled=())
+        steps += [PlanStep(f"remove the bundled gupkg of {version}", "remove") for version in cleanup_plan.drop_bundled]
+
+    # Say so when nothing goes, then why the other Apps stay.
+    if cleanup_plan.empty:
+        steps.append(PlanStep("nothing to remove"))
+    steps += [PlanStep(f"keep the App of {version}: {why}") for version, why in cleanup_plan.kept_apps]
+    return cleanup_plan, tuple(steps)
 
 
 def _old_entries(engine: Engine, folder: Path) -> list[str]:
@@ -1475,35 +1521,60 @@ def cleanup_root(engine: Engine, context: Scope, settings: Settings) -> dict[str
     dict
         ``{"logs": [...], "registry_trees": [...]}``: the folders that were pruned or removed.
     """
-    # Retention values come from the settings of the run.
     done: dict[str, list[str]] = {"logs": [], "registry_trees": []}
-    keep_runs, keep_days = settings["logs.keep_runs"], settings["logs.keep_days"]
+    # Prune every log folder. The cleanup run already has its own log in the root's folder, and pruning keeps one run less
+    # than it is told so that a run that is about to start fits: telling it one more leaves `keep_runs` runs.
+    for folder in _log_folders(context):
+        prune_logs(folder, settings["logs.keep_runs"] + 1, settings["logs.keep_days"], engine.now())
+        done["logs"].append(str(folder))
+    # Remove the registry trees that nothing reads any more.
+    for tree in _old_registry_trees(engine, context, settings):
+        remove_tree(tree)
+        done["registry_trees"].append(str(tree))
+    return done
 
-    # The root's own run logs and every package's.
+
+def plan_cleanup_root(engine: Engine, context: Scope, settings: Settings) -> dict[str, list[str]]:
+    """Return what ``cleanup_root`` would delete, without deleting anything.
+
+    Parameters
+    ----------
+    engine : Engine
+        The machine and the callbacks of the run.
+    context : Scope
+        The root to look at.
+    settings : Settings
+        The settings that give the log retention and the configured registries.
+
+    Returns
+    -------
+    dict
+        ``{"log_files": [...], "registry_trees": [...]}``: the files and folders that would go.
+    """
+    keep_runs, keep_days = settings["logs.keep_runs"], settings["logs.keep_days"]
+    return {
+        "log_files": [str(item) for folder in _log_folders(context) for item in expired_logs(folder, keep_runs + 1, keep_days, engine.now())],
+        "registry_trees": [str(tree) for tree in _old_registry_trees(engine, context, settings)],
+    }
+
+
+def _log_folders(context: Scope) -> list[Path]:
+    """Return the log folders that exist in a root: its own and those of its packages."""
     folders = [context.log_dir]
     if context.root.is_dir():
         folders += [item / DATA_DIR_NAME / "logs" for item in context.root.iterdir() if item.is_dir() and not item.name.startswith(".")]
-    # Prune every existing log folder.
-    for folder in folders:
-        if folder.is_dir():
-            # The cleanup run already has its own log in the root's folder, and pruning keeps one run less than it
-            # is told so that a run that is about to start fits: telling it one more leaves `keep_runs` runs.
-            prune_logs(folder, keep_runs + 1, keep_days, engine.now())
-            done["logs"].append(str(folder))
+    return [folder for folder in folders if folder.is_dir()]
 
-    # Registry trees other than the active revision.
+
+def _old_registry_trees(engine: Engine, context: Scope, settings: Settings) -> list[Path]:
+    """Return the cached trees of the configured registries that are not the active revision."""
+    old: list[Path] = []
     for registry in settings.registries:
-        # Find the active revision of this registry and remove every other tree.
         cache = registry_cache_dir(context.root, registry.name)
-        trees = cache / "trees"
-        if not trees.is_dir():
-            continue
-        active = cache_state(cache, engine.scope).revision
-        for tree in trees.iterdir():
-            if tree.name != active:
-                remove_tree(tree)
-                done["registry_trees"].append(str(tree))
-    return done
+        if (cache / "trees").is_dir():
+            active = cache_state(cache, engine.scope).revision
+            old += [tree for tree in (cache / "trees").iterdir() if tree.name != active]
+    return old
 
 
 # ---------------------------------------------------------------------------
@@ -1523,7 +1594,8 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
     if request.against is not None:
         return _verify_against(view, context, request.against)
     owners = target.names.index().owners(view.name)
-    diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners)
+    places = effect_context(context, view.path, engine.effect_env) if view.path is not None else None
+    diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners, context=places)
     # With ``--fix``, run the repair plan for the fixable problems, then diagnose the repaired package again.
     fixed: list[str] = []
     if request.fix and diagnosis.installed and diagnosis.fixable:
@@ -1542,7 +1614,7 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
                 return outcome
         # Diagnose the repaired package again so the result shows what is left.
         view = target.catalog.describe(view.name)
-        diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners)
+        diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners, context=places)
     return _verify_result(view, context, diagnosis, fixed)
 
 

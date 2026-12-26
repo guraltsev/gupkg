@@ -243,14 +243,15 @@ gupkg tui <target> | gupkg manager ...     start gupkg-tui, gupkg-manager of thi
    the run warns and names `gupkg update NAME --refresh-recipe`, which replaces it with the registry's and saves the old
    one in `<root>\<name>\.gupkg\recipes\`. `gupkg-manager update --all --refresh-recipe` does it for every package.
 2. **Ask the vendor.** The tracker runs and its version is compared with the installed one and the local version directories.
-3. **Pick** the newest of the vendor's version, the packed versions in the folder sources (see Sources) and any newer local version that is already prepared (one left by
+3. **Pick** the newest of the vendor's version (without a recipe, the registry's newest version), the packed versions in the folder sources (see Sources) and any newer local version that is already prepared (one left by
    `--download-only`, or a version directory you added by hand).
 4. **Write and prepare** the version directory (`<root>\<name>\<version>\`): download, verify (see Checksums) and unpack.
 5. **Switch** `current` and re-apply the integration. The old version stays; `gupkg switch NAME OLD` goes back.
 
 `--check-only` stops after step 3 and writes nothing (status `update-available` or `up-to-date`). `--download-only` stops
 after step 4 (status `prepared`); a later `gupkg update NAME` switches to the prepared version. A package with no recipe
-only considers local versions and the folder sources, and says so. When the vendor cannot be asked (offline, a tracker error) and the registry pins a
+has no vendor to ask: it takes the highest of the local versions, those that the registry has of it and those in the folder
+sources, and says so. When the vendor cannot be asked (offline, a tracker error) and the registry pins a
 version newer than the installed one, or a folder source has one, the higher of these is installed, verified by its hash, with a warning
 that names the tracker's error; otherwise the package fails with that error. `NAME@VERSION` switches to that version, from the root, the registry or a
 folder source; the vendor is asked only when none of them has it.

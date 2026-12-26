@@ -1144,6 +1144,9 @@ def plan_look(
     if has_tracker:
         steps["Track"].append(PlanStep("run the recipe's [track] provider; compare with the local versions"))
         steps["Write"].append(PlanStep("render the pinned pkg.toml and write the version directory"))
+    elif view.registry is not None and view.registry.versions:
+        steps["Track"].append(PlanStep(f"compare the newest version of registry {view.registry.registry} with the local versions"))
+        steps["Write"].append(PlanStep("copy the registry's version in when it is newer"))
     if context.stores:
         steps["Track"].append(PlanStep(f"look for a newer packed version in {', '.join(map(str, context.stores))}"))
     if unfinished is not None:

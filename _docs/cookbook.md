@@ -185,7 +185,8 @@ explanation and an example, so adding a shim or a `PATH` entry means removing th
 its own once, `gupkg --root C:\Games settings set integration.start_menu "%APPDATA%\Microsoft\Windows\Start Menu\Games"`. A
 folder before each name is `adopt.shortcut_prefix` (empty by default) or `--prefix` for one call.
 
-The root is the folder two levels above, so nothing is copied. Uninstallers, links that point outside `App` and links to
+The root is the folder above the package, or above the grouping folders (marked with `gupkg-dir.toml`) that it is in, so
+nothing is copied: `C:\Games\Indie\Teardown\v1.0` becomes the package `Indie/Teardown` of the root `C:\Games`. Uninstallers, links that point outside `App` and links to
 missing files are skipped, and each skip is listed with its reason. A link into `current\App` or into the `App` of another
 version of the same package is read as a link into this `App`, and the output says so for each such shortcut. Links that start
 the same program with the same arguments make one shortcut (the first found); the others are listed as skipped. The root must
@@ -266,6 +267,7 @@ gupkg cleanup <name> --keep 2          :: drop old Apps, receipts and logs; neve
 ## Free disk space
 
 ```bat
+gupkg cleanup --plan                   :: list everything the next line would delete, and why the rest stays; deletes nothing
 gupkg cleanup                          :: the run's root: non-current Apps, receipts, work folders, logs
 gupkg cleanup --bundled                :: also drop bundled gupkg copies in version directories (where `gupkg-location` or `PATH` would find another gupkg)
 ```
