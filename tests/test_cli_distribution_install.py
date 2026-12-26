@@ -36,6 +36,7 @@ def test_installing_a_version_folder_of_a_root_uses_that_root_but_a_folder_witho
     """Two levels above the version folder a `.gupkg` folder makes that folder the root (its settings apply); without one nothing is inferred."""
     # Arrange: a root marked by ``.gupkg`` with its own settings, and a distribution inside it.
     games = tmp_path / "Games"
+    cli_world.fake.untrusted_dirs = {games}
     (games / ".gupkg").mkdir(parents=True)
     (games / ".gupkg" / "settings.toml").write_text(
         f"schema = 5\n[integration]\nbin = '{games / 'bin'}'\nstart_menu = '{games / 'sm'}'\n", encoding="utf-8"

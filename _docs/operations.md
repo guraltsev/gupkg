@@ -61,7 +61,8 @@ layers, lowest priority first:
 There is no system layer for a user run and no user layer for a system run, and no machine-wide policy: each mode has its own
 settings, registry cache, state and logs and never reads the other's. `[roots]` (keys `system` and `user`) is read only from
 layers 2 and 4, never from a root's own file, because a root cannot name itself. A bundled gupkg reads the same files when they
-exist. The root of the run comes from `--root DIR` first (in system mode it must be admin-only), then from a fixed chain per mode
+exist. The root of the run comes from `--root DIR` first (in system mode it must be admin-only), then from the root that the targets stand in when
+they are paths (a folder that holds `.gupkg`; refused when the mode may not use it), then from a fixed chain per mode
 (system: the root of the installed system gupkg, `[roots].system` of `$App\settings.toml`, `C:\opt`; user: `[roots].user` of
 `--settings`, the root this gupkg is installed in when it is not admin-only, `[roots].user` of `$App\settings.toml`,
 `%USERPROFILE%\opt`); the Resolve phase prints the root and what named it. Commands: `gupkg settings show` (every effective value and the layer

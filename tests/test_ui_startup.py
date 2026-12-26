@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from gupkg.scope import NOT_ADMIN_ONLY_REFUSAL
 from gupkg.system.port import Mode
+from gupkg_tui.app import TuiApp
+from gupkg_tui.cli import main as tui_main
 from gupkg_ui.startup import StartupError, build_environment, shorten_path
 from gupkg.settingsload import SOURCE_ROOT_OPTION
 from tests.support.mode import Machine
@@ -72,6 +75,23 @@ def test_root_names_the_root_of_the_run_and_is_relayed_to_every_call(tmp_path: P
 
     assert env.scope.root == chosen and env.scope.root_source == SOURCE_ROOT_OPTION and env.scope.mode is Mode.USER
     assert env.client.root_options == ("--root", str(chosen))
+
+
+def test_the_package_view_opened_on_a_folder_works_on_the_root_that_folder_stands_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``gupkg-tui PATH``, which is what a package's ``manage.cmd`` runs, needs no ``--root``: the scope is on the folder's root and every ``gupkg`` call is told so."""
+    games = tmp_path / "Games"
+    machine = Machine(tmp_path, installed=True, untrusted={games})
+    (games / ".gupkg").mkdir(parents=True)
+    version = machine.package(games, "demo", record="user", installed=True) / "1.0.0"
+    terminal = SimpleNamespace(isatty=lambda: True, write=len, flush=lambda: None)
+    opened: list[TuiApp] = []
+    monkeypatch.setattr(TuiApp, "run", lambda app: opened.append(app))
+
+    code = tui_main([str(version)], location=machine.location, system=machine.fake, env=machine.env, command=("gupkg",), stdin=terminal, stdout=terminal, stderr=terminal)
+
+    assert code == 0
+    [app] = opened
+    assert app.env.scope.root == games and app.env.client.root_options == ("--root", str(games))
 
 
 def test_an_elevated_run_with_a_root_that_standard_users_can_change_stops_at_startup_and_creates_nothing(tmp_path: Path) -> None:

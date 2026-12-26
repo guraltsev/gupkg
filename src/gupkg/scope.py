@@ -6,7 +6,7 @@ Nothing selects a mode after this point; every subsystem receives the ``Scope`` 
 
 Usage and API
 -------------
-``build_scope(system=..., env=..., location=..., root_option=..., settings_path=..., read_text=...)`` returns the frozen
+``build_scope(system=..., env=..., location=..., root_option=..., settings_path=..., targets=..., read_text=...)`` returns the frozen
 ``gupkg.model.scope.Scope``; ``build_scope_and_layers`` also returns the report of each settings layer. It raises ``ModeRefused`` (exit code 2) when an elevated gupkg runs from a tree that standard
 users can change, and ``gupkg.model.settings.SettingsError`` when a settings layer or ``--root`` is unusable.
 
@@ -14,7 +14,8 @@ Implementation Approach
 -----------------------
 An elevated run judges its own gupkg tree first and reads nothing before that, so a user-writable gupkg never lets
 a file that a standard user can change decide anything for an administrator. Then the root comes from
-``gupkg.settingsload.resolve_root`` (its fallback chain differs per mode) and the settings from
+``--root``, else from the root that the run's path targets stand in, else from the rest of the chain of
+``gupkg.settingsload.resolve_root`` (it differs per mode), and the settings from
 ``gupkg.settingsload.load_mode_settings``. This is the one place that asks whether the process is elevated.
 
 See Also
@@ -25,12 +26,22 @@ gupkg.settingsload : the root fallback chain and the settings layers.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
+from .catalog.catalog import CatalogError, parse_selector
+from .catalog.local import canonical_path, root_of_path
 from .model.scope import DefaultFolders, ModeRefused, Scope, make_scope
 from .selfmgmt.location import RunningGupkg
-from .settingsload import LayerReport, load_mode_settings, read_root_layers, read_text_file, resolve_root
+from .settingsload import (
+    SOURCE_TARGET,
+    LayerReport,
+    RootChoice,
+    load_mode_settings,
+    read_root_layers,
+    read_text_file,
+    resolve_root,
+)
 from .system.port import Mode, System, is_elevated_run
 
 # Refusal text shared by every check that finds an elevated gupkg running from a tree users can change.
@@ -90,6 +101,7 @@ def build_scope_and_layers(
     location: RunningGupkg,
     root_option: Path | None = None,
     settings_path: Path | None = None,
+    targets: Iterable[str] = (),
     read_text: Callable[[Path], str | None] = read_text_file,
 ) -> tuple[Scope, tuple[LayerReport, ...]]:
     """Build the scope of this process and return it with the report of every settings layer.
@@ -106,6 +118,8 @@ def build_scope_and_layers(
         ``--root DIR``.
     settings_path : Path, optional
         ``--settings FILE``; refused in system mode.
+    targets : iterable of str, optional
+        The packages the run names. Without ``--root``, paths that all stand in one root select that root; targets in different roots are refused.
     read_text : callable, optional
         Returns a file's text, or ``None`` when it does not exist; tests record what is read.
 
@@ -117,9 +131,11 @@ def build_scope_and_layers(
     Raises
     ------
     ModeRefused
-        If the process is elevated and the gupkg tree is not admin-only.
+        If the process is elevated and the gupkg tree is not admin-only, or the targets stand in a root this mode may not use.
     gupkg.model.settings.SettingsError
         If a layer or ``--root`` is invalid, or ``--settings`` is given in system mode.
+    ValueError
+        If the targets are in different roots.
     """
     # An elevated run judges its own tree before reading any settings.
     mode = process_mode(system)
@@ -135,6 +151,8 @@ def build_scope_and_layers(
         mode, root_option=root_option, installed_root=installed_root, app_layer=app_layer, cli_layer=cli_layer,
         env=env, system=system,
     )
+    if root_option is None:
+        choice = _root_of_targets(targets, choice, mode, system) or choice
 
     # Load the full settings that belong to the chosen root.
     loaded = load_mode_settings(
@@ -152,6 +170,7 @@ def build_scope(
     location: RunningGupkg,
     root_option: Path | None = None,
     settings_path: Path | None = None,
+    targets: Iterable[str] = (),
     read_text: Callable[[Path], str | None] = read_text_file,
 ) -> Scope:
     """Build the scope of this process: the mode of its token, its root and its settings.
@@ -168,6 +187,8 @@ def build_scope(
         ``--root DIR``.
     settings_path : Path, optional
         ``--settings FILE``; refused in system mode.
+    targets : iterable of str, optional
+        The packages the run names. Without ``--root``, paths that all stand in one root select that root; targets in different roots are refused.
     read_text : callable, optional
         Returns a file's text, or ``None`` when it does not exist.
 
@@ -179,20 +200,56 @@ def build_scope(
     Raises
     ------
     ModeRefused
-        If the process is elevated and the gupkg tree is not admin-only.
+        If the process is elevated and the gupkg tree is not admin-only, or the targets stand in a root this mode may not use.
     gupkg.model.settings.SettingsError
         If a layer or ``--root`` is invalid, or ``--settings`` is given in system mode.
+    ValueError
+        If the targets are in different roots.
 
     See Also
     --------
     build_scope_and_layers : <function> The same build, which also returns the settings layer reports.
     """
     return build_scope_and_layers(
-        system=system, env=env, location=location, root_option=root_option, settings_path=settings_path, read_text=read_text,
+        system=system, env=env, location=location, root_option=root_option, settings_path=settings_path, targets=targets,
+        read_text=read_text,
     )[0]
 
 
 # --- supporting helpers ---
+
+
+def _root_of_targets(targets: Iterable[str], chosen: RootChoice, mode: Mode, system: System) -> RootChoice | None:
+    """Return the one root that every target stands in, or ``None`` when that is *chosen* already.
+
+    A name and a path that stands in no root (a download, which ``install`` copies in) belong to *chosen*. Targets in different roots are
+    refused, because a run works on one root. A root this mode may not use is refused, not passed over: ``install`` would otherwise copy the package into the run's own root.
+    """
+    # Note the root of every target, with the first target in it for the message.
+    roots: dict[str, tuple[Path, str]] = {}
+    for target in targets:
+        try:
+            selector = parse_selector(target)
+        except CatalogError:
+            return None
+        root = (root_of_path(selector.path) if selector.path is not None else None) or chosen.path
+        roots.setdefault(canonical_path(root), (root, target))
+    if len(roots) > 1:
+        places = "; ".join(f"{target} in {root}" for root, target in roots.values())
+        raise ValueError(f"the targets are in different roots, and a run works on only one: {places}. Run gupkg once for each root")
+    if not roots or canonical_path(chosen.path) in roots:
+        return None
+    [(root, target)] = roots.values()
+
+    # A system run uses only an admin-only root and a user run only one that is not; a root that cannot be judged is not admin-only.
+    try:
+        admin_only = system.directory_untrusted_reason(root) is None
+    except OSError:
+        admin_only = False
+    if admin_only is not (mode is Mode.SYSTEM):
+        kind = "admin-only, so only an elevated run can use it" if admin_only else "not admin-only, so an elevated run cannot use it"
+        raise ModeRefused(f"{target} is not inside this scope's root ({chosen.path}). It stands in the root {root}, which is {kind}")
+    return RootChoice(root, SOURCE_TARGET)
 
 
 def _require_admin_only_tree(location: RunningGupkg, system: System) -> None:

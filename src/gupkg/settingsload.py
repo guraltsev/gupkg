@@ -49,6 +49,8 @@ SETTINGS_FILE_NAME = "settings.toml"
 # Labels reported as ``RootChoice.source``: what named the root of the run.
 # The root came from the ``--root`` option.
 SOURCE_ROOT_OPTION = "--root"
+# The root is the one that the run's path targets stand in (``gupkg.scope`` finds it).
+SOURCE_TARGET = "the root the target is in"
 # The root is the one the installed system gupkg lives in.
 SOURCE_INSTALLED_SYSTEM = "the installed system gupkg"
 # The root is the one the running (user-mode) gupkg is installed in.

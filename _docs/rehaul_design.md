@@ -513,9 +513,8 @@ A local package root needs no registry and no settings entry:
   root, a version directory or `current` can be given to any command.
 - **A path is inside the run's root, or it is a distribution folder that is
   copied in** (section 21.4). A path into the other mode's root is "not in
-  this scope" (exit code 2). No other folder becomes a root on the fly: a folder that should
-  stay where it is becomes the root of its own user scope (`--root`, section
-  21.4).
+  this scope" (exit code 2). A path into another root of the same mode selects that root (section 6.1, D57). No other folder becomes
+  a root on the fly: a folder that should stay where it is becomes the root of its own user scope (`--root`, section 21.4).
 - **`gupkg pkg new <name>` scaffolds a local package.** It creates a version
   directory, or a tracker with `--track github:owner/repo`.
 
@@ -582,6 +581,17 @@ This section is the model of issue 035. The owner confirmed D47–D55 on 2026-10
   | 4 | built-in `C:\opt` | `[roots].user` of `$App\settings.toml` |
   | 5 | — | built-in `%USERPROFILE%\opt` |
 
+  - **A path target selects the root it stands in** (D57). This source comes right after `--root`, before row 2, in both modes. It applies when
+    every target of the run is a path and all of them stand in the same root; a run of names only is not affected.
+    - **Targets in different roots are refused** with exit code 2 before anything changes, because a run works on one root. A name, and a path that
+      stands in no root (a download), count as in the run's own root, so neither can be mixed with a path into another root. With `--root` the
+      root is given and this check does not apply.
+    - **What a root is:** a folder that holds a `.gupkg` folder and is not itself a package (a package has a `.gupkg` folder too). It is looked for
+      directly above the package folder, or above its marked grouping folders. A download folder has no `.gupkg`, so it is never a root and an
+      unzipped distribution is still copied in (section 21.4).
+    - **The mode still decides:** a system run accepts only an admin-only root, a user run only one that is not. Any other root is refused with
+      exit code 2 and is not passed over, because `install` would then copy the package into the run's own root.
+    - `gupkg-tui PATH` follows the same rule and passes the root it found as `--root` to every `gupkg` it starts.
   - **User row 3** (owner's answer Q11): a gupkg installed in `E:\opt` or `D:\tools\opt` manages that root when started from there, without `--root`. A standard user who runs the system gupkg's program does not get `C:\opt` from this row, because that root is admin-only, so no system data is read.
   - **One fallback of the earlier design is dropped.** The system root's `settings.toml` no longer moves the user root, because reading it from a user run is exactly the cross-mode read that D50 forbids.
   - **`[roots]` is never read from a root's own `.gupkg\settings.toml`.** A root cannot name itself, so such a key there is a settings error.
@@ -2390,6 +2400,7 @@ old text stays in those rows.
 | D54 | No migration code in the repository, core or not. A package folder without an install record is `broken`, with "reinstall" as the fix (Q13). | Replaces: D33, D45 (`migrate` command), design §18 |
 | D55 | A package declares the modes it may be installed in: system only (drivers, services, machine-wide state), user only, or both (the default). A portable package is user only. The planner refuses a version on a mode it does not allow, before any work, and the message never names the other mode's locations. `list --available` and `a` show packages the mode cannot install, marked, with the reason (Q14). `uninstall`, `check` and `cleanup` are never refused by it. | Replaces: the mode part of `modes` in design §6.2 |
 | D56 | **`check-updates` has two sources, and the registry is authoritative** (owner's decision, 2026-11-06). `--check-registry` is on by default and synchronises the registry first; `--check-upstream` is off by default, except for a package with nothing pinned in the registry. Each source is compared with the local version directories only. When both are on and offer different versions the user is asked; `--no-input` and `--yes` take the registry's. A run may not end with a package root that has no version directory, except under `--check-only`, which writes no version. The default sources are the setting `check_updates.sources` of the root (`registry`, `upstream`, `both`); the options override it, and an option that switches one source off leaves the other on. With nothing newer on offer, a check populates a newest version that has no `App`, and a run that may not download warns about it. | The tracker is always run and its result is compared with local and registry versions, so a version the registry pins but the root lacks reports `no-new-version` and leaves the root empty; `--prefer-registry` and `--prefer-upstream` |
+| D57 | **A path target selects the root it stands in** (owner's request, 2026-12-26). Without `--root`, when every target is a path into one root, that root is the run's, for every command and for `gupkg-tui`. A root is a folder that holds `.gupkg` and is not a package. A root the mode may not use, and targets in different roots, are refused (exit code 2), never passed over. | Extends: D48. Replaces: the same rule for `install` only |
 
 There are no open questions. The six questions of the first draft were
 answered by the owner on 2026-10-22: the default portable root (D42), the
@@ -2688,9 +2699,9 @@ folder can be deleted afterwards.
   (section 9.2).
 - **Nothing is installed in place, and no folder becomes a root on the fly** (owner's answer
   Q1). A folder that should stay where it is becomes the root of its own user
-  scope: `gupkg install <folder> --root <folder above name>`. Its launchers
-  already treat `%~dp0..\..` as the root, so a bundled install in place needs
-  no new mechanism. The user root's manager does not list such a folder: it
+  scope: `gupkg install <folder> --root <folder above name>`. From then on the folder
+  holds `.gupkg`, so its launchers need no `--root`: they pass their own folder, and gupkg finds the root
+  from that path (section 6.1, D57). The user root's manager does not list such a folder: it
   is another scope.
 - **User mode.** The unzipped launcher runs non-elevated. Its
   root is the extraction folder, which has no `gupkg-location` file, so the bundled

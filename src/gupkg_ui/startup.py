@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from gupkg.model.scope import ModeRefused, Scope
 from gupkg.model.settings import SettingsError
 from gupkg.selfmgmt.location import RunningGupkg, locate_running_gupkg
+from gupkg.settingsload import SOURCE_TARGET
 from gupkg.system.fake import FakeSystem
 from gupkg.system.port import System
 from gupkg.system.windows import WindowsSystem
@@ -181,6 +182,7 @@ def add_root_options(parser: argparse.ArgumentParser) -> None:
 def build_environment(
     args: argparse.Namespace,
     *,
+    targets: Iterable[str] = (),
     location: RunningGupkg | None = None,
     system: System | None = None,
     env: Mapping[str, str] | None = None,
@@ -193,6 +195,8 @@ def build_environment(
     ----------
     args : Namespace
         The parsed options; ``settings``, ``root`` and ``sandbox`` are read when present.
+    targets : iterable of str, optional
+        The packages the program was opened on; without ``--root``, a path selects the root it stands in.
     location : RunningGupkg, optional
         Where this gupkg lives; found from the loaded packages by default.
     system : System, optional
@@ -231,13 +235,16 @@ def build_environment(
         program = tuple(command) if command is not None else (str(sibling_launcher(where)),)
     except ClientError as error:
         raise StartupError(str(error)) from error
-    # The root options are relayed to every call, then the settings are loaded with the same options.
-    options = (*(("--settings", str(settings_path)) if settings_path is not None else ()), *(("--root", str(root_option)) if root_option is not None else ()), *(("--sandbox", str(sandbox)) if sandbox is not None else ()))
+    # Load the settings of the run's scope.
     try:
-        settings = load_ui_settings(settings_path=settings_path, root_option=root_option, env=environment, location=where, system=machine)
+        settings = load_ui_settings(settings_path=settings_path, root_option=root_option, targets=targets, env=environment, location=where, system=machine)
     except ModeRefused as error:
         raise StartupError(str(error)) from error
     except (SettingsError, OSError, ValueError) as error:
         raise StartupError(f"cannot read the settings: {error}") from error
+    # The root options are relayed to every call; a root found from the targets goes as ``--root``, so every call works on the root shown here.
+    if settings.scope.root_source == SOURCE_TARGET:
+        root_option = settings.root
+    options = (*(("--settings", str(settings_path)) if settings_path is not None else ()), *(("--root", str(root_option)) if root_option is not None else ()), *(("--sandbox", str(sandbox)) if sandbox is not None else ()))
     # Everything the program needs is bundled into one environment.
     return UiEnvironment(Client(program, options, environment), settings, where, machine, environment, reads)

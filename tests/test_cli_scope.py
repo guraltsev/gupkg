@@ -3,7 +3,8 @@
 Behavior covered: a normal process installs into the user root and an elevated one into the system root, neither run taking a
 flag; ``--mode`` in any position and ``system:`` / ``user:`` target prefixes are usage errors (exit code 2) and change nothing; an
 elevated run whose gupkg tree standard users can change fails at launch with exit code 2, before any root is opened or written;
-``--root`` names the root and is reported as the source; the Resolve phase, the run log and the package log name the mode, the
+``--root`` names the root and is reported as the source; without it, a target given as a path selects the root it stands in, unless the mode
+may not use that root or the targets are in different roots (exit code 2, nothing copied); the Resolve phase, the run log and the package log name the mode, the
 root and the source (``<mode> root <path> (<source>)``); a root-wide ``cleanup`` prunes the run's root only; an elevated run writes its
 events file into the system root and may copy a distribution folder in; a gupkg installed in another root than the run's is refused by ``self update`` with a clear
 message.
@@ -22,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from gupkg.catalog.local import GROUP_MARKER
 from gupkg.engine.locks import Holder, lock_path, render_lock
 from gupkg.model.scope import SYSTEM_ONLY_REFUSAL
 from tests.support.cli import CliWorld
@@ -108,6 +110,87 @@ def test_root_names_the_root_and_is_the_reported_source(tmp_path: Path, cli_worl
     assert result.code == 0, result.err
     assert (other / "tool" / "current").is_dir() and not (cli_world.user / "tool").exists()
     assert f"user root {other} (--root)" in result.out
+
+
+def games_root(tmp_path: Path, *, elevated: bool = False, admin_only: bool = False) -> tuple[CliWorld, Path]:
+    """Return a world and a second root ``Games`` that holds the package ``demo`` 1.0.0; standard users can change it unless *admin_only*."""
+    games = tmp_path / "Games"
+    world = CliWorld(tmp_path, elevated=elevated)
+    if not admin_only:
+        world.fake.untrusted_dirs = {games}
+    (games / ".gupkg").mkdir(parents=True)
+    world.machine.package(games, "demo", record="user", installed=True)
+    return world, games
+
+
+@pytest.mark.parametrize("below", ["demo", "demo/1.0.0", "demo/current"], ids=["package", "version", "current"])
+def test_a_path_target_selects_the_root_it_stands_in(tmp_path: Path, below: str) -> None:
+    """A package folder, a version folder and ``current`` all name their package's root, whatever the command; no ``--root`` is needed."""
+    world, games = games_root(tmp_path)
+
+    result = world.cli("info", str(games / below), "--json")
+
+    assert result.code == 0, result.err
+    assert result.document()["packages"][0]["name"] == "demo"
+
+
+def test_a_path_target_below_a_marked_grouping_folder_selects_the_root_above_it(tmp_path: Path) -> None:
+    """The package keeps its grouped name, ``shooters/quake``; the grouping folder is not taken for the root."""
+    world, games = games_root(tmp_path)
+    world.machine.package(games / "shooters", "quake", record="user", installed=True)
+    (games / "shooters" / GROUP_MARKER).touch()
+
+    result = world.cli("info", str(games / "shooters" / "quake"), "--json")
+
+    assert result.code == 0, result.err
+    assert result.document()["packages"][0]["name"] == "shooters/quake"
+
+
+def test_a_package_folder_is_never_taken_for_a_root(tmp_path: Path) -> None:
+    """A package has a ``.gupkg`` folder too, so a folder inside one is still outside the run's root, and is refused."""
+    world, games = games_root(tmp_path)
+    (games / "demo" / "saves").mkdir()
+
+    result = world.cli("info", str(games / "demo" / "saves"))
+
+    assert result.code == 2 and f"is not inside this scope's root ({world.user})" in result.err
+
+
+@pytest.mark.parametrize("elevated", [False, True], ids=["user-run-admin-only-root", "elevated-run-user-writable-root"])
+def test_a_path_into_a_root_the_mode_may_not_use_is_refused_and_never_copied(tmp_path: Path, elevated: bool) -> None:
+    """``install`` copies a loose version folder in, but not one that stands in a root of the other kind: exit code 2, and both roots stay as they were."""
+    world, games = games_root(tmp_path, elevated=elevated, admin_only=not elevated)
+    own = world.system_root if elevated else world.user
+    before = tree_snapshot(games)
+
+    result = world.cli("install", str(games / "demo" / "1.0.0"), "--yes")
+
+    assert result.code == 2 and f"is not inside this scope's root ({own})" in result.err
+    assert tree_snapshot(games) == before and not (own / "demo").exists()
+
+
+@pytest.mark.parametrize("other", ["name", "download", "third-root"], ids=["name", "download", "third-root"])
+def test_targets_in_different_roots_are_refused_before_anything_changes(tmp_path: Path, other: str) -> None:
+    """Targets in different roots stop the run with exit code 2, both roots are named and nothing is copied.
+
+    A name and a loose download belong to the run's own root, so neither can be mixed with a path into another root.
+    """
+    world, games = games_root(tmp_path)
+    world.publish("tool", "1.0.0")
+    third = tmp_path / "Third"
+    (third / ".gupkg").mkdir(parents=True)
+    second, its_root = {
+        "name": lambda: ("tool", world.user),
+        "download": lambda: (str(world.machine.distribution("loose")), world.user),
+        "third-root": lambda: (str(world.machine.package(third, "extra") / "1.0.0"), third),
+    }[other]()
+    before = tree_snapshot(tmp_path)
+
+    result = world.cli("install", second, str(games / "demo" / "1.0.0"), "--yes", "--skip-checksum")
+
+    assert result.code == 2 and "different roots" in result.err
+    assert str(games) in result.err and str(its_root) in result.err
+    assert tree_snapshot(tmp_path) == before
 
 
 def test_the_resolve_line_and_the_logs_name_the_mode_the_root_and_the_source(cli_world: CliWorld) -> None:

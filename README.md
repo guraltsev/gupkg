@@ -264,7 +264,9 @@ document is pure ASCII, whatever the code page.
 ### Scopes and install modes
 
 A run's scope is the mode of its process plus one root. `--root DIR` (before the command) works on another root of the same
-mode; in system mode the folder must be admin-only. The root otherwise comes from a fixed chain, first match wins: in system
+mode; in system mode the folder must be admin-only. Without `--root`, targets given as paths select the root they stand in (a folder that
+holds `.gupkg`), so `gupkg info D:\Games\mygame` and a package's own `manage.cmd` work on the root `D:\Games`. A root the run's mode may not use is
+refused, and so are targets in different roots: run gupkg once for each root. The root otherwise comes from a fixed chain, first match wins: in system
 mode the root of the installed system gupkg, `[roots].system` of `$App\settings.toml`, `C:\opt`; in user mode `[roots].user` of
 `--settings PATH`, the root the running gupkg is installed in (when that root is not admin-only), `[roots].user` of
 `$App\settings.toml`, `%USERPROFILE%\opt`. A root's own `settings.toml` never names a root. The Resolve phase prints the root and

@@ -82,7 +82,7 @@ def main(
         return 2
     # Build the run's environment (sibling gupkg, scope, settings).
     try:
-        environment = build_environment(args, location=location, system=system, env=env, command=command)
+        environment = build_environment(args, targets=[target], location=location, system=system, env=env, command=command)
     except StartupError as error:
         print(f"{PROGRAM}: error: {error}", file=err)
         return error.code

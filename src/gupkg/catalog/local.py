@@ -327,6 +327,36 @@ def scan_root(root: Root, *, max_depth: int = 8) -> RootScan:
     return RootScan(tuple(packages), tuple(diagnostics))
 
 
+def root_of_path(path: str | os.PathLike[str]) -> Path | None:
+    """Return the root that the package named by *path* stands in, or ``None`` when it stands in none.
+
+    Parameters
+    ----------
+    path : str or path-like
+        A package folder, a version or tracker directory, or ``current``; it need not exist.
+
+    Returns
+    -------
+    Path or None
+        The folder above the package, or above its marked grouping folders, when that folder is a root.
+
+    Notes
+    -----
+    A root is a folder that holds a ``.gupkg`` folder and is not itself a package: packages have a ``.gupkg`` folder too. A download
+    folder has none, so a package unzipped there stands in no root.
+    """
+    # Find the package folder lexically, so ``current`` is not followed.
+    package = Path(os.path.abspath(strip_extended_prefix(os.fspath(Path(path).expanduser()))))
+    if package.name.casefold() == CURRENT_DIR_NAME or (package / MANIFEST_NAME).is_file():
+        package = package.parent
+
+    # Climb through marked grouping folders only, the ones ``scan_root`` descends through.
+    folder = package.parent
+    while (folder / GROUP_MARKER).is_file() and folder.parent != folder:
+        folder = folder.parent
+    return folder if (folder / DATA_DIR_NAME).is_dir() and not looks_like_package(folder) else None
+
+
 def looks_like_package(path: Path) -> bool:
     """Return whether the folder *path* is a package root.
 

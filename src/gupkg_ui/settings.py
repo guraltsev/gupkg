@@ -20,7 +20,7 @@ folder is admin-only): the ``System`` protocol has no implementation apart from 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,6 +80,7 @@ def load_ui_settings(
     *,
     settings_path: Path | None = None,
     root_option: Path | None = None,
+    targets: Iterable[str] = (),
     env: Mapping[str, str] | None = None,
     location: RunningGupkg | None = None,
     system: System | None = None,
@@ -92,6 +93,8 @@ def load_ui_settings(
         ``--settings PATH``, the highest layer.
     root_option : Path, optional
         ``--root DIR``, the first source of the root chain.
+    targets : iterable of str, optional
+        The packages the program was opened on; without ``--root``, a path selects the root it stands in.
     env : mapping, optional
         The environment; ``os.environ`` by default.
     location : RunningGupkg, optional
@@ -115,7 +118,7 @@ def load_ui_settings(
     machine = system or WindowsSystem()
     environment = dict(os.environ if env is None else env)
 
-    scope = build_scope(system=machine, env=environment, location=where, root_option=root_option, settings_path=settings_path)
+    scope = build_scope(system=machine, env=environment, location=where, root_option=root_option, settings_path=settings_path, targets=targets)
     return UiSettings(scope.settings, environment, scope)
 
 
