@@ -242,6 +242,30 @@ def test_a_version_of_an_older_gupkg_gets_a_log_only_when_its_receipt_still_agre
 
 
 @pytest.mark.unit
+def test_verify_compares_the_files_even_where_it_may_not_write_the_log(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A standard user may read a system root only: verify still judges its App, and leaves the log to a run that may write it."""
+    # Arrange: the state that an older gupkg leaves, in a folder that refuses new files.
+    world.publish("tool", "1.0")
+    assert do(world, "install", "tool").ok
+    folder = world.user / "tool" / "1.0"
+    files = app_files(folder / "App")
+    update_receipt(world.user / "tool", "1.0", {"app": {"recorded": True, "count": len(files), "fingerprint": aggregate_digest(files), "files": files}})
+    (folder / "App.files").unlink()
+
+    def refuse(*_args: object) -> None:
+        """Refuse like Windows does."""
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr("gupkg.engine.filelog.write_bytes_atomic", refuse)
+
+    unchanged = do(world, "verify", "tool")
+    (folder / "App" / "app.exe").write_text("changed", encoding="utf-8")
+    changed = do(world, "verify", "tool")
+
+    assert unchanged.ok and not changed.ok and "app.exe" in changed.error["message"]
+
+
+@pytest.mark.unit
 def test_the_quick_check_trusts_size_and_time_and_the_full_one_reads_every_file(world: World) -> None:
     """A change that keeps size and time is found by `verify --files` only, which shows that the quick check does not read the file."""
     world.publish("tool", "1.0", members={"app.exe": "aaaa", "b.dll": "bbbb"})

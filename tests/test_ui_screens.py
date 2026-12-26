@@ -298,7 +298,7 @@ def test_the_a_key_lists_the_registry_packages_that_are_not_installed_and_a_seco
     # Assert: the hint, the status line and the rows describe the available packages.
     hint, status, rows = seen["shown"]
     assert "a hide" in hint
-    assert "3 available in the registry" in status and "2 packages" in status and status.startswith("user · ")
+    assert "3 available from the sources" in status and "2 packages" in status and status.startswith("user · ")
     assert rows and "available" in rows[0]
     assert recorded_fake.read_calls() == ["list", "registry status", "list", "list --available", "registry status", "list", "registry status"]
     assert recorded_fake.calls() == []

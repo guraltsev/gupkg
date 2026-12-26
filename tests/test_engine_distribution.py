@@ -4,8 +4,8 @@ Behaviour covered: a distribution folder with no registry fingerprint is install
 matching fingerprint it is labelled *verified against registry main*; with a mismatching one the install is refused and the
 machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch, except that a launcher written by an older
 gupkg is a fixable ``launchers`` problem that ``verify --fix`` writes again (anything else that differs keeps it a mismatch); the copy
-never overwrites a diverging directory; an invalid copied recipe names its file and how to get the registry's again; the Mark of the Web is not copied and the receipt records it; a registry-only package is copied in with its tracker; a registry that has only a tracker is
-copied and the install stops with a hint.
+never overwrites a diverging directory; an invalid copied recipe names its file and how to get the registry's again; the Mark of the Web is not copied and the receipt records it; a registry-only package is copied in with its tracker when
+the vendor cannot be asked, and with no pinned version either the install fails and leaves nothing.
 
 Real: the engine, the distribution copy, the registry cache layout and real folders. Mocked: ``FakeSystem``.
 Out of scope: bundled launchers and the bootstrap, publishing fingerprints.
@@ -297,7 +297,7 @@ def test_an_unmarked_distribution_is_recorded_as_unmarked(world: World) -> None:
 
 
 def test_a_registry_only_package_is_copied_in_with_its_tracker(world: World) -> None:
-    """Installing a registry-only name creates the package root, copies the newest pinned version and the tracker, and installs."""
+    """While the vendor cannot be asked, a registry-only name gets the newest pinned version and the tracker."""
     tracker = world.tracker("tool", root=world.base / "scratch").joinpath("pkg.toml").read_text(encoding="utf-8")
     world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "old"}, "1.1.0": {"app.exe": "new"}}, "tracker": tracker, "tables": SHIM}})
 
@@ -410,16 +410,14 @@ def test_a_registry_version_copied_into_a_bundled_install_carries_the_packages_o
     assert (new / "gupkg" / "gupkg.cmd").is_file() == (not location) and not (new / "install.cmd").exists()
 
 
-def test_a_registry_with_only_a_tracker_copies_it_and_stops_with_a_hint(world: World) -> None:
-    """Case R with no pinned version: the tracker is copied in and the install says to run `update --download-only` first."""
+def test_a_first_install_that_can_ask_nobody_fails_and_leaves_no_package(world: World) -> None:
+    """Case R with no pinned version and no vendor: the error is the vendor's, and the copied tracker is taken back."""
     tracker = world.tracker("tool", root=world.base / "scratch").joinpath("pkg.toml").read_text(encoding="utf-8")
     world.registry({"tool": {"versions": {}, "tracker": tracker}})
-    world.fake.fetch_log.clear()
 
     result = world.one("install", "tool")
 
-    assert not result.ok and "update tool --download-only" in result.error["message"] and world.fake.fetch_log == []
-    assert (world.user / "tool" / "_check_updates" / "pkg.toml").is_file() and not (world.user / "tool" / "current").exists()
+    assert not result.ok and result.error["code"] == "track-failed" and not (world.user / "tool").exists()
 
 
 def test_an_administrator_installs_a_distribution_system_wide_from_an_admin_only_copy(elevated_world: World) -> None:

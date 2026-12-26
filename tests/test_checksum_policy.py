@@ -258,9 +258,9 @@ def test_every_decision_value_makes_a_record_and_round_trips(decision: str) -> N
 
 
 def test_the_decision_values_are_exactly_the_documented_ones() -> None:
-    """Design 9.2 lists six values; there is no `verified-by-bootstrap`."""
+    """Design 9.2 lists six values, and a published file list adds one; there is no `verified-by-bootstrap`."""
     assert DECISIONS == (
-        "verified", "skipped-cli", "skipped-setting", "user-approved", "registry-fingerprint", "origin-not-verified",
+        "verified", "skipped-cli", "skipped-setting", "user-approved", "verified-files", "registry-fingerprint", "origin-not-verified",
     )
 
 

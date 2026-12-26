@@ -1,13 +1,15 @@
-"""Read the stores of a root: the folders that keep packed versions (``gupkg pkg pack``), in the order of ``store.paths``.
+"""Read the folder sources of a root, here called stores: folders that keep packed versions, in their configured order.
 
-A store holds ``<name>\\<version>\\pkg.toml`` beside the archive that the definition names. It is a source of versions like a
-registry, but one the user owns: ``install`` and ``update`` choose from it, and an ``App`` is unpacked from its archives.
+A store has the layout of a root: ``<name>\\<version>\\`` with ``pkg.toml``, ``App.7z`` and ``App.files``. One made by gupkg 1.1.21 has the
+archive one level up, and the definition names it (``store:``). A store is a source of versions that the user owns: ``install`` and
+``update`` choose from it, and an ``App`` is unpacked from its archives. A version without files does not count.
 
 Usage and API
 -------------
 ``connect_stores(scope)`` returns the scope with the folders that cannot be reached set apart; call it once per run.
 ``read_stores(scope, package, system)`` returns the usable versions of one package and the reasons why others are not.
-``stored_archives(scope, archive, version)`` finds the files that may be the archive of a version.
+``stored_archives(scope, archive, version)`` finds the files that may be the archive of a version. ``write_index(scope)`` notes what the
+stores hold, and ``read_index(scope)`` returns the notes, also for a store that is not connected.
 
 Implementation Approach
 -----------------------
@@ -19,15 +21,19 @@ only from a folder that standard users cannot change, because it decides what is
 
 from __future__ import annotations
 
+import json
 import os
+import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .._version import __version__
+from ..core import write_text_atomic
 from ..model.manifest import NeedsNewerGupkg, parse_manifest, require_gupkg_version
 from ..model.scope import ModeRefused, Scope, check_supported
 from ..model.state import VersionState
-from ..model.version import MANIFEST_NAME
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, is_version_name
 from ..selfmgmt.elevation import UntrustedLocationError
 from ..system.port import System
 from .local import is_reparse_point, scan_package
@@ -71,7 +77,7 @@ def connect_stores(scope: Scope) -> Scope:
     )
 
 
-def read_stores(scope: Scope, package: str, system: System) -> StoreReading:
+def read_stores(scope: Scope, package: str, system: System, without: Collection[Path] = ()) -> StoreReading:
     """Return the usable versions of *package* in the stores of *scope*.
 
     Parameters
@@ -82,6 +88,8 @@ def read_stores(scope: Scope, package: str, system: System) -> StoreReading:
         The package name; for a package in grouping folders only its own folder name counts.
     system : System
         The machine boundary.
+    without : collection of Path
+        Version folders that turned out to be unusable; the next store that has the version is asked.
 
     Returns
     -------
@@ -95,13 +103,13 @@ def read_stores(scope: Scope, package: str, system: System) -> StoreReading:
         try:
             name = next((item for item in os.listdir(store) if item.casefold() == package.rsplit("/", 1)[-1].casefold()), None)
         except OSError as error:
-            problems.append(f"the store {store} cannot be read: {error}")
+            problems.append(f"the source {scope.source_name(store)} ({store}) cannot be read: {error}")
             continue
         if name is None:
             continue
         folder = store / name
         if is_reparse_point(folder):
-            problems.append(f"{folder} is a link and is not followed; name the folder it leads to in store.paths")
+            problems.append(f"{folder} is a link and is not followed; name the folder it leads to as the source")
             continue
         scan = scan_package(folder, system)
         if scan.current.status == "dangling":
@@ -109,7 +117,7 @@ def read_stores(scope: Scope, package: str, system: System) -> StoreReading:
 
         # Judge every version folder; the first usable one of a name is kept.
         for state in scan.versions:
-            if state.name.casefold() in found:
+            if state.name.casefold() in found or state.path in without:
                 continue
             reason = _unusable(scope, state)
             if reason is None:
@@ -154,7 +162,75 @@ def stored_archives(scope: Scope, archive: str, version: str) -> list[tuple[Path
     return found
 
 
+def write_index(scope: Scope) -> dict[str, dict[str, list[str]]]:
+    """Note which packed versions the connected stores hold, so that they can be shown while a drive is unplugged.
+
+    Only names are looked at, no definition is read: the notes are for showing, never for choosing.
+
+    Parameters
+    ----------
+    scope : Scope
+        The scope of the run, after ``connect_stores``.
+
+    Returns
+    -------
+    dict
+        For each store that was read, by its name, the versions of each package.
+
+    Raises
+    ------
+    OSError
+        If the notes cannot be written.
+    """
+    written = {}
+    for store in scope.stores:
+        packages: dict[str, list[str]] = {}
+        try:
+            for folder in sorted(store.iterdir()):
+                if folder.name.startswith((".", "_")) or is_reparse_point(folder) or not folder.is_dir():
+                    continue
+                versions = [item.name for item in sorted(folder.iterdir()) if is_version_name(item.name) and (item / MANIFEST_NAME).is_file()
+                            and ((item / ARCHIVE_NAME).is_file() or any(folder.glob(f"{folder.name}-{item.name}.*")))]
+                if versions:
+                    packages[folder.name] = versions
+        except OSError:
+            continue  # a store that fails while it is read keeps its last notes
+        name = scope.source_name(store)
+        written[name] = packages
+        write_text_atomic(_index_file(scope, store), json.dumps({"folder": str(store), "packages": packages}, indent=1) + "\n")
+    return written
+
+
+def read_index(scope: Scope) -> dict[str, dict[str, list[str]]]:
+    """Return the notes of ``write_index`` for every configured store, connected or not.
+
+    Parameters
+    ----------
+    scope : Scope
+        The scope of the run.
+
+    Returns
+    -------
+    dict
+        By the name of the store, the versions of each package. Notes of another folder, or that cannot be read, are left out.
+    """
+    found = {}
+    for store in (*scope.stores, *scope.offline_stores):
+        try:
+            data = json.loads(_index_file(scope, store).read_text(encoding="utf-8"))
+            if data["folder"] == str(store):
+                found[scope.source_name(store)] = {str(name): [str(item) for item in items] for name, items in data["packages"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return found
+
+
 # --- supporting helpers ---
+
+
+def _index_file(scope: Scope, store: Path) -> Path:
+    """Return the file with the notes about *store*, named by the source."""
+    return scope.data_dir / "sources" / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', scope.source_name(store))}.json"
 
 
 def _require_trusted(scope: Scope, folder: Path) -> None:
@@ -178,9 +254,16 @@ def _unusable(scope: Scope, state: VersionState) -> str | None:
         require_gupkg_version(state.manifest.requires_gupkg, __version__, state.name)
     except (ModeRefused, NeedsNewerGupkg) as error:
         return str(error)
+    # An archive beside pkg.toml is the version's own, also when the definition names one in a store of gupkg 1.1.21.
     archive = state.manifest.source.store_archive
-    if archive is None:
-        return "it names no archive of a store; make it with `gupkg pkg pack`"
+    if archive is None or state.packed:
+        if not state.packed:
+            return f"it has no {ARCHIVE_NAME}; make it with `gupkg pkg pack NAME -o SOURCE`"
+        try:
+            scope.require_trusted(state.path / ARCHIVE_NAME, "the store")
+        except UntrustedLocationError as error:
+            return str(error)
+        return None
     if not any((store / archive).is_file() for store in scope.stores):
-        return f"no connected store has its archive {archive}"
+        return f"no connected source has its archive {archive}"
     return None

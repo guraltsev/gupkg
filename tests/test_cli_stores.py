@@ -183,7 +183,7 @@ def test_an_app_that_no_store_can_restore_names_the_setting_and_a_relative_store
     use_stores(cli_world, "..\\Moved")
     found = cli_world.cli("install", "Game")
 
-    assert lost.code == 3 and "Not connected" in lost.err and "store.paths" in lost.err
+    assert lost.code == 3 and "Not connected" in lost.err and "gupkg source list" in lost.err
     assert found.code == 0, found.err
     assert active(cli_world) == "2.0 from Store"
 

@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...extractors import find_7z
-from ...report.events import subprocess_lines
+from ...report.events import Diagnostic, clean_line, emit, subprocess_lines
 from ...system.port import ProcessAborted, System
 
 # Seconds allowed for listing an archive.
@@ -186,11 +186,22 @@ class SevenZip:
         if kind:
             argv.append(f"-t{kind}")
         argv += ["--", str(archive)]
+        lines: list[str] = []
+        finished = False
         try:
-            result = self.system.run(argv, on_line=subprocess_lines(argv), timeout=timeout, watch=watch)
+            result = self.system.run(argv, on_line=lines.append, timeout=timeout, watch=watch)
+            finished = result.returncode == 0
         except ProcessAborted as error:
             raise SevenZipError(f"7-Zip was stopped: {error}") from error
-        if result.returncode != 0:
+        finally:
+            # What 7-Zip prints matters to a person only when it fails; otherwise it goes to the log alone.
+            if finished:
+                emit(Diagnostic("\n".join(clean_line(line) for line in lines)))
+            else:
+                show = subprocess_lines(argv)
+                for line in lines:
+                    show(line)
+        if not finished:
             raise SevenZipError(_failure("extract", archive, result.stdout, result.stderr, result.returncode))
 
     def pack(self, folder: Path, archive: Path, dictionary_mb: int, progress: Callable[[int], None] | None = None,

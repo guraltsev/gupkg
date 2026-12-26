@@ -100,6 +100,8 @@ class Scope:
     require_trusted
         Refuse, in system mode, a *path* that standard users can change: the one trust check of an
         elevated run (T1, D19).
+    source_name
+        Return the name of a folder source.
     package_dir
         Return the package root of *name* in this scope's root.
     package_log_dir
@@ -135,9 +137,13 @@ class Scope:
         The machine boundary that ``require_trusted`` asks; not part of the scope's identity. A system-mode scope without
         one refuses every location, because it cannot judge it.
     stores : tuple of Path
-        The folders that keep packed versions, in the order they are searched (``[store] paths``).
+        The folders that keep packed versions, in the order they are searched (the folder sources, or ``[store] paths``).
     offline_stores : tuple of Path
         The configured stores that could not be reached when the run started (``gupkg.catalog.stores.connect_stores``).
+    store_names : tuple of (Path, str)
+        The names of the folder sources; ``source_name`` looks one up.
+    only_source : str or None
+        The one source that this run may take new versions from (``--from``).
     """
 
     mode: Mode
@@ -151,6 +157,23 @@ class Scope:
     system: System | None = field(default=None, compare=False, repr=False)
     stores: tuple[Path, ...] = ()
     offline_stores: tuple[Path, ...] = ()
+    store_names: tuple[tuple[Path, str], ...] = ()
+    only_source: str | None = None
+
+    def source_name(self, store: Path) -> str:
+        """Return the name of the folder source at *store*.
+
+        Parameters
+        ----------
+        store : Path
+            One of ``stores`` or ``offline_stores``, or a folder that is no source.
+
+        Returns
+        -------
+        str
+            The name, or the path of a folder that has none.
+        """
+        return dict(self.store_names).get(store, str(store))
 
     def require_trusted(self, path: Path, what: str) -> None:
         """Refuse, in system mode, a *path* that standard users can change: the one trust check of an elevated run (T1, D19).
@@ -389,28 +412,45 @@ def make_scope(
     root = Path(root)
     integrate = settings["integration.integrate"]
     # A store that is not absolute starts at the root, so a root on a stick can name a folder beside it.
-    stores = tuple(_store(root, item, env) for item in settings["store.paths"])
+    folders = {source_folder(root, item.source, env): item.name for item in reversed(settings.configured) if item.is_folder}
+    stores = tuple(reversed(folders))
+    names = tuple(folders.items())
     if integrate == "none":
         # Shims live in ``<root>\bin``; neither the Start Menu nor the environment is touched.
-        return Scope(mode, root, root_source, root / "bin", None, None, integrate, settings, system, stores)
+        return Scope(mode, root, root_source, root / "bin", None, None, integrate, settings, system, stores, (), names)
     return Scope(
         mode, root, root_source,
         _folder(settings, "integration.bin", env, defaults.bin_dir if defaults else None),
         _folder(settings, "integration.start_menu", env, defaults.start_menu if defaults else None),
-        ENV_MACHINE if mode is Mode.SYSTEM else ENV_USER, integrate, settings, system, stores,
+        ENV_MACHINE if mode is Mode.SYSTEM else ENV_USER, integrate, settings, system, stores, (), names,
     )
 
 
-# --- supporting helpers ---
+def source_folder(root: Path, text: str, env: Mapping[str, str]) -> Path:
+    """Return the folder of one configured source.
 
+    Parameters
+    ----------
+    root : Path
+        The root, where a path that is not absolute starts.
+    text : str
+        The folder as configured, with ``%NAME%`` references.
+    env : mapping of str to str
+        The environment.
 
-def _store(root: Path, text: str, env: Mapping[str, str]) -> Path:
-    """Return the folder of one configured store; one that names an undefined variable stays as written, so it is never found."""
+    Returns
+    -------
+    Path
+        The absolute path. One that names an undefined variable stays as written, so it is never found.
+    """
     try:
         text = expand_env(text, env)
     except SettingsError:
         pass  # a store is optional: it is reported as not connected and must not stop every command
     return Path(os.path.abspath(root / text))
+
+
+# --- supporting helpers ---
 
 
 def _folder(settings: Settings, key: str, env: Mapping[str, str], known: Path | None) -> Path:

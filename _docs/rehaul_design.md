@@ -1433,7 +1433,8 @@ gupkg list     [--installed|--available|--outdated|--broken|--local] [--details]
 gupkg info     <target>...                                # PackageView: versions, link, tracker, last check, receipts, log
 gupkg search   <query> [--registry R] [--offline]
 gupkg cleanup  [<target>...] [--keep N] [--bundled]       # old Apps, receipts, work, registry trees, logs (section 13.3); --bundled: section 21.8
-gupkg link     <target> [<registry>/<name>] [--unlink]    # follow another registry entry, or stop following one (D2)
+gupkg link     <target> [<source>[/<name>]] [--unlink]    # new versions from one source only, or follow no recipe (D2, issue 041)
+gupkg source   list|status|sync|add|set|move|rename|remove # repositories and folders in one ordered list (issue 041)
 gupkg logs     [<target>] [--open | --path]
 gupkg shell                                               # print the PATH line for an integrate = "none" scope (section 6.1)
 
@@ -1442,6 +1443,8 @@ gupkg pkg new <name>[@<version>] [--track github:owner/repo] [--dir D]   # autho
 gupkg pkg check <path> [--install]                        # validate a package definition; --install runs a sandboxed install (section 16)
 gupkg pkg pack <target>... | --all                         # old versions: App -> App.7z beside pkg.toml (issue 041)
 gupkg pkg pack [<version-dir>] -o STORE                   # App -> a 7z archive in STORE that the version installs from (issue 040)
+gupkg pkg pack <target>... -o SOURCE [--as VERSION]       # copy versions to a folder source (issue 041)
+gupkg pkg log <target> [-o FILE]                          # the SHA-256 of every file, for verify --against (issue 041)
 gupkg pkg accept <target>                                 # the present files of App become the reference of verify (issue 041)
 gupkg pkg persist <target> <path>...                      # move data from App to data\, for every version (issue 041)
 gupkg pkg pin <target>                                    # receipt hash -> pkg.toml (explicit)

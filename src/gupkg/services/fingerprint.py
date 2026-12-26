@@ -52,6 +52,8 @@ import stat
 from collections.abc import Mapping
 from pathlib import Path
 
+from ..model.manifest import parse_manifest
+from ..model.version import MANIFEST_NAME
 from .safepath import UnsafePath, check_member_name, is_reparse_point
 
 # Version of the fingerprint algorithm, written into the hashed header.
@@ -160,6 +162,40 @@ def differing_files(expected: Mapping[str, str], actual: Mapping[str, str]) -> l
     return result
 
 
+def differences(reference: Path, directory: Path) -> list[str]:
+    """Name the files of *directory* that differ from the registry's own copy *reference* of the version.
+
+    Two ``pkg.toml`` that say the same do not differ: ``update`` and the registry tool write line ends and defaults differently.
+
+    Parameters
+    ----------
+    reference : Path
+        The registry's copy.
+    directory : Path
+        The version directory to compare.
+
+    Returns
+    -------
+    list of str
+        As ``differing_files``.
+
+    Raises
+    ------
+    FingerprintError
+        If one of the trees cannot be hashed safely.
+    """
+    found = differing_files(file_digests(reference), file_digests(directory))
+    changed = f"{MANIFEST_NAME} (changed)"
+    if changed in found:
+        try:
+            ours, theirs = (parse_manifest((folder / MANIFEST_NAME).read_text(encoding="utf-8-sig")) for folder in (directory, reference))
+        except (OSError, ValueError):
+            return found
+        if ours == theirs:
+            found.remove(changed)
+    return found
+
+
 def verify_directory(directory: Path, expected: str, reference: Path | None = None) -> list[str]:
     """Check *directory* against the published fingerprint *expected*.
 
@@ -170,8 +206,8 @@ def verify_directory(directory: Path, expected: str, reference: Path | None = No
     expected : str
         The fingerprint the registry publishes.
     reference : Path, optional
-        The registry's own copy of the version directory. When given and the fingerprints differ,
-        the files that differ are named.
+        The registry's own copy of the version directory. When given and the fingerprints differ, the files that differ are named,
+        and a copy that differs only in how its ``pkg.toml`` is written matches.
 
     Returns
     -------
@@ -192,7 +228,10 @@ def verify_directory(directory: Path, expected: str, reference: Path | None = No
     problems = [f"the fingerprint is {actual}, the registry publishes {expected}"]
     if reference is not None:
         try:
-            problems.extend(f"differs: {line}" for line in differing_files(file_digests(reference), file_digests(directory)))
+            found = differences(reference, directory)
+            if not found and fingerprint_directory(reference) == expected:
+                return []
+            problems.extend(f"differs: {line}" for line in found)
         except FingerprintError as error:
             problems.append(f"cannot compare with the registry copy: {error}")
     return problems

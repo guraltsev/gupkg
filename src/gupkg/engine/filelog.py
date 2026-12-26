@@ -7,7 +7,8 @@ when gupkg finishes an ``App`` and when it packs one.
 Usage and API
 -------------
 ``scan_app(app, skip)`` reads every file; ``write_log(version_dir, files)`` and ``read_log(version_dir)`` store and load the result.
-``compare_app(app, log, skip, full=...)`` returns a ``Difference``. ``skipped_paths(manifest, kept)`` names what is no part of the
+``compare_app(app, log, skip, full=...)`` returns a ``Difference``. ``read_published(path)`` reads a log that somebody gave out and
+``compare_published(files, published, skip)`` compares with it. ``skipped_paths(manifest, kept)`` names what is no part of the
 program, ``is_self_updating(package, version)`` the programs that replace their own files. ``settled_log(...)`` returns the log of a
 version, and makes one from the receipt of an older gupkg when that still matches.
 
@@ -25,10 +26,12 @@ import hashlib
 import os
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..core import write_bytes_atomic
+from ..model.checksum import ChecksumInvalid, normalize_sha256
 from ..model.manifest import Manifest
 from ..model.state import PackageFiles, plain_path
 from ..services.safepath import is_reparse_point
@@ -276,17 +279,75 @@ def read_log(version_dir: Path) -> dict[str, FileRecord] | None:
     if not path.is_file():
         return None
     try:
-        # Only a line feed ends a line: a file name may hold the other characters that ``splitlines`` splits at.
-        header, *lines, last = path.read_bytes().decode("utf-8", "surrogatepass").split("\n")
-        if header != _HEADER or last:
-            raise ValueError("it is cut off or has an unknown format")
-        found = {}
-        for line in lines:
-            sha256, crc32, size, mtime, name = line.split(" ", 4)
-            found[name] = FileRecord(sha256, int(crc32, 16), int(size), int(mtime))
+        return _parse(path.read_bytes().decode("utf-8", "surrogatepass"))
     except (OSError, ValueError) as error:
         raise FileLogError(f"{path} cannot be read: {error}") from error
+
+
+def read_published(path: Path) -> dict[str, str]:
+    """Return the SHA-256 by relative path of a published log: an ``App.files``, or a list in the format of ``sha256sum``.
+
+    Parameters
+    ----------
+    path : Path
+        The file.
+
+    Returns
+    -------
+    dict of str to str
+        The hashes by path with ``/``; a link has ``LINK_MARK``.
+
+    Raises
+    ------
+    FileLogError
+        If the file is missing, a link, empty, or has a line that is neither.
+    """
+    if is_reparse_point(path) or not path.is_file():
+        raise FileLogError(f"{path} is not a file")
+    try:
+        text = path.read_bytes().decode("utf-8-sig", "surrogatepass")
+        if text.startswith(_HEADER):
+            return {name: record.sha256 for name, record in _parse(text).items()}
+
+        # sha256sum: the hash, a space, a space or a star, and the path.
+        found: dict[str, str] = {}
+        for line in filter(None, (item.rstrip("\r") for item in text.split("\n"))):
+            digest, name = normalize_sha256(line[:64]), line[66:].replace("\\", "/").removeprefix("./")
+            if line[64:65] != " " or line[65:66] not in (" ", "*") or not name:
+                raise ValueError(f"this line is not of the form of sha256sum: {line[:100]}")
+            found[name] = digest
+    except (OSError, ValueError, ChecksumInvalid) as error:
+        raise FileLogError(f"{path} cannot be read as a list of files: {error}") from error
+    if not found:
+        raise FileLogError(f"{path} names no file")
     return found
+
+
+def compare_published(files: Mapping[str, FileRecord], published: Mapping[str, str], skip: Sequence[str] = ()) -> Difference:
+    """Compare what ``scan_app`` read with a published log.
+
+    Parameters
+    ----------
+    files : mapping of str to FileRecord
+        The files as they are.
+    published : mapping of str to str
+        What ``read_published`` returned.
+    skip : sequence of str
+        Paths of the log that are left out, with everything below them.
+
+    Returns
+    -------
+    Difference
+        ``extra`` holds the files that the log does not name.
+    """
+    is_skipped = _skipper(skip)
+    wanted = {path.casefold(): (path, digest) for path, digest in published.items() if not is_skipped(path)}
+    present = {path.casefold(): record for path, record in files.items()}
+    return Difference(
+        tuple(path for key, (path, digest) in wanted.items() if key in present and present[key].sha256 != digest),
+        tuple(path for key, (path, _) in wanted.items() if key not in present),
+        tuple(path for path in files if path.casefold() not in wanted),
+    )
 
 
 def settled_log(package_path: Path, version: str, skip: Sequence[str]) -> tuple[dict[str, FileRecord] | None, str]:
@@ -311,7 +372,7 @@ def settled_log(package_path: Path, version: str, skip: Sequence[str]) -> tuple[
     Raises
     ------
     OSError
-        If ``App`` cannot be read or the log cannot be written.
+        If ``App`` cannot be read or the log cannot be written for another reason than missing rights.
     """
     version_dir, app = package_path / version, package_path / version / "App"
     try:
@@ -338,7 +399,9 @@ def settled_log(package_path: Path, version: str, skip: Sequence[str]) -> tuple[
             return None, NO_LOG if skip else "its files differ from the installed ones (an older gupkg did not record which)"
         is_skipped = _skipper(skip)
         files = {name: item for name, item in everything.items() if not is_skipped(name)}
-    write_log(version_dir, files)
+    # A user who may only read a system root still gets the comparison; the log is then written by the next run that may.
+    with suppress(PermissionError):
+        write_log(version_dir, files)
     return files, ""
 
 
@@ -347,6 +410,19 @@ NO_LOG = "it has no file log, so gupkg cannot tell whether its files are the ins
 
 
 # --- supporting helpers ---
+
+
+def _parse(text: str) -> dict[str, FileRecord]:
+    """Return the records of the text of an ``App.files``; raise ``ValueError`` for another text."""
+    # Only a line feed ends a line: a file name may hold the other characters that ``splitlines`` splits at.
+    header, *lines, last = text.split("\n")
+    if header != _HEADER or last:
+        raise ValueError("it is cut off or has an unknown format")
+    found = {}
+    for line in lines:
+        sha256, crc32, size, mtime, name = line.split(" ", 4)
+        found[name] = FileRecord(sha256, int(crc32, 16), int(size), int(mtime))
+    return found
 
 
 def _read(path: Path, is_link: bool) -> FileRecord:

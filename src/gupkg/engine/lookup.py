@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -64,29 +65,35 @@ from ..model.manifest import (
 from ..model.plan import PackageResult
 from ..model.scope import Scope
 from ..model.settings import Settings
-from ..model.state import PackageView
-from ..model.version import MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions
+from ..model.state import PackageView, VersionState
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions, is_own_version
 from ..pkgcheck import check_directory, defines_track
 from ..report.events import Step, Warning, emit, phase
 from ..services.artifact import ArchiveNotFound
 from ..services.hooks import HookError
 from ..services.http import HttpError
 from ..services.safepath import remove_tree
+from ..services.unpack import UnpackError
 from ..services.track import ChecksumDiscoveryError, TrackEnvironment, TrackError, run_tracker
 from ..targets import ResolvedTarget
-from .appbuild import populate_version, registry_known_hash, with_known_hash
+from .appbuild import populate_version, registry_known_hash, registry_published_log, with_known_hash
 from .context import Engine, require_trusted_tools, require_work_folder, tracker_tools
+from .definitions import BY_RECIPE, BY_VERSION, definition_record, offered_definition
 from .effects import LOCATION_FILE, EffectError, desired_effects, effect_context
 from .errors import describe
 from .executor import carry_forward, copy_registry_version, emit_skipped, record_registry_tracker, sync_registry_tracker
+from .packed import DamagedArchive, unpack_app
 from .planner import NameConflict, PlanError, check_names, name_owners, plan_look
 from .portable import scratch_name
 from .receipts import update_receipt
+from .sourcing import find_copy
 from .stateio import write_track_state
 
 # What a tracker run can fail with when the vendor cannot be asked; the registry's newer, hashed pin is installed instead (Q1).
 # A problem with the vendor's checksum (``ChecksumDiscoveryError``) is not one of them: it is the package's failure, never hidden.
-_VENDOR_UNREACHABLE = (TrackError, HttpError, HookError)
+VENDOR_UNREACHABLE = (TrackError, HttpError, HookError)
+# What a packed version of a store can fail with when its archive is gone or damaged: the choice is then made again without it.
+UNUSABLE_COPY = (ArchiveNotFound, ChecksumChanged, DamagedArchive, UnpackError)
 
 
 def plan_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog):
@@ -122,7 +129,9 @@ def plan_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
     )
 
 
-def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog, settings: Settings) -> PackageResult:
+def look_one(
+    engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog, settings: Settings, wanted: str | None = None,
+) -> PackageResult:
     """Ask the vendor of one package for its newest version, write and prepare it when it is newer; activate nothing.
 
     Parameters
@@ -137,6 +146,8 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
         Used to compare the tracker's result with the local versions.
     settings : Settings
         The effective settings.
+    wanted : str, optional
+        The one version that the user named. Only the vendor is asked, and what it offers is taken whether it is newer or not.
 
     Returns
     -------
@@ -163,6 +174,11 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
     unfinished = catalog.unfinished_version(view)
     recipe = _recipe(view, checking, context)
 
+    # A package that takes its versions from one source is not up to date because that source cannot be asked.
+    problem = catalog.only_source_problem(view)
+    if problem is not None:
+        raise PlanError(problem)
+
     # Announce the planned steps, so the run reports the same plan that --plan shows, and say which recipe is used.
     planned = plan_look(request, view, context, tracker_action=checking.tracker.action, recipe=recipe,
                         has_tracker=checking.action == "run", unfinished=unfinished.name if unfinished is not None else None)
@@ -174,7 +190,7 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
     result = tracker_manifest = tracker_dir = comparison = None
     fallback = None
     # The stores need no recipe; what is wrong in them is said, because it may hide the version the user expects.
-    stored = catalog.store_update(view)
+    stored = catalog.store_update(view) if wanted is None else None
     notes: tuple[str, ...] = (*catalog.store_problems(view), *([view.kept.hold_problem] if view.kept.hold_problem else ()))
     for problem in notes:
         emit(Warning(problem))
@@ -193,8 +209,10 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
             require_gupkg_version(tracker_manifest.requires_gupkg, engine.version, f"the tracker of {view.name}")
             try:
                 result = _run_tracker(engine, context, tracker_manifest, tracker_dir, view.name, package_path)
-            except _VENDOR_UNREACHABLE as error:
+            except VENDOR_UNREACHABLE as error:
                 # The fallback is installed "verified by the registry's hash" (issue 038 §3.1), so a pin without one is not used.
+                if wanted is not None:
+                    raise
                 fallback = catalog.registry_update(view)
                 if fallback is not None and not registry_known_hash(view, fallback.name):
                     fallback = None
@@ -205,7 +223,7 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
                 if fallback is not None and (stored is None or compare_versions(fallback.name, stored.version) >= 0):
                     offer, stored = f"registry {view.registry.registry} pins {fallback.name}", None
                 else:
-                    offer, fallback = f"a store has {stored.version}", None
+                    offer, fallback = f"{_source_of(context, stored)} has {stored.version}", None
                 warning = (f"the vendor could not be asked ({describe(error)[1]['message']}); {offer}, which is newer than the "
                            "local versions, so that version is used")
                 notes = (*notes, warning)
@@ -214,7 +232,7 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
             except ChecksumDiscoveryError:
                 # The vendor's own problem is never hidden (issue 038), but a store may have what the user wants.
                 if stored is not None:
-                    emit(Warning(f"a store has version {stored.version}; `gupkg install {view.name}@{stored.version}` takes it"))
+                    emit(Warning(f"{_source_of(context, stored)} has version {stored.version}; `gupkg install {view.name}@{stored.version}` takes it"))
                 raise
 
             # What the tracker waived (an optional checksum source that held nothing) was shown by the tracker; it is returned
@@ -225,6 +243,10 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
                 if comparison.newer:
                     emit(Step(f"new version {result.version} at the vendor (newest here: {comparison.newest_known or 'none'})", "add"))
     vendor = result.version if comparison is not None and comparison.newer else None
+    if wanted is not None:
+        vendor = result.version if result is not None and result.version.casefold() == wanted.casefold() else None
+        if vendor is None:
+            return PackageResult(view.name, "install", False, "failed", result.version if result is not None else None, mode=context.mode)
 
     # The higher version wins; the same version is taken from the store, whose archive is here and has a known hash.
     if stored is not None:
@@ -232,7 +254,7 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
             stored = None
         else:
             vendor = None
-            emit(Step(f"new version {stored.version} in the store {stored.path.parent.parent}", "add"))
+            emit(Step(f"new version {stored.version} in {_source_of(context, stored)} ({stored.path.parent.parent})", "add"))
 
     # The newest local version still needs its App when nothing newer is on offer: it is finished below.
     download = not request.check_only
@@ -264,7 +286,7 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
         if fallback is not None:
             source, version, folder, origin = "registry", fallback.name, fallback.path, f"registry {view.registry.registry}"
         else:
-            source, version, folder, origin = "store", stored.version, stored.path, f"the store {stored.path.parent.parent}"
+            source, version, folder, origin = "store", stored.version, stored.path, f"{_source_of(context, stored)} ({stored.path.parent.parent})"
         pinned = parse_manifest((folder / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
         require_gupkg_version(pinned.requires_gupkg, engine.version, f"{view.name} {version}")
         fresh = not (package_path / version).exists()
@@ -285,8 +307,11 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
         "found": version, "source": source, "recipe": recipe, "populated": False, "path": str(version_dir), "notes": list(notes),
     }
     try:
-        return _prepare(engine, request, view, context, catalog, settings, version, version_dir, pinned, source, result, details, notes)
-    except (ArchiveNotFound, ChecksumChanged) as error:
+        # A version folder of a store with its own archive is unpacked from there, and so are files that a store has and the root misses.
+        state = catalog.stored_version(view, version) if source == "store" else unfinished if finishing else None
+        archive = state.path if state is not None and state.packed else find_copy(context, view.name, state) if finishing else None
+        return _prepare(engine, request, view, context, catalog, settings, version, version_dir, pinned, source, result, details, notes, archive)
+    except UNUSABLE_COPY as error:
         # A packed version whose archive is unusable must not stay: without its App it would block the vendor's copy for good.
         if source != "store" or not fresh:
             raise
@@ -295,7 +320,7 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
 
         # Look again without it. When nothing else is newer, the unusable archive is the answer, not "up to date".
         try:
-            again = look_one(engine, request, resolved, catalog, settings)
+            again = look_one(engine, request, resolved, catalog, settings, wanted)
         except Exception:  # noqa: BLE001 - the first failure is the one to report
             raise error from None
         if again.status == "up-to-date":
@@ -303,11 +328,19 @@ def look_one(engine: Engine, request, resolved: ResolvedTarget, catalog: Catalog
         return again
 
 
+def _source_of(context: Scope, candidate) -> str:
+    """Return the name of the folder source that a packed version is in."""
+    return context.source_name(candidate.path.parent.parent)
+
+
 def _prepare(
     engine: Engine, request, view: PackageView, context: Scope, catalog: Catalog, settings: Settings, version: str,
-    version_dir: Path, pinned: Manifest, source: str, result, details: dict[str, Any], notes: tuple[str, ...],
+    version_dir: Path, pinned: Manifest, source: str, result, details: dict[str, Any], notes: tuple[str, ...], packed_in: Path | None,
 ) -> PackageResult:
-    """Download, verify and unpack the written version's ``App`` and record the outcome; a refused download keeps the directory."""
+    """Download, verify and unpack the written version's ``App`` and record the outcome; a refused download keeps the directory.
+
+    *packed_in* is the folder of a store that has the files in an ``App.7z``: then nothing is downloaded.
+    """
     package_path = view.local.path
     error: dict[str, Any] | None = None
     exit_code, status = 0, "prepared"
@@ -333,9 +366,17 @@ def _prepare(
         emit(Warning(f"{view.name} {version} was written without its App: {refusal}"))
         download = False
 
+    # The files are in a store: unpack them from where they are.
+    if download and packed_in is not None:
+        for skipped in ("Fetch", "Verify"):
+            emit_skipped(skipped)
+        state = VersionState(version, version_dir, True, False, manifest=pinned, packed=True)
+        populated = unpack_app(engine, package_path, view.name, state, view.local.kept, archive=packed_in / ARCHIVE_NAME)
+        details["populated"] = True
+
     # Populate the new version's App. The tracker's checksum of this version (when it reported this very version) and the
     # registry's pin of it are its other known hashes; a refused checksum is the result's error, not raised.
-    if download:
+    elif download:
         known = registry_known_hash(view, version)
         if result is not None and result.checksum is not None and result.version.casefold() == version.casefold():
             known = [KnownHash(result.checksum.sha256, result.checksum.sha256_from, "the tracker"), *known]
@@ -343,7 +384,7 @@ def _prepare(
             populated = populate_version(
                 engine, context, package_path, version_dir, pinned, name=view.name, version=version,
                 skip=request.skip, persist=view.local.kept.persisted(pinned),
-                allow_installer=allow_installer, known=known,
+                allow_installer=allow_installer, known=known, published=registry_published_log(view, version),
             )
         except ChecksumError as refused:
             if source == "store":
@@ -370,6 +411,17 @@ def _prepare(
             sections["checksum"] = populated.checksum.to_data()
         if populated is not None:
             sections["built"] = {"time": engine.now().isoformat(), "gupkg": engine.version}
+            place = {"registry": view.registry.registry if view.registry is not None else "", "store": str(packed_in) if packed_in else ""}.get(source)
+            if place is not None:
+                sections["origin"] = {"kind": source, **({"copied_from": place} if place else {})}
+
+            # Who wrote pkg.toml: the store that holds the version, or a recipe (the registry's unless the package keeps its own).
+            if source == "store":
+                store = catalog.stored_version(view, version).path.parent.parent
+                sections["definition"] = definition_record(BY_VERSION, context.source_name(store), version_dir)
+            elif source != "local":
+                follows = view.registry is not None and view.registry.tracker is not None and catalog.tracker_sync(view).action != "keep"
+                sections["definition"] = definition_record(BY_RECIPE, view.registry.registry if follows else "", version_dir)
         # The record lives in the version directory beside App and describes the App only: a version without an App gets none.
         receipt = update_receipt(package_path, version, sections) if populated is not None else None
         write_track_state(package_path, {
@@ -394,15 +446,40 @@ def _nothing_new(
     emit(Step(f"{view.name}: {reason}", "detail"))
     # The note a person reads with the outcome says where the package stands, in their words.
     if comparison is None:
-        note = "nothing newer in the stores" if context.stores else "no update source: only the versions here count"
+        note = "nothing newer in the sources" if context.stores else "no update source: only the versions here count"
     elif comparison.newest_known and result.version.casefold() != comparison.newest_known.casefold():
         note = f"the vendor's newest is {result.version} (newest here: {comparison.newest_known})"
+        # A vendor that withdrew a release or numbers anew offers a lower number, which update never takes by itself.
+        if view.kept.left is None and compare_versions(result.version, comparison.newest_known) < 0:
+            note += f"; `gupkg install {view.name}@{result.version}` goes to it anyway"
     else:
         note = f"the vendor's newest is {result.version}"
     # "Up to date" alone would hide that a newer version is here or offered, but not taken.
     active = _active(view)
     if view.kept.left is not None and active is not None and compare_versions(view.kept.left, active) > 0:
         note += f"; you went back from version {view.kept.left}, so update waits for a newer one"
+
+    # The user should not have to guess why a version that they know of is not taken.
+    absent = catalog.newer_offline(view)
+    if absent is not None:
+        note = f"{absent[0]} is in {absent[1]}, which is not connected; {note}"
+        emit(Warning(f"{view.name}: {absent[0]} is in {absent[1]}, which is not connected"))
+
+    # A changed copy is taken only by its full number, which the user may not know.
+    own = next(iter(catalog.store_candidates(view)), None)
+    if own is not None and active is not None and is_own_version(own.version) and compare_versions(own.version, active) > 0:
+        emit(Step(f"{_source_of(context, own)} has {own.version}, a changed copy; `gupkg install {view.name}@{own.version}` takes it", "info"))
+
+    # A correction of the installed version's definition is never applied by itself: it is named, with its command.
+    current = view.local.version(active) if active is not None else None
+    try:
+        if current is not None and current.manifest is not None and offered_definition(view, current, context) is not None:
+            text = (f"the definition of {active} has a correction; `gupkg install {view.name} --refresh-definition` takes it "
+                    "(add --discard-edits if you edited pkg.toml)")
+            notes = (*notes, text)
+            emit(Step(f"{view.name}: {text}", "info"))
+    except PlanError:
+        pass  # a correction for newer versions only is of no interest here
 
     # A version that may not be downloaded now still has no App: say how to get it.
     if unfinished is not None:
@@ -490,10 +567,31 @@ def _refresh_command(view: PackageView) -> str:
     return f"gupkg update {name} --refresh-recipe"
 
 
+def plan_first_look(request, view: PackageView, context: Scope):
+    """Plan the installation of a package that is not here yet: its vendor is asked through the registry's recipe.
+
+    Parameters
+    ----------
+    request : Request
+        The ``install`` request.
+    view : PackageView
+        The package as the registry describes it.
+    context : Scope
+        The scope of the run.
+
+    Returns
+    -------
+    InstallPlan
+        The plan of a look that ends with the installation.
+    """
+    recipe = f"recipe from {view.registry.registry}/{view.registry.name}"
+    return replace(plan_look(request, view, context, tracker_action="copy", recipe=recipe, has_tracker=True), operation="install")
+
+
 def _recipe(view: PackageView, checking: CheckPlan, context: Scope) -> str:
     """Return the words that say which recipe the run uses (issue 038 §3.1 step 1)."""
     if checking.action != "run":
-        return f"no recipe: only local versions{' and the stores' if context.stores else ''} are considered"
+        return f"no recipe: only local versions{' and the folder sources' if context.stores else ''} are considered"
     local = f"{view.name}\\{TRACKER_DIR_NAME}"
     if checking.tracker.action == "keep":
         return f"recipe from {local} ({checking.tracker.reason})"
@@ -607,7 +705,7 @@ def _write_version(
         # Stage the support files and the pinned manifest in the work folder, away from the package.
         staged.mkdir(parents=True)
         _copy_support_files(tracker_dir, staged)
-        (staged / MANIFEST_NAME).write_text(manifest_to_toml(pinned), encoding="utf-8")
+        (staged / MANIFEST_NAME).write_text(manifest_to_toml(pinned, explicit_modes=True), encoding="utf-8", newline="\n")
 
         # Every version directory carries its own launchers, in every root: this gupkg writes them from the one template, so a
         # double-click on the new version's install.cmd installs exactly that version.

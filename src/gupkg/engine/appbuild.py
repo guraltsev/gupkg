@@ -40,6 +40,8 @@ from ..catalog.stores import stored_archives
 from ..model.checksum import (
     SKIPPED_SETTING,
     USER_APPROVED,
+    VERIFIED,
+    VERIFIED_FILES,
     ChecksumChanged,
     ChecksumInvalid,
     ChecksumMismatch,
@@ -69,7 +71,9 @@ from ..services.unpack.gitsource import CommitMismatch
 from ..redact import redact_url
 from .context import Engine, require_trusted_tools, require_work_folder
 from .discard import delete_leftover, keep_changed, replaced_folder, require_unused
-from .filelog import LOG_NAME, FileRecord, is_disposable, scan_app, settled_log, write_log
+from .filelog import (
+    LOG_NAME, FileLogError, FileRecord, compare_published, is_disposable, read_published, scan_app, settled_log, write_log,
+)
 from .installer import InstallerError, run_installer
 from .portable import create_markers, scratch_name
 
@@ -113,6 +117,7 @@ def populate_version(
     known: Sequence[KnownHash] = (),
     stale_hint: str | None = None,
     connect: Callable[[Path], None] | None = None,
+    published: Mapping[str, str] | None = None,
 ) -> Populated:
     """Build ``<version_dir>\\App`` from the version's ``[source]`` and return the receipt sections.
 
@@ -149,6 +154,10 @@ def populate_version(
     connect : callable, optional
         Called with the finished ``App`` just before it takes the place of the old one, which is still there: it connects the
         saved state of a portable package when no later step will.
+    published : mapping of str to str, optional
+        The hashes of the finished files that the recipe's own source gives out (``registry_published_log``). When every file
+        matches and none is unlisted, they vouch for a download without a hash, and, unless the run is elevated, for one that the
+        vendor packed again. They never do when something of the download runs before the comparison, or for ``http://``.
 
     Returns
     -------
@@ -201,8 +210,16 @@ def populate_version(
     unanchored = (kind == "download" and source.sha256 is None and source.installer is None) or (
         kind == "git" and (source.git is None or source.git.commit is None)
     )
-    if unanchored and skip is None:
+    by_files = (
+        published is not None and kind == "download" and source.store_archive is None and source.installer is None
+        and not manifest.referenced_hooks() and is_https_url(source.download_url)
+    )
+    given_skip = skip
+    if unanchored and by_files:
+        skip = VERIFIED_FILES
+    elif unanchored and skip is None:
         skip = missing_checksum_decision(engine, name, version, source.download_url or "")
+    changed: ChecksumChanged | None = None
 
     # An elevated run unpacks archives with 7-Zip only from an admin-only folder, judged before anything starts.
     if kind in ("download", "git"):
@@ -225,9 +242,20 @@ def populate_version(
             sections["source"]["url"] = source.download_url
         elif kind == "download":
             # Download, verify and unpack (or run the vendor installer); the receipt keeps the credential-free URL.
-            checksum, ran = _download_and_unpack(
-                engine, client, manifest, paths, name, version, skip, allow_installer, vouched_by, stale_hint,
-            )
+            try:
+                checksum, ran = _download_and_unpack(
+                    engine, client, manifest, paths, name, version, skip, allow_installer, vouched_by, stale_hint,
+                )
+            except ChecksumChanged as error:
+                # The vendor may have packed the same files again. They are unpacked aside, and nothing of them runs before the comparison.
+                if not by_files or context.mode is Mode.SYSTEM:
+                    raise
+                changed = error
+                emit(Step("the download has another SHA-256 than the recorded one; its files are compared with the published log", "info"))
+                without = dataclass_replace(manifest, source=dataclass_replace(source, sha256=None, sha256_from=None))
+                checksum, ran = _download_and_unpack(
+                    engine, client, without, paths, name, version, VERIFIED_FILES, allow_installer, vouched_by, stale_hint,
+                )
             sections["source"]["url"] = redact_url(source.download_url)
             if ran is not None:
                 sections["source"]["installer"] = ran
@@ -247,6 +275,23 @@ def populate_version(
         # The App must hold something, whatever filled it.
         if not staged.is_dir() or not any(staged.iterdir()):
             raise AppBuildError(f"the populate step of {name} {version} left an empty App")
+
+        # The published log: a proof when the download has no other, a hint when it has one.
+        if by_files:
+            differs = compare_published(scan_app(staged), published)
+            if checksum.decision == VERIFIED:
+                if differs:
+                    emit(Warning(f"The files of {name} {version} are not those of the published log, which may be out of date: {differs}"))
+            elif not differs:
+                emit(Step(f"all {len(published)} files are those of the published log" + (
+                    "; the vendor packed the download again" if changed is not None else ""), "ok"))
+            elif changed is not None:
+                raise changed
+            else:
+                emit(Warning(f"The published log does not vouch for {name} {version}: {differs}"))
+                decision = given_skip or missing_checksum_decision(engine, name, version, source.download_url or "")
+                checksum = dataclass_replace(checksum, decision=decision)
+                emit(Warning(f"{name} {version} is {unverified_note(decision)}"))
 
         with phase("Prepare"):
             # Markers go only into an App that gupkg built, never a shipped one.
@@ -359,11 +404,11 @@ def _unpack_stored(
                 )
             except ArchiveNotFound as error:
                 # Say what may be wrong with the stores, and the one setting that names them.
-                looked = f" Looked for {source.store_archive} in {', '.join(map(str, context.stores)) or 'no store'}."
+                looked = f" Looked for {source.store_archive} in {', '.join(map(str, context.stores)) or 'no source'}."
                 offline = f"{looked} Not connected: {', '.join(map(str, context.offline_stores))}." if context.offline_stores else looked
                 raise ArchiveNotFound(
-                    f"{name} {version} cannot be unpacked: {error}.{offline} Connect the drive, or correct store.paths in "
-                    f"{context.data_dir / 'settings.toml'}, and run the command again."
+                    f"{name} {version} cannot be unpacked: {error}.{offline} Connect the drive, or correct the list of sources "
+                    f"(`gupkg source list`), and run the command again."
                 ) from error
         with phase("Verify"):
             emit(Step(f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})", "ok"))
@@ -562,6 +607,31 @@ def registry_known_hash(view: PackageView, version: str) -> list[KnownHash]:
     except ChecksumInvalid as error:
         raise ChecksumInvalid(f"{where} its sha256 is malformed ({error}); a malformed hash is never skipped, so nothing is installed.") from error
     return [KnownHash(sha256, "registry", f"registry {entry.registry}")]
+
+
+def registry_published_log(view: PackageView, version: str) -> dict[str, str] | None:
+    """Return the published file log of a version from the source whose recipe the package follows.
+
+    Parameters
+    ----------
+    view : PackageView
+        The package with its registry entry.
+    version : str
+        The version.
+
+    Returns
+    -------
+    dict of str to str or None
+        The hashes by path; ``None`` without a log, or with one that cannot be read (a warning says so).
+    """
+    path = view.registry.path / version / LOG_NAME if view.registry is not None else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        return read_published(path)
+    except FileLogError as error:
+        emit(Warning(str(error)))
+        return None
 
 
 def missing_checksum_decision(engine: Engine, name: str, version: str, url: str) -> str:

@@ -105,11 +105,12 @@ def test_the_readme_command_reference_lists_the_commands_of_the_help() -> None:
 
 
 def test_the_readme_lists_every_subcommand_of_the_groups() -> None:
-    """The README reference names every action of `registry`, `settings`, `pkg` and `self`."""
+    """The README reference names every action of `registry`, `source`, `settings`, `pkg` and `self`."""
     block = _reference_block((ROOT / "README.md").read_text(encoding="utf-8"))
     expected = {
         "registry": "sync|status|list|add|remove", "settings": "show|path|init|set KEY VALUE",
-        "pkg": "new|adopt|check|pack|accept|persist|pin|launchers|bundle|export", "self": "status|repair|update",
+        "source": "list|status|sync|add|set|move|rename|remove",
+        "pkg": "new|adopt|check|pack|log|accept|persist|pin|launchers|bundle|export", "self": "status|repair|update",
     }
 
     for group, actions in expected.items():

@@ -174,6 +174,21 @@ def test_verify_accepts_a_faithful_copy_and_names_what_differs(tmp_path: Path) -
     assert "differs: evil.cmd (extra)" in problems and "differs: pkg.toml (changed)" in problems
 
 
+def test_a_definition_that_says_the_same_in_other_words_matches(tmp_path: Path) -> None:
+    """`update` and the registry tool write one version with other line ends and defaults; only another meaning is a difference."""
+    tree = {**TREE, "pkg.toml": b'format = 2\ndescription = "t"\nmodes = ["system", "user"]\n[source]\nshipped = true\n'}
+    original = build(tmp_path / "v", tree)
+    published = fingerprint_directory(original)
+    copy = build(tmp_path / "copy", {**tree, "pkg.toml": b'format = 2\r\ndescription = "t"\r\n[source]\r\nshipped = true\r\n'})
+
+    assert verify_directory(copy, published, reference=original) == []
+    # Without the registry's copy, or with one that is not what was published, nobody can say that it means the same.
+    assert verify_directory(copy, published) and verify_directory(copy, "0" * 64, reference=original)
+
+    (copy / "pkg.toml").write_bytes(tree["pkg.toml"].replace(b'"t"', b'"another"'))
+    assert "differs: pkg.toml (changed)" in verify_directory(copy, published, reference=original)
+
+
 @pytest.mark.parametrize("expected", ["", "abc", "G" * 64, "A" * 64, "0" * 63])
 def test_verify_refuses_a_malformed_published_fingerprint(tmp_path: Path, expected: str) -> None:
     """A published value that is not 64 lower-case hex digits is a problem, not a match."""

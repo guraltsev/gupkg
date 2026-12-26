@@ -321,6 +321,13 @@ def _detail_lines(row: Mapping[str, Any]) -> list[str]:
     if row.get("not_followed"):
         lines.append(row["not_followed"])
 
+    # Who wrote the definition of the active version, and the packed versions in folder sources.
+    definition = row.get("definition")
+    if definition:
+        source = definition["source"] or "the package's own folder"
+        lines.append(f"definition: from {'the recipe in ' if definition['by'] == 'recipe' else ''}{source}{', edited here' if definition['edited'] else ''}")
+    lines.extend(f"in source {name}: {', '.join(versions)}" for name, versions in (row.get("sources") or {}).items())
+
     # Verification notes, then everything that is wrong.
     for item in row.get("notes") or []:
         lines.append(f"note: {item['message']}")

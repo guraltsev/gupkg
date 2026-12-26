@@ -37,6 +37,7 @@ from pathlib import Path
 from collections.abc import Mapping, Sequence
 
 from ..model.checksum import (
+    VERIFIED_FILES,
     ChecksumChanged,
     ChecksumMismatch,
     ChecksumRecord,
@@ -317,5 +318,8 @@ def _read_archive(path: Path, copy_to: Path | None) -> tuple[str, int]:
 
 
 def _warn_skipped(url: str, decision: str, what: str) -> None:
-    """Show that this download proceeds without verification."""
+    """Show that this download proceeds without verification, or that its files are compared once they are unpacked."""
+    if decision == VERIFIED_FILES:
+        emit(Step(f"{what} is checked by its files after unpacking", "info"))
+        return
     emit(Warning(f"{what} has no checksum and is not verified: continuing because the call allowed it ({decision})."))

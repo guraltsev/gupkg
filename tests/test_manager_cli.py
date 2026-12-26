@@ -294,7 +294,7 @@ def test_install_takes_named_packages_from_the_registry(fake: FakeGupkg, tmp_pat
     code, out, _ = manager(tmp_path, fake, "install", "copyq", "--yes")
 
     (call,) = fake.calls()
-    assert code == 0 and "Install 1 package from the registry" in out and call["targets"] == ["copyq"] and fake.read_calls() == ["list", "list --available"]
+    assert code == 0 and "Install 1 package from the sources" in out and call["targets"] == ["copyq"] and fake.read_calls() == ["list", "list --available"]
 
 
 # -- refusals ---------------------------------------------------------------------------

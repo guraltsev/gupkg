@@ -1,0 +1,228 @@
+"""Copy packed versions to a folder source, and find there the files that a version of the root misses (issue 041 sections 3 and 4).
+
+A folder source has the layout of a root: ``<name>\\<version>\\`` with ``pkg.toml``, ``App.7z`` and ``App.files``. So a copy in it is the
+folder of the version, and nothing in ``pkg.toml`` changes when it is made.
+
+Usage and API
+-------------
+``copy_to_source(engine, scope, view, state, source)`` puts one version into a source and says whether it had to. ``find_copy(scope,
+name, state)`` returns the folder of a connected source that holds exactly the files of a version. ``require_outside_roots(target,
+own)`` refuses a folder that gupkg might clean.
+
+Implementation Approach
+-----------------------
+Two copies are the same when their file logs name the same files with the same SHA-256; no archive is read for that. A copy is made in
+a work folder of the source and renamed when it is complete and its archive was proven against the log, so an interrupted run leaves no
+folder that looks like a version. An archive is written directly to the source, never through the local disk. Nothing in a source is
+ever overwritten or deleted.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from collections.abc import Sequence
+from pathlib import Path
+
+from ..catalog.local import DATA_DIR_NAME, canonical_path, is_inside, is_reparse_point, manifest_text_hash
+from ..distcopy import copy_definition
+from ..model.scope import Scope
+from ..model.state import PackageView, VersionState
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME
+from ..report.events import Step, Warning, emit
+from ..selfmgmt.elevation import UntrustedLocationError
+from ..services.safepath import remove_tree
+from ..services.unpack.sevenzip import SevenZip, SevenZipError
+from .context import Engine, require_trusted_tools
+from .filelog import LOG_NAME, FileLogError, FileRecord, read_log
+from .packed import DamagedArchive, PackError, pack_app, prove
+from .portable import scratch_name
+
+
+def copy_to_source(engine: Engine, scope: Scope, view: PackageView, state: VersionState, source: Path, as_version: str | None = None) -> bool:
+    """Copy one version with its files into the folder *source*; the version in the root stays as it is.
+
+    Parameters
+    ----------
+    engine : Engine
+        The machine and its 7-Zip.
+    scope : Scope
+        The scope of the run; in system mode the source must be a folder that only administrators can change.
+    view : PackageView
+        The package.
+    state : VersionState
+        The version, which has an ``App`` or an ``App.7z``.
+    source : Path
+        The folder of the source.
+    as_version : str, optional
+        Another version name for the copy, for files that were changed on purpose.
+
+    Returns
+    -------
+    bool
+        ``False`` when the source has the same files already.
+
+    Raises
+    ------
+    PackError
+        If the source is not connected, inside a root or holds other files under this version, or the version cannot be packed. The
+        source is then as it was.
+    """
+    name, version = view.name.rsplit("/", 1)[-1], as_version or state.name
+    package, target = source / name, source / name / version
+    if not Path(source.anchor).exists():
+        raise PackError(f"the drive or network share of {source} is not connected")
+    require_outside_roots(package, scope.root)
+    if is_reparse_point(package):
+        raise PackError(f"{package} is a link; refusing to write through it")
+    scope.require_trusted(next(folder for folder in (package, *package.parents) if folder.exists()), "the source")
+
+    # The same version with the same files is there already. Other files under one number would make it mean two things.
+    if os.path.lexists(target):
+        log = _log_of(state.path)
+        if _same_files(_log_of(target), log):
+            _require_copy(engine, target, log)
+            if manifest_text_hash(target / MANIFEST_NAME) != state.pkg_toml_sha256:
+                emit(Warning(f"{target} has the same files but another pkg.toml, which stays; move that folder away to copy yours"))
+            return False
+        raise PackError(
+            f"{target} exists and holds other files, or no file log says that they are the same. gupkg never overwrites a packed version; "
+            f"`--as {version}.local.1` copies this one under a number of its own"
+        )
+
+    # Make the copy beside its final place, so that one rename finishes it.
+    created = not package.exists()
+    work = package / scratch_name(".pack")
+    work.mkdir(parents=True)
+    try:
+        staged = work / version
+        copy_definition(state.path, staged)
+        if state.packed:
+            log = _log_of(state.path)
+            emit(Step(f"copying {ARCHIVE_NAME} of {view.name} {state.name} to {source}"))
+            shutil.copyfile(state.path / ARCHIVE_NAME, staged / ARCHIVE_NAME)
+            require_trusted_tools(engine, engine.seven_zip_path())
+            if log is not None:
+                prove(SevenZip(engine.system, engine.seven_zip_path()), staged / ARCHIVE_NAME, log)
+        else:
+            pack_app(engine, view.path, view.name, state, view.local.kept, into=staged)
+        if (state.path / LOG_NAME).is_file():
+            shutil.copyfile(state.path / LOG_NAME, staged / LOG_NAME)
+        engine.replace(staged, target)
+    except (OSError, SevenZipError, DamagedArchive) as error:
+        raise PackError(f"{view.name} {state.name} was not copied to {source}: {error}") from error
+    finally:
+        remove_tree(work)
+        if created and package.is_dir() and not any(package.iterdir()):
+            package.rmdir()
+    return True
+
+
+def prove_copy(engine: Engine, folder: Path, state: VersionState) -> None:
+    """Read the archive in a source completely and require that it holds the files of a version.
+
+    Parameters
+    ----------
+    engine : Engine
+        The machine and its 7-Zip.
+    folder : Path
+        The version folder in the source, as ``find_copy`` returned it.
+    state : VersionState
+        The version in the root.
+
+    Raises
+    ------
+    PackError
+        If it does not, or cannot be read.
+    """
+    _require_copy(engine, folder, _log_of(state.path) or {}, full=True)
+
+
+def find_copy(scope: Scope, name: str, state: VersionState, without: Sequence[Path] = ()) -> Path | None:
+    """Return the folder of a connected source that has exactly the files of a version, as their file logs say.
+
+    Parameters
+    ----------
+    scope : Scope
+        The scope of the run, with its sources in order.
+    name : str
+        The package.
+    state : VersionState
+        The version in the root. Without a file log nothing can be said to be the same.
+    without : sequence of Path
+        Version folders that turned out to be damaged.
+
+    Returns
+    -------
+    Path or None
+        The version folder in the first source that has it.
+    """
+    log = _log_of(state.path)
+    if log is None:
+        return None
+    for source in scope.stores:
+        folder = source / name.rsplit("/", 1)[-1] / state.name
+        if folder in without or not (folder / ARCHIVE_NAME).is_file() or is_reparse_point(folder) or is_reparse_point(folder.parent):
+            continue
+        try:
+            for path in (folder, folder / ARCHIVE_NAME):
+                scope.require_trusted(path, "the source")
+        except UntrustedLocationError:
+            continue
+        if _same_files(_log_of(folder), log):
+            return folder
+    return None
+
+
+def require_outside_roots(target: Path, own: Path) -> None:
+    """Refuse a folder inside a gupkg root: ``uninstall --purge`` deletes package folders, and a root is gupkg's to clean.
+
+    Parameters
+    ----------
+    target : Path
+        The folder that will be written.
+    own : Path
+        The root of the run, which may not have been used yet; any other root is recognised by its data folder.
+
+    Raises
+    ------
+    PackError
+        If the folder is inside a root.
+    """
+    real = Path(canonical_path(target))
+    root = next((folder for folder in (target, *target.parents, real, *real.parents) if (folder / DATA_DIR_NAME).is_dir()), None)
+    if root is None and (canonical_path(own) == canonical_path(target) or is_inside(target, own)):
+        root = own
+    if root is not None:
+        raise PackError(f"{target} is inside the root {root}, where gupkg may delete it; choose a folder outside every gupkg root")
+
+
+# --- supporting helpers ---
+
+
+def _require_copy(engine: Engine, folder: Path, log: dict[str, FileRecord], *, full: bool = False) -> None:
+    """Require that the archive in *folder* holds the files of *log*; without *full* only its table of contents is read."""
+    archive = folder / ARCHIVE_NAME
+    if not archive.is_file():
+        raise PackError(f"{folder} has a list of the files but has no {ARCHIVE_NAME}; move that folder away, and pack again to make the copy")
+    require_trusted_tools(engine, engine.seven_zip_path())
+    try:
+        prove(SevenZip(engine.system, engine.seven_zip_path()), archive, log, listing_only=not full)
+    except (OSError, SevenZipError, DamagedArchive) as error:
+        raise PackError(f"{archive} is damaged, so it is no copy: {error}. Move {folder} away, and pack again to make a new one") from error
+
+
+def _log_of(folder: Path) -> dict[str, FileRecord] | None:
+    """Return the file log of a version folder, or ``None`` when there is none that can be read."""
+    try:
+        return read_log(folder)
+    except (OSError, FileLogError):
+        return None
+
+
+def _same_files(one: dict[str, FileRecord] | None, other: dict[str, FileRecord] | None) -> bool:
+    """Return whether two logs name the same files with the same contents."""
+    if one is None or other is None:
+        return False
+    first, second = ({path.casefold(): item.sha256 for path, item in log.items()} for log in (one, other))
+    return first == second

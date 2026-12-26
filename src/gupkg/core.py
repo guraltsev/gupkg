@@ -19,8 +19,8 @@ leaves a truncated file behind and a reader never sees a half-written one.
 from __future__ import annotations
 
 import os
-import tempfile
 import tomllib
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +103,9 @@ def write_bytes_atomic(path: Path, content: bytes) -> None:
     # Stage beside the destination so the final rename stays on one volume and
     # a failed write never leaves a truncated destination behind.
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    # ``tempfile`` is not used: before Python 3.13 it retries a refused name practically for ever on Windows.
+    tmp_name = path.with_name(f".{path.name}.{uuid.uuid4().hex[:12]}.tmp")
+    tmp_fd = os.open(tmp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0), 0o600)
     # Write, flush and fsync the staged file, then swap it in; any failure
     # removes the staging file and re-raises, leaving the destination untouched.
     try:
@@ -113,5 +115,5 @@ def write_bytes_atomic(path: Path, content: bytes) -> None:
             os.fsync(file_handle.fileno())
         os.replace(tmp_name, path)
     except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
+        tmp_name.unlink(missing_ok=True)
         raise

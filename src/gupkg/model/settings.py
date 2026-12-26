@@ -1,4 +1,4 @@
-"""Define the settings schema (version 5) and merge its layered sources into one effective view (design section 11).
+"""Define the settings schema (versions 5 and 6) and merge its layered sources into one effective view (design section 11).
 
 Settings come from the built-in defaults, the application's ``settings.toml``, the
 root's own ``settings.toml`` and the command line. Every effective value keeps the
@@ -12,7 +12,7 @@ with the layers in priority order, lowest first, starting with
 ``default_layer(mode)``. The result is a ``Settings`` that answers ``settings[key]``
 (``"roots.system"``), lists every effective value with the layer it came from
 (``settings.effective()``, for ``gupkg settings show``), and exposes the
-registries. ``expand_env(text, env)`` expands ``%NAME%`` references in a path.
+sources: all of them in order, the repositories and the folders. ``expand_env(text, env)`` expands ``%NAME%`` references in a path.
 
 Implementation Approach
 -----------------------
@@ -20,7 +20,9 @@ A layer is validated strictly against one schema table (unknown keys get a "did
 you mean" hint, every problem is reported at once) and flattened to dotted keys.
 Merging keeps the last layer that sets a key and remembers its name, so the
 source of each effective value is never guessed afterwards. A ``[[registry]]``
-array is replaced as a whole by the highest layer that sets it. The module is
+array is replaced as a whole by the highest layer that sets it. Schema 6 differs from
+5 in one thing: one ordered ``[[source]]`` array takes the place of ``[[registry]]`` and
+``[store] paths``, and an address without ``://`` is a folder. The module is
 pure: deciding which files exist, which layers a run may load and whether they
 sit in admin-only folders is the job of ``gupkg.settingsload``.
 """
@@ -35,8 +37,10 @@ from typing import Any
 
 from ..system.port import Mode
 
-# The settings schema version this gupkg accepts.
+# The settings schema version of a new file, which any gupkg since 1.1.0 can read.
 SCHEMA = 5
+# The version with the ``[[source]]`` array; ``gupkg source`` writes it, because an older gupkg could not use such a list.
+SCHEMA_SOURCES = 6
 
 # The names of the layers, lowest priority first.
 LAYER_DEFAULTS = "defaults"  # the built-in defaults
@@ -230,18 +234,21 @@ _NOT_IN_ROOT_FILE = ("roots",)
 
 @dataclass(frozen=True)
 class RegistryEntry:
-    """One configured registry.
+    """One configured source: a repository (a registry) or a folder with packed versions.
 
     Attributes
     ----------
     name : str
-        The registry name.
+        The name of the source.
     source : str
-        Where the registry is read from.
+        Where it is read from: the address of a repository, or a folder.
+    is_folder : bool
+        Whether it is a folder of this computer or its network.
     """
 
     name: str
     source: str
+    is_folder: bool = False
 
 
 @dataclass(frozen=True)
@@ -300,12 +307,19 @@ class Settings:
     sources : Mapping[str, str]
         The layer name of each key.
     registries : tuple[RegistryEntry, ...]
-        The configured registries, in priority order.
+        The configured repositories, in priority order.
+    configured : tuple[RegistryEntry, ...]
+        Every configured source, in priority order: the ``[[source]]`` array, or for schema 5 the folders of ``store.paths``
+        (named after themselves) and then the registries.
+    has_source_list : bool
+        Whether a settings file has the ``[[source]]`` array.
     """
 
     values: Mapping[str, Any]
     sources: Mapping[str, str]
     registries: tuple[RegistryEntry, ...] = field(default_factory=tuple)
+    configured: tuple[RegistryEntry, ...] = field(default_factory=tuple)
+    has_source_list: bool = False
 
     def __getitem__(self, key: str) -> Any:
         """Return the effective value of a dotted *key* such as ``roots.system``."""
@@ -413,32 +427,65 @@ def _flatten(tree: Mapping[str, Any], data: Mapping[str, Any], prefix: str, prob
     return flat
 
 
-def _registries(value: Any, problems: list[str]) -> tuple[RegistryEntry, ...]:
-    """Validate the ``[[registry]]`` array."""
+def _registries(value: Any, problems: list[str], array: str = "registry", address: str = "source") -> tuple[RegistryEntry, ...]:
+    """Validate the ``[[registry]]`` array, or the ``[[source]]`` array, whose address has the key ``from``."""
     if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-        problems.append("'registry' must be an array of tables ([[registry]])")
+        problems.append(f"'{array}' must be an array of tables ([[{array}]])")
         return ()
-    # Validate each table: only ``name`` and ``source`` are allowed, and both must be well formed.
+    # Validate each table: only the name and the address are allowed, and both must be well formed.
     entries: list[RegistryEntry] = []
     for index, item in enumerate(value):
-        where = f"registry[{index}]"
+        where = f"{array}[{index}]"
         for key in item:
-            if key not in ("name", "source"):
-                problems.append(f"unknown key '{where}.{key}'{_hint(key, ['name', 'source'])}")
+            if key not in ("name", address):
+                problems.append(f"unknown key '{where}.{key}'{_hint(key, ['name', address])}")
         # A table with a bad name or source is reported and left out of the result.
-        name, source = item.get("name"), item.get("source")
+        name, source = item.get("name"), item.get(address)
         if not isinstance(name, str) or not _REGISTRY_NAME.fullmatch(name):
             problems.append(f"'{where}.name' must be a name of letters, digits, '.', '_' and '-'")
             continue
         if not isinstance(source, str) or not source.strip():
-            problems.append(f"'{where}.source' must be a non-empty string")
+            problems.append(f"'{where}.{address}' must be a non-empty string")
             continue
-        entries.append(RegistryEntry(name, source))
+        entries.append(RegistryEntry(name, source, array == "source" and "://" not in source))
     # Names must be unique ignoring case.
     names = [entry.name.casefold() for entry in entries]
     for name in sorted({n for n in names if names.count(n) > 1}):
-        problems.append(f"registry '{name}' is listed twice")
+        problems.append(f"{array} '{name}' is listed twice")
     return tuple(entries)
+
+
+def folder_names(paths: Sequence[str], taken: Sequence[str] = ()) -> tuple[RegistryEntry, ...]:
+    """Name the folders of ``store.paths``, which have no names of their own.
+
+    Parameters
+    ----------
+    paths : sequence of str
+        The folders as configured.
+    taken : sequence of str
+        Names that are in use.
+
+    Returns
+    -------
+    tuple of RegistryEntry
+        One source each, in order.
+
+    Examples
+    --------
+    >>> [item.name for item in folder_names(["D:/Game Store", "E:/Game Store", "%X%"], ["main"])]
+    ['Game-Store', 'Game-Store-2', 'X']
+    """
+    used, named = {name.casefold() for name in taken}, []
+    for path in paths:
+        # The last part of the path, with what a name may not hold replaced.
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", re.split(r"[\\/]+", path.rstrip("\\/"))[-1]).strip("-._") or "folder"
+        name, number = base, 1
+        while name.casefold() in used:
+            number += 1
+            name = f"{base}-{number}"
+        used.add(name.casefold())
+        named.append(RegistryEntry(name, path, True))
+    return tuple(named)
 
 
 def validate_layer(layer: Layer) -> tuple[dict[str, Any], tuple[RegistryEntry, ...] | None]:
@@ -452,8 +499,8 @@ def validate_layer(layer: Layer) -> tuple[dict[str, Any], tuple[RegistryEntry, .
     Returns
     -------
     tuple
-        ``(values, registries)``: values under dotted keys, and the registries when
-        the layer has a ``[[registry]]`` array (otherwise ``None``).
+        ``(values, registries)``: values under dotted keys, and the entries when
+        the layer has a ``[[registry]]`` or ``[[source]]`` array (otherwise ``None``).
 
     Raises
     ------
@@ -490,17 +537,25 @@ def validate_layer(layer: Layer) -> tuple[dict[str, Any], tuple[RegistryEntry, .
         problems.append(SCHEMA_3_REFUSAL)
     elif data.get("schema") == 4:
         problems.append(SCHEMA_4_REFUSAL)
-    elif (layer.name != LAYER_DEFAULTS or "schema" in data) and data.get("schema") != SCHEMA:
+    elif (layer.name != LAYER_DEFAULTS or "schema" in data) and data.get("schema") not in (SCHEMA, SCHEMA_SOURCES):
         shown = data.get("schema", "missing")
-        problems.append(f"unsupported settings schema ({shown!r}); this gupkg reads schema {SCHEMA}")
+        problems.append(f"unsupported settings schema ({shown!r}); this gupkg reads schema {SCHEMA} and {SCHEMA_SOURCES}")
+
+    # Schema 6 has one list of sources in place of the two older settings, so nobody has to know which of them counts first.
+    has_sources = data.get("schema") == SCHEMA_SOURCES
+    for old, instead in (("registry", "[[source]]"), ("store", "[[source]]")) if has_sources else (("source", f"schema = {SCHEMA_SOURCES}"),):
+        if old in data:
+            problems.append(f"'{old}' does not belong in settings schema {data.get('schema')}; use {instead} (`gupkg source add|remove` edits it)")
     # Validate the tables against the schema and the registry array separately.
-    body = {key: value for key, value in data.items() if key not in ("schema", "registry")}
+    body = {key: value for key, value in data.items() if key not in ("schema", "registry", "source")}
     unknown_top = [key for key in body if key not in _TOP_LEVEL]
     # Unknown top-level keys get a hint; the rest are validated.
     for key in unknown_top:
         problems.append(f"unknown key '{key}'{_hint(key, [k for k in _TOP_LEVEL if k != 'schema'])}")
     values = _flatten(_SCHEMA, {k: v for k, v in body.items() if k not in unknown_top}, "", problems)
     registries = _registries(data["registry"], problems) if "registry" in data else None
+    if has_sources and "source" in data:
+        registries = _registries(data["source"], problems, "source", "from")
     # Report every problem found, naming the layer and its origin.
     if problems:
         where = f" ({layer.origin})" if layer.origin else ""
@@ -631,7 +686,12 @@ def merge_layers(layers: Sequence[Layer]) -> Settings:
     # Every invalid layer is reported together.
     if problems:
         raise SettingsError(problems)
-    return Settings(values, sources, registries)
+
+    # The folders of schema 5 come first, as its update rule had it. A layer with [[source]] took them over when it was written.
+    has_list = any(layer.data.get("schema") == SCHEMA_SOURCES and "source" in layer.data for layer in layers)
+    folders = () if has_list else tuple(values["store.paths"])
+    configured = (*folder_names(folders, [item.name for item in registries]), *registries)
+    return Settings(values, sources, tuple(item for item in registries if not item.is_folder), configured, has_list)
 
 
 def expand_env(text: str, env: Mapping[str, str]) -> str:

@@ -46,6 +46,8 @@ MANIFEST_NAME = "pkg.toml"
 
 # The packed form of a version's ``App``, beside its ``pkg.toml``.
 ARCHIVE_NAME = "App.7z"
+# What marks a version that somebody changed on purpose, as in ``2.0.local.1``: a source offers it only to who names it.
+_OWN_VERSION = ".local."
 
 # Characters that are never part of a version name: path syntax, control characters (C0 and C1), line and
 # paragraph separators, zero-width and bidirectional controls, and the byte order mark.
@@ -249,6 +251,27 @@ def split_version(version: str) -> tuple[str, str]:
     """
     upstream, _, local = version.strip().partition(LOCAL_VERSION_MARKER)
     return upstream, local
+
+
+def is_own_version(name: str) -> bool:
+    """Return whether a version is a changed copy that somebody made, which is never installed without being named.
+
+    Parameters
+    ----------
+    name : str
+        The version name.
+
+    Returns
+    -------
+    bool
+        ``True`` for a name such as ``2.0.local.1``.
+
+    Examples
+    --------
+    >>> is_own_version("2.0.local.1"), is_own_version("2.0")
+    (True, False)
+    """
+    return _OWN_VERSION in name.casefold()
 
 
 def compare_versions(left: str, right: str) -> int:

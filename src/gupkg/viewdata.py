@@ -22,11 +22,13 @@ from the dataclasses that the reader (``gupkg.report.documents``) returns, so wr
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .catalog.catalog import Catalog, ListFilter
 from .catalog.registry import cache_state, load_registry, registry_cache_dir
+from .catalog.stores import read_index
+from .engine.definitions import definition_state
 from .engine.errors import describe
 from .engine.health import install_notes
 from .engine.receipts import list_receipts
@@ -63,13 +65,15 @@ def list_row(view: PackageView) -> ListRow:
     )
 
 
-def info_row(view: PackageView) -> InfoRow:
+def info_row(view: PackageView, held: Mapping[str, Mapping[str, Sequence[str]]] | None = None) -> InfoRow:
     """Return the typed details of one package: the row, the versions, tracker, link, last check, receipts and verification notes.
 
     Parameters
     ----------
     view : PackageView
         The package as the catalog describes it.
+    held : mapping, optional
+        The packages and versions of each folder source (``read_index``).
 
     Returns
     -------
@@ -92,12 +96,20 @@ def info_row(view: PackageView) -> InfoRow:
     notes, receipt = install_notes(view)
     checksum = receipt.get("checksum") if receipt is not None else None
     logs = list_run_logs(view.path) if view.path is not None else []
+
+    # Where pkg.toml of the active version came from, and which folder sources have versions of the package.
+    active = local.version(view.installed.version) if local is not None and view.installed is not None else None
+    folder = view.name.rsplit("/", 1)[-1].casefold()
+    sources = {
+        source: list(versions) for source, packages in (held or {}).items() for name, versions in packages.items() if name.casefold() == folder
+    }
     return InfoRow(
         list_row(view), versions, tuple(item.name for item in (view.registry.versions if view.registry is not None else ())), tracker, link,
         view.note, tuple(view.diverged), tuple(NoteRow(item.kind, item.message) for item in notes),
         dict(checksum) if isinstance(checksum, dict) else None, any(item.kind == "self-reported" for item in notes),
         str(logs[0]) if logs else None, tuple(list_receipts(view.path)) if view.path is not None else (),
         read_track_state(view.path) if view.path is not None else None,
+        definition_state(view.path, active) if active is not None else None, sources,
     )
 
 
@@ -204,12 +216,13 @@ def info_document(catalog: Catalog, scope: Scope, targets: Sequence[str]) -> Inf
         The packages found and one error entry per target that could not be described, with the worst exit code.
     """
     # Describe each target independently so that one unknown target does not hide the others.
+    held = read_index(scope)
     rows: list[InfoRow] = []
     errors: list[dict[str, Any]] = []
     code = EXIT_OK
     for target in targets:
         try:
-            rows.append(info_row(catalog.resolve(target).view))
+            rows.append(info_row(catalog.resolve(target).view, held))
         except Exception as error:  # noqa: BLE001 - one unknown target must not hide the others
             exit_code, data = describe(error)
             code = max(code, exit_code)

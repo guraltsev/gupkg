@@ -1,7 +1,7 @@
 # Issue 041: Packed versions, and sources with the layout of a root
 
-Status: steps 0 and 1 of section 9 (packed versions in the root) are built, not committed. The rest is design. Two questions for the owner are open
-(section 10).
+Status: steps 0 and 1 of section 9 are released in 1.1.21. Steps 2 to 6 are built, not released; section 14 says where they differ from the text. Two questions
+for the owner are open (section 10).
 
 ## 1. Problem
 
@@ -443,3 +443,24 @@ sizes only; portable programs lost their marker files; the log of a used `App` c
 At the same time the owner required that installing from an external drive extracts directly. That `update` never changes an existing version is the
 author's proposal and still needs the owner's word. After the review the owner decided: `App` holds no data, so a difference is a fault; and only `cleanup` deletes. The text
 after this third review was not reviewed again.
+
+## 14. Where steps 2 to 6 differ from the text
+
+- **`store.paths`, `store:` addresses and `pkg pack VERSION-DIR -o STORE` stay.** Section 9 drops them as unreleased, but 1.1.21 has them.
+- **Frozen versions still count** as long as the official repository has them: by `NAME@VERSION`, and when the vendor cannot be reached. A first `install NAME` goes
+  to the vendor.
+- **A folder source has packed versions only.** Recipes in a folder are not read.
+- **No snapshots.** Folders are read when a command needs them; only the names of their versions are noted (`.gupkg\sources\<name>.json`), for `info`, `search`,
+  `list --available` and messages about a drive that is not connected.
+- **An administrator run still copies an archive** to the admin-only cache before it unpacks it (up to 8 GB).
+- **A list of files as a proof** must name every file of the download, also those that `persist` names. Only the repository of the recipe can give it;
+  a file named on the command line is for `verify --against`.
+- **A failed first install takes back what it wrote**, so the next one asks the vendor again. For a package that is installed, a version whose download failed
+  still stays without its `App`, is tried again from the vendor, and hides the same version in a source until then.
+- `pkg log` leaves out what `persist` names. For a download that ships such files its list is therefore no proof; add them to the list by hand.
+- After `source rename`, definitions that came from the source count as of unknown origin until the version is installed again.
+- **Two packages with the same last folder name** (`a/tool`, `b/tool`) are kept apart only within one root: a source that two roots copy to does not know which of
+  them its `tool` is. The file lists still prevent one from being taken for the other's files.
+- `list --available` does not show for which mode a package is that only a folder has; `install` refuses the wrong one.
+- `pkg pack -o` compares only the lists of files when the source has the version already, and says so. `cleanup` reads the archive completely before it deletes an `App`.
+- Not built: `--with-data`, `--free-first`, `cleanup --packed`, the date of the last check in `info`, a warning when `update` leaves a changed `App`.

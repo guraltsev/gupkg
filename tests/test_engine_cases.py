@@ -66,17 +66,17 @@ def test_case_r_registry_only(world: World) -> None:
     assert (world.user / "tool" / "_check_updates" / "pkg.toml").is_file() and current(world) == "1.1.0"
 
 
-def test_case_r_registry_with_only_a_tracker(world: World) -> None:
-    """The tracker is copied and install stops naming `gupkg update tool --download-only`, which then writes the version."""
-    world.registry({"tool": {"versions": {}, "tracker": tracker_text(world)}})
+@pytest.mark.parametrize("pinned", [{}, {"0.9.0": None}], ids=["recipe-only", "older-pin"])
+def test_case_r_registry_with_a_tracker(world: World, pinned: dict[str, None]) -> None:
+    """A first install asks the vendor through the recipe and takes its newest version, whatever the registry pins; the recipe is followed."""
+    world.registry({"tool": {"versions": pinned, "tracker": tracker_text(world)}})
+    world.announce("tool", "1.0.0")
 
     first = world.one("install", "tool")
 
-    assert not first.ok and first.error["code"] == "no-version-known" and "update tool --download-only" in first.error["message"]
-    world.announce("tool", "1.0.0")
-    checked = world.one("update", "tool", download_only=True)
-    assert checked.ok and checked.version == "1.0.0" and current(world) is None
-    assert world.one("install", "tool").ok and current(world) == "1.0.0"
+    assert first.ok and first.operation == "install" and current(world) == "1.0.0" and not (world.user / "tool" / "0.9.0").exists()
+    # The record says whose recipe it is, so that a change of it is taken over later.
+    assert read_install_record(world.user / "tool").record.link.tracker_sha256
 
 
 # ---------------------------------------------------------------------------

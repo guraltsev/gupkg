@@ -211,7 +211,7 @@ def test_the_toml_reader_accepts_a_utf8_bom_and_settings_set_edits_such_a_file(c
     [
         pytest.param("logs.keep_runs", "zero", "whole number", id="wrong-type"),
         pytest.param("logs.keep_runz", "5", "did you mean 'keep_runs'", id="unknown-key"),
-        pytest.param("registry", "[]", "gupkg registry", id="registry-array"),
+        pytest.param("registry", "[]", "gupkg source", id="registry-array"),
         pytest.param("integration.integrate", "maybe", "must be one of", id="not-a-choice"),
         pytest.param("roots.user", "C:\\x", "cannot be set in a root's own settings.toml", id="roots-in-a-root-layer"),
     ],

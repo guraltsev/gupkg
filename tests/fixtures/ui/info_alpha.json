@@ -39,11 +39,13 @@
       "notes": [],
       "checksum": null,
       "self_reported": false,
-      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261217T211953Z-install.log",
+      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261226T201240Z-install.log",
       "receipts": [
         "1.0.0"
       ],
-      "last_check": null
+      "last_check": null,
+      "definition": null,
+      "sources": {}
     }
   ],
   "errors": []

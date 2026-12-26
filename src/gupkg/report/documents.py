@@ -541,6 +541,10 @@ class InfoRow:
         The versions that have a receipt.
     last_check : mapping, optional
         The last look of ``update`` as recorded.
+    definition : mapping, optional
+        Where ``pkg.toml`` of the active version came from (``by``, ``source``) and whether it was ``edited`` here.
+    sources : mapping
+        The versions that each folder source holds, by its name, as it was when it was last read.
     """
 
     row: ListRow
@@ -556,6 +560,8 @@ class InfoRow:
     log: str | None = None
     receipts: tuple[str, ...] = ()
     last_check: Mapping[str, Any] | None = None
+    definition: Mapping[str, Any] | None = None
+    sources: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any], where: str = "") -> InfoRow:
@@ -601,6 +607,9 @@ class InfoRow:
             _text(data, "not_followed", where, null=True), _texts(data, "diverged", where), notes, _optional_object(data, "checksum", where),
             _flag(data, "self_reported", where), _text(data, "log", where, null=True), _texts(data, "receipts", where),
             _optional_object(data, "last_check", where),
+            # A document of gupkg 1.1.21 and older has neither.
+            _optional_object(data, "definition", where) if "definition" in data else None,
+            _optional_object(data, "sources", where) or {} if "sources" in data else {},
         )
 
     def to_data(self) -> dict[str, Any]:
@@ -629,6 +638,8 @@ class InfoRow:
         data["log"] = self.log
         data["receipts"] = list(self.receipts)
         data["last_check"] = None if self.last_check is None else dict(self.last_check)
+        data["definition"] = None if self.definition is None else dict(self.definition)
+        data["sources"] = dict(self.sources)
         return data
 
 

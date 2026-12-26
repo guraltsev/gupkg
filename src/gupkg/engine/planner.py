@@ -514,12 +514,15 @@ class CleanupFacts:
         Per version, whether the recorded inputs of a script-populated ``App`` still exist.
     bundled : tuple[str, ...]
         The versions whose directory holds a bundled gupkg folder.
+    in_sources : Mapping[str, str]
+        The versions whose very files a connected source holds, with its name.
     """
 
     receipts: tuple[str, ...] = ()
     work: tuple[str, ...] = ()
     inputs_present: Mapping[str, bool] = field(default_factory=dict)
     bundled: tuple[str, ...] = ()
+    in_sources: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -864,14 +867,15 @@ def _install_phases(
     """Build the phases of an install-like plan, each with its readable steps."""
     # The Resolve phase says what is being moved, where from, in which scope, and any notes.
     version = chosen.candidate.version
-    where = {"local": "version folder in the package", "registry": f"registry {chosen.candidate.registry}"}.get(
+    folder_source = context.source_name(chosen.candidate.path.parent.parent) if chosen.candidate.source == "store" else ""
+    where = {"local": "version folder in the package", "registry": f"registry {chosen.candidate.registry}", "store": f"source {folder_source}"}.get(
         chosen.candidate.source, chosen.candidate.source
     )
     move = f"{view.name}  {previous}  ->  {version}" if previous and previous != version else f"{view.name}  {version}"
     # The scope and the copy are said once by the run header and the log; only the move and the notes are shown to a person.
     resolve = [PlanStep(f"{move} ({where})"), PlanStep(context.describe(), "detail")]
     if copy_in is not None:
-        origin = {"distribution": "a distribution folder", "store": "a store"}.get(copy_in.origin, f"registry {copy_in.registry}")
+        origin = {"distribution": "a distribution folder", "store": f"the source {folder_source}"}.get(copy_in.origin, f"registry {copy_in.registry}")
         resolve.append(PlanStep(f"copy {copy_in.source} into the package root (from {origin})", "detail"))
     resolve.extend(PlanStep(text) for text in notes)
 
@@ -1041,6 +1045,9 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
             kept.append((state.name, "current"))
         elif source is None:
             kept.append((state.name, "invalid version: kept"))
+        # A source has the same files: whatever made this App, it can come back from there.
+        elif state.name in facts.in_sources and not needs_app(view, state.name):
+            candidates.append(state)
         # An App that cannot be rebuilt (shipped, not recoverable, or script inputs gone) must never be dropped.
         elif source.shipped:
             kept.append((state.name, "shipped App is never dropped"))

@@ -51,13 +51,14 @@ VERIFIED = "verified"  # the download matched a declared hash or a pinned commit
 SKIPPED_CLI = "skipped-cli"  # the call carried the bare ``--skip-checksum`` flag
 SKIPPED_SETTING = "skipped-setting"  # the setting ``checksum.missing = "install"`` applied
 USER_APPROVED = "user-approved"  # the user approved an unverified install when asked
+VERIFIED_FILES = "verified-files"  # every unpacked file is one that a published file log names (issue 041 section 6)
 REGISTRY_FINGERPRINT = "registry-fingerprint"  # the registry's own fingerprint matched (nothing downloaded)
 ORIGIN_NOT_VERIFIED = "origin-not-verified"  # an install whose origin was never verified (nothing downloaded)
 
 # Decisions that allow a download without a hash.
 SKIP_DECISIONS = (SKIPPED_CLI, SKIPPED_SETTING, USER_APPROVED)
 # Decisions of installs that fetched bytes and so record an observed digest or commit.
-DOWNLOAD_DECISIONS = (VERIFIED, *SKIP_DECISIONS)
+DOWNLOAD_DECISIONS = (VERIFIED, *SKIP_DECISIONS, VERIFIED_FILES)
 # Decisions of installs that fetched no bytes through this policy.
 NO_DOWNLOAD_DECISIONS = (REGISTRY_FINGERPRINT, ORIGIN_NOT_VERIFIED)
 # Every decision a checksum record may carry.
@@ -539,7 +540,7 @@ def check_before_download(url: str, expected_sha256: str | None, skip: str | Non
     False
     """
     # Refuse an unknown skip decision so a typo can never act as permission.
-    if skip is not None and skip not in SKIP_DECISIONS:
+    if skip is not None and skip not in (*SKIP_DECISIONS, VERIFIED_FILES):
         raise ChecksumInvalid(f"{skip!r} is not a skip decision")
     # A declared hash always wins and is enforced after the download.
     if expected_sha256 is not None:
@@ -613,8 +614,8 @@ class ChecksumRecord:
 
     @property
     def verified(self) -> bool:
-        """Whether the install is verified: a checked hash or commit, or a matching registry fingerprint."""
-        return self.decision in (VERIFIED, REGISTRY_FINGERPRINT)
+        """Whether the install is verified: a checked hash or commit, matching files, or a matching registry fingerprint."""
+        return self.decision in (VERIFIED, VERIFIED_FILES, REGISTRY_FINGERPRINT)
 
     @property
     def note(self) -> str | None:
@@ -674,7 +675,7 @@ def unverified_note(decision: str) -> str | None:
     >>> unverified_note("bogus")
     "unknown checksum decision 'bogus': treated as unverified"
     """
-    if decision in (VERIFIED, REGISTRY_FINGERPRINT):
+    if decision in (VERIFIED, VERIFIED_FILES, REGISTRY_FINGERPRINT):
         return None
     return _NOTES.get(decision, f"unknown checksum decision {decision!r}: treated as unverified")
 

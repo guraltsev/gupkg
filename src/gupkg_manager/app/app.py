@@ -211,9 +211,9 @@ class ManagerApp(UiApp):
                 f"registry {name} @ {literal(item.revision[:7], limit=12)} (synced {age(item.synchronized_at)})" if item.revision
                 else f"registry {name}: NOT DOWNLOADED, press s"
             )
-        # With no registry configured, say how to add one.
+        # With no source configured, say how to add one.
         if not parts:
-            parts.append("no registry configured (gupkg registry add NAME SOURCE)")
+            parts.append("no repository among the sources (gupkg source add NAME ADDRESS)")
         self.registry = " · ".join(parts)
         self.registry_unsynced = unsynced
 
@@ -234,7 +234,7 @@ class ManagerApp(UiApp):
             f"{broken} need{'s' if broken == 1 else ''} repair",
         ]
         if available:
-            parts.append(f"{available} available in the registry (i installs)")
+            parts.append(f"{available} available from the sources (i installs)")
         # Errors lead the line so they cannot be missed.
         if self.inventory_error:
             parts.insert(0, f"ERROR: {literal(self.inventory_error, limit=120)}")

@@ -219,24 +219,31 @@ as a mod, use `gupkg pkg accept Teardown` instead.
 ## Pack games into archives and install them from there
 
 ```bat
-gupkg --root C:\Games settings set store.paths "['D:\GameStore', 'E:\Archive']"   :: once: where packed games are kept, in order
-cd C:\Games\Teardown\v1.0
-gupkg pkg pack -o D:\GameStore                          :: hours for a large game; App is not deleted
-rmdir /s /q App                                         :: optional: free the space
-gupkg --root C:\Games install Teardown@v1.0             :: bring it back
-gupkg --root C:\Games install Teardown                  :: on another machine whose root has the same stores: the newest version
-gupkg --root C:\Games update Teardown                   :: go to a newer version that is in a store
+gupkg --root C:\Games source add games E:\Games       :: once: a folder on another drive that keeps packed versions
+gupkg --root C:\Games pkg pack Teardown -o games      :: hours for a large game; the root stays as it is
+gupkg --root C:\Games install Teardown                :: on another machine with the same source: the newest version
+gupkg --root C:\Games update Teardown                 :: go to a newer version that is in the source
+gupkg --root C:\Games install Teardown@1.0            :: go to an older one
 ```
 
 Close the game and its launcher first: a file that is locked or changes meanwhile fails the command, and nothing is kept.
 Compressing with the 2048 MB dictionary needs about 21 GB of memory (a smaller one is used on a machine with less), and unpacking
-needs up to the size of the dictionary.
+needs up to the size of the dictionary. Installing unpacks straight from the drive; the archive is not copied to the local disk first.
 
-- To release a new version of a game to your other machines, adopt it as a new version folder, pack it, and run `gupkg update` there.
-- `-o F:\Stick` packs into a folder that is not a store. `gupkg install F:\Stick\Teardown\v1.0` installs from it.
-- Saves, settings and mods that change in `App` after packing are not in the archive. Copy them before you delete `App`.
-- A store may be moved or copied as a whole; correct `store.paths` and nothing else.
-- To pack again, move the old archive and the version folder in the store away first; nothing there is overwritten.
+- To save space in the root and keep the old versions there, leave out `-o`: `gupkg pkg pack Teardown` turns each old `App` into `App.7z`.
+- To release a new version of a game to your other machines, adopt it as a new version folder, pack it to the source, and run `gupkg update` there.
+- Saves and settings that `persist` moved to `data` are not in the archive. Copy `<package>\data` yourself.
+- A modded copy: `gupkg pkg accept Teardown`, then `gupkg pkg pack Teardown@2.0 -o games --as 2.0.local.1`. It is installed only by that full number.
+- The drive has another letter now: `gupkg source set games F:\Games`.
+- Nothing in the source is overwritten. To pack a version again, move its folder in the source away first.
+
+## Take a package from one source only
+
+```bat
+gupkg install Teardown --from games      :: this once
+gupkg link Teardown games                :: from now on; `gupkg link Teardown` ends it
+gupkg info Teardown                      :: where its definition came from, and which versions the folders have
+```
 
 ## Pin a hash after an unverified install
 

@@ -34,10 +34,11 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import tempfile
 import tomllib
 import urllib.parse
+import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cmp_to_key
@@ -58,6 +59,7 @@ from ..services.registrysource import (
     require_trusted_cache,
     trusted_git,
 )
+from ..services.safepath import remove_tree
 from ..model.scope import Scope
 from ..tomlio import read_toml, write_toml
 from .local import DATA_DIR_NAME, manifest_text_hash, is_reparse_point, tree_hash
@@ -594,50 +596,51 @@ def sync_registry(
     work_parent.mkdir(parents=True, exist_ok=True)
     published: Path | None = None
     try:
-        with tempfile.TemporaryDirectory(prefix="sync-", dir=str(work_parent)) as work_name:
-            work = Path(work_name)
+        # Not ``tempfile``: before Python 3.13 it retries a refused folder practically for ever on Windows.
+        work = work_parent / f"sync-{uuid.uuid4().hex[:12]}"
+        work.mkdir()
 
-            # A trusted Git can name the remote revision without transferring it.
-            git = trusted_git(system) if is_git_source(source) else None
-            if git is not None and current.tree_dir is not None:
-                remote = git_remote_revision(scope, git, source)
-                if remote is not None and remote == current.revision:
-                    _write_state(cache_dir, current, source=source, last_failure=None)
-                    return SyncResult(True, "current", current.revision)
-
-            # Fetch the new revision; an unchanged one only refreshes the state file.
-            registry, revision = _obtain(source, git, work, scope)
-            if current.revision == revision and current.tree_dir is not None:
+        # A trusted Git can name the remote revision without transferring it.
+        git = trusted_git(system) if is_git_source(source) else None
+        if git is not None and current.tree_dir is not None:
+            remote = git_remote_revision(scope, git, source)
+            if remote is not None and remote == current.revision:
                 _write_state(cache_dir, current, source=source, last_failure=None)
-                return SyncResult(True, "current", revision)
+                return SyncResult(True, "current", current.revision)
 
-            # Copy the packages and the registry file (never Git metadata or other furniture).
-            def _furniture(directory: str, names: list[str]) -> list[str]:
-                """Leave out Git metadata and top-level repository furniture (names starting with "_")."""
-                top_level = Path(directory) == registry
-                return [item for item in names if item == ".git" or (top_level and item.startswith("_"))]
+        # Fetch the new revision; an unchanged one only refreshes the state file.
+        registry, revision = _obtain(source, git, work, scope)
+        if current.revision == revision and current.tree_dir is not None:
+            _write_state(cache_dir, current, source=source, last_failure=None)
+            return SyncResult(True, "current", revision)
 
-            staged = work / "tree"
-            shutil.copytree(registry, staged / "pkgs", ignore=_furniture)
-            registry_file = registry / REGISTRY_FILE_NAME
-            if not registry_file.is_file():
-                raise ConfigValidationError(f"{REGISTRY_FILE_NAME} is missing: unsupported registry format")
-            shutil.copyfile(registry_file, staged / "registry.toml")
+        # Copy the packages and the registry file (never Git metadata or other furniture).
+        def _furniture(directory: str, names: list[str]) -> list[str]:
+            """Leave out Git metadata and top-level repository furniture (names starting with "_")."""
+            top_level = Path(directory) == registry
+            return [item for item in names if item == ".git" or (top_level and item.startswith("_"))]
 
-            # Validate the staged tree completely before it becomes visible.
-            snapshot = build_snapshot(name, staged, revision)
-            if not snapshot.entries:
-                raise ConfigValidationError("The registry contains no valid packages")
+        staged = work / "tree"
+        shutil.copytree(registry, staged / "pkgs", ignore=_furniture)
+        registry_file = registry / REGISTRY_FILE_NAME
+        if not registry_file.is_file():
+            raise ConfigValidationError(f"{REGISTRY_FILE_NAME} is missing: unsupported registry format")
+        shutil.copyfile(registry_file, staged / "registry.toml")
 
-            # Publish the tree under its revision, then index it; ``published`` lets a failure remove it.
-            target = cache_dir / "trees" / revision
-            if target.exists():
-                shutil.rmtree(target)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(staged, target)
-            published = target
-            published_snapshot = build_snapshot(name, target, revision)
-            _write_index(target, published_snapshot)
+        # Validate the staged tree completely before it becomes visible.
+        snapshot = build_snapshot(name, staged, revision)
+        if not snapshot.entries:
+            raise ConfigValidationError("The registry contains no valid packages")
+
+        # Publish the tree under its revision, then index it; ``published`` lets a failure remove it.
+        target = cache_dir / "trees" / revision
+        if target.exists():
+            shutil.rmtree(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(staged, target)
+        published = target
+        published_snapshot = build_snapshot(name, target, revision)
+        _write_index(target, published_snapshot)
 
         # Only now does the state file point at the new revision, so a failure above keeps the old one active.
         _write_state(cache_dir, CacheState(cache_dir, revision, source, datetime.now(timezone.utc).isoformat()),
@@ -650,7 +653,9 @@ def sync_registry(
         _write_state(cache_dir, current, source=current.source or source, last_failure=str(exc))
         return SyncResult(False, error=f"Registry synchronization failed: {exc}; the previous validated tree remains active.")
     finally:
-        shutil.rmtree(work_parent, ignore_errors=True)
+        # Git makes its object files read-only, which ``remove_tree`` can delete; what it cannot is left for the next sync.
+        with suppress(OSError):
+            remove_tree(work_parent)
 
 
 def _obtain(source: str, git: str | None, work: Path, scope: Scope) -> tuple[Path, str]:

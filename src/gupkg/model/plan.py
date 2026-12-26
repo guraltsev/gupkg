@@ -180,6 +180,16 @@ class Request:
         ``verify --files``: read every file of ``App`` rather than only those whose size or time changed.
     paths : tuple of str
         ``persist``: the paths below ``App`` that hold data.
+    refresh_definition : bool
+        ``install --refresh-definition``: take the correction that the origin of the active version's ``pkg.toml`` has.
+    discard_edits : bool
+        ``--discard-edits``: do so although the file was edited here.
+    against : str, optional
+        ``verify --against``: a file log or a list of ``sha256sum`` to compare ``App`` with; empty for the one of a source.
+    output : Path, optional
+        ``pack -o``: the folder of the source that gets a copy.
+    as_version : str, optional
+        ``pack -o --as``: the version name of the copy.
     """
 
     operation: str
@@ -200,6 +210,11 @@ class Request:
     refresh_recipe: bool = False
     full: bool = False
     paths: tuple[str, ...] = ()
+    refresh_definition: bool = False
+    discard_edits: bool = False
+    against: str | None = None
+    output: Path | None = None
+    as_version: str | None = None
 
     def __post_init__(self) -> None:
         """Refuse an operation the engine does not know and a negative or non-integer ``keep``.

@@ -195,7 +195,7 @@ async def _confirmed_command(
                    "rebuilt.", "Versions are not changed.", f"Verify and repair {count}?"),
         "repair": (f"Repair {count}: write their shortcuts, shims and PATH entries again and rebuild a missing App.",
                    "Versions are not changed.", f"Repair {count}?"),
-        "install": (f"Install {count} from the registry: download, verify and integrate them.", f"`{PROGRAM} uninstall NAME` removes one again.",
+        "install": (f"Install {count} from the sources: download, verify and integrate them.", f"`{PROGRAM} uninstall NAME` removes one again.",
                     f"Install {count}?"),
         "uninstall": (
             (f"Uninstall {count} and DELETE their folders, every version and their data.", "This cannot be undone.",
@@ -247,7 +247,7 @@ def _status(rows: Sequence[PackageRow], stdout: TextIO, *, json: bool) -> int:
 
 
 async def _sync(environment: UiEnvironment, stream: TextIO) -> int:
-    """Refresh the registry's recipes (``gupkg registry sync``) and return its exit code."""
+    """Refresh what the sources offer (``gupkg registry sync``, which reads the folders too) and return its exit code."""
     session = BatchSession(environment.client, ConsoleSink(stream))
     logs = environment.settings.root / ".gupkg" / "logs"
     outcome = await session.run([Step("registry sync", ("registry", "sync"), (), logs)])
@@ -329,7 +329,7 @@ def _parser() -> argparse.ArgumentParser:
         description="One line per package: installed version, newest version known here, health, recipe source. No vendor is asked.",
     )
     status.add_argument("--json", action="store_true", help="print the list as one JSON document")
-    commands.add_parser("sync", help="Refresh the registry's recipes.", description="Refresh the registry's recipes (gupkg registry sync).")
+    commands.add_parser("sync", help="Refresh what the sources offer.", description="Refresh what the sources offer (gupkg registry sync).")
 
     # The commands that act on packages share one shape: names or --all, --yes and --json.
     for name, text, takes_all in (
@@ -337,7 +337,7 @@ def _parser() -> argparse.ArgumentParser:
                    "--all takes every installed package that is not broken.", True),
         ("verify", "Verify packages: files, shortcuts, shims, PATH entries and unverified downloads. Changes nothing without --fix.", True),
         ("repair", "Write the shortcuts, shims and PATH entries of packages again and rebuild a missing App.", True),
-        ("install", "Install packages from the registry.", False),
+        ("install", "Install packages from the sources.", False),
         ("uninstall", "Remove the shortcuts, shims and PATH entries of packages; their folders stay (--purge deletes them).", False),
     ):
         leaf = commands.add_parser(name, help=text, description=text)

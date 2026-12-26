@@ -90,8 +90,10 @@ class Settled:
 # ---------------------------------------------------------------------------
 
 
-def pack_app(engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles) -> int:
-    """Compress the ``App`` of a version into ``App.7z`` beside it and return the size of the archive.
+def pack_app(
+    engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, *, into: Path | None = None,
+) -> int:
+    """Compress the ``App`` of a version into ``App.7z`` beside it, or in another folder, and return the size of the archive.
 
     Nothing is deleted. Persisted data is not packed, because it lives in ``data``, and neither are markers, which are created again.
 
@@ -107,6 +109,8 @@ def pack_app(engine: Engine, package_path: Path, name: str, state: VersionState,
         The version, which has an ``App``.
     kept : PackageFiles
         The files of the package.
+    into : Path, optional
+        An unfinished folder of a source that gets the archive directly, without a copy on the disk of the root.
 
     Returns
     -------
@@ -139,15 +143,17 @@ def pack_app(engine: Engine, package_path: Path, name: str, state: VersionState,
 
         # Compress in the work folder, so that a file named App.7z is always complete, and prove the result against the log.
         work.mkdir()
-        made = work / ARCHIVE_NAME
+        made = (into or work) / ARCHIVE_NAME
         unpacked = sum(item.size for item in files.values())
         dictionary = dictionary_size(unpacked, engine.system.physical_memory())
         emit(Step(f"compressing {len(files)} files (LZMA2, dictionary {dictionary} MB, one thread; this can take hours)"))
         tool = SevenZip(engine.system, engine.seven_zip_path())
         tool.pack(app, made, dictionary, progress_bar("compressing", unpacked), exclude=skip)
-        _prove(tool, made, files)
+        prove(tool, made, files)
         if list_app(app, skip) != before:
             raise PackError(f"files of {name} {version} changed while it was being packed; close the program and pack again. Nothing was kept")
+        if into is not None:
+            return made.stat().st_size
         engine.replace(made, version_dir / ARCHIVE_NAME)
     except (OSError, SevenZipError, DamagedArchive) as error:
         raise PackError(f"{name} {version} was not packed: {error}") from error
@@ -285,7 +291,7 @@ def settle_copies(
     if not just_unpacked and not _is_proven(package_path, version):
         require_trusted_tools(engine, engine.seven_zip_path())
         try:
-            _prove(SevenZip(engine.system, engine.seven_zip_path()), archive, log)
+            prove(SevenZip(engine.system, engine.seven_zip_path()), archive, log)
             _note_proof(package_path, version)
         except (DamagedArchive, SevenZipError) as error:
             damage = str(error)
@@ -503,11 +509,11 @@ def _delete_app(engine: Engine, package_path: Path, state: VersionState, kept: P
     discard(app, work_root, engine.replace)
 
 
-def _prove(tool: SevenZip, archive: Path, files: Mapping[str, FileRecord]) -> None:
+def prove(tool: SevenZip, archive: Path, files: Mapping[str, FileRecord], *, listing_only: bool = False) -> None:
     """Read *archive* back and require that it holds the files of the log.
 
     Sizes and CRC-32 are compared, not names: the listing is text, in which an unusual name may not survive. Unpacking compares each
-    file under its name.
+    file under its name. With *listing_only* the contents are not read: an archive that was cut off is noticed, flipped bits are not.
     """
     emit(Step(f"reading {archive.name} back"))
     entries = [entry for entry in tool.listing(archive).entries if not entry.is_dir]
@@ -517,6 +523,8 @@ def _prove(tool: SevenZip, archive: Path, files: Mapping[str, FileRecord]) -> No
         check_member_set((entry.path for entry in entries), repeats=False)
     except UnsafePath as error:
         raise DamagedArchive(f"{archive} could not be unpacked by gupkg: {error}; rename that file") from error
+    if listing_only:
+        return
     tool.test(archive, progress_bar("verifying", sum(item.size for item in files.values())))
 
 

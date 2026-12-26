@@ -2,7 +2,7 @@
 
 Usage and API
 -------------
-``pack_versions(engine, view, version, mode)`` packs the old versions of a package. ``accept_files(...)`` makes the present files of a
+``pack_versions(engine, view, version, scope)`` packs the old versions of a package, ``copy_versions(...)`` copies them to a source. ``accept_files(...)`` makes the present files of a
 version the ones it is compared with. ``persist_paths(...)`` moves data out of ``App`` into ``data``. Each returns a ``PackageResult``.
 
 Implementation Approach
@@ -22,7 +22,8 @@ from ..catalog.local import DATA_DIR_NAME, canonical_path
 from ..catalog.packagefiles import write_persist
 from ..model.plan import EXIT_FAILED, PackageResult
 from ..model.state import PackageView, VersionState
-from ..model.version import ARCHIVE_NAME
+from ..model.scope import Scope
+from ..model.version import ARCHIVE_NAME, is_version_name
 from ..report.console import format_bytes
 from ..report.events import Step, Warning, emit
 from ..services.http import file_digest
@@ -34,9 +35,10 @@ from .filelog import scan_app, settled_log, skipped_paths, write_log
 from .packed import PackError, pack_app, settle_copies
 from .planner import PlanError, needs_app
 from .portable import PortableError, copy_whole, scratch_name
+from .sourcing import copy_to_source
 
 
-def pack_versions(engine: Engine, view: PackageView, version: str | None, mode: Mode) -> PackageResult:
+def pack_versions(engine: Engine, view: PackageView, version: str | None, scope: Scope) -> PackageResult:
     """Pack one version of a package, or every old one, and free the space of its ``App``.
 
     Parameters
@@ -47,8 +49,8 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, mode: 
         The package.
     version : str, optional
         The version; every one that is neither active nor next in line when omitted.
-    mode : Mode
-        The mode of the run, for the result.
+    scope : Scope
+        The scope of the run, for the result and the advice at the end.
 
     Returns
     -------
@@ -97,12 +99,80 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, mode: 
 
     # Say what happened, and where the archives are not safe from.
     if packed:
-        emit(Step("the packed versions are on the same disk as the program; copy their folders to another drive to survive a broken disk", "info"))
+        folders = [scope.source_name(item) for item in (*scope.stores, *scope.offline_stores)]
+        emit(Step("the packed versions are on the same disk as the program. To keep a copy on another drive:", "info"))
+        if not folders:
+            emit(Step("    gupkg source add backup E:\\gupkg-backup", "info"))
+        emit(Step(f"    gupkg pkg pack {view.name} -o {folders[0] if folders else 'backup'}", "info"))
     note = f"packed {', '.join(packed)}" if packed else "no old version has an App to pack"
     error = {"code": "not-packed", "message": "; ".join(failed)} if failed else None
     return PackageResult(
-        view.name, "pack", not failed, "failed" if failed else "packed" if packed else "unchanged", version, None, mode,
+        view.name, "pack", not failed, "failed" if failed else "packed" if packed else "unchanged", version, None, scope.mode,
         EXIT_FAILED if failed else 0, error, None, engine.log_path(view.path), tuple(warnings), {"packed": packed, "note": note},
+    )
+
+
+def copy_versions(
+    engine: Engine, scope: Scope, view: PackageView, version: str | None, source: Path, as_version: str | None = None,
+) -> PackageResult:
+    """Copy one version of a package, or every one that has files, into a source; the root stays as it is.
+
+    Parameters
+    ----------
+    engine : Engine
+        The machine.
+    scope : Scope
+        The scope of the run.
+    view : PackageView
+        The package.
+    version : str, optional
+        The version; all with files, the active one included, when omitted.
+    source : Path
+        The folder of the source.
+    as_version : str, optional
+        Another version name for the copy; only with *version*.
+
+    Returns
+    -------
+    PackageResult
+        ``packed``, ``unchanged`` when the source has everything already, or a failure that names each version that was not copied.
+
+    Raises
+    ------
+    PlanError
+        If the named version has no files, the new name cannot name a version, or the package is gupkg itself.
+    """
+    if view.name.casefold() == "gupkg":
+        raise PlanError("gupkg itself is not packed: it takes its versions only from its own recipe")
+    if as_version is not None and (version is None or not is_version_name(as_version)):
+        raise PlanError("--as takes one version of one package and a name that a version folder can have")
+    chosen = [state for state in view.local.valid_versions if state.populated or state.packed]
+    if version is not None:
+        chosen = [state for state in chosen if state.name.casefold() == version.casefold()]
+        if not chosen:
+            raise PlanError(f"{view.name} {version} has no files here to copy")
+
+    # Each version is copied on its own: one that cannot be copied does not stop the others.
+    copied, there, failed = [], [], []
+    for state in chosen:
+        try:
+            (copied if copy_to_source(engine, scope, view, state, source, as_version) else there).append(state.name)
+        except (PackError, OSError, ValueError) as error:
+            failed.append(str(error))
+            emit(Warning(failed[-1]))
+    place = scope.source_name(source)
+    note = "; ".join(filter(None, (
+        f"copied {', '.join(copied)} to {place}" if copied else "", f"{', '.join(there)} already in {place} (its list of files agrees; the contents were not read again)" if there else "",
+    ))) or "no version has files to copy"
+    emit(Step(note, "ok"))
+
+    # App is only the program. Whoever restores this elsewhere would otherwise wonder where the settings are.
+    if copied and (view.path / "data").is_dir():
+        emit(Step(f"the settings and data of {view.name} are not in the copy; they are in {view.path / 'data'}", "info"))
+    error = {"code": "not-packed", "message": "; ".join(failed)} if failed else None
+    return PackageResult(
+        view.name, "pack", not failed, "failed" if failed else "packed" if copied else "unchanged", version, None, scope.mode,
+        EXIT_FAILED if failed else 0, error, None, engine.log_path(view.path), (), {"packed": copied, "present": there, "note": note},
     )
 
 

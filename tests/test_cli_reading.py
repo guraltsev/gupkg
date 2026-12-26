@@ -167,7 +167,7 @@ def test_search_finds_registry_entries_offline(cli_world_with_tool_and_registry:
 
     assert result.code == 0 and result.out.split()[:3] == ["alpha", "main", "1.0.0"]
     assert cli_world_with_tool_and_registry.fake.fetch_log == []
-    assert "beta" not in result.out and "No registry package matches" in cli_world_with_tool_and_registry.cli("search", "zzz", "--offline").out
+    assert "beta" not in result.out and "No package of a source matches" in cli_world_with_tool_and_registry.cli("search", "zzz", "--offline").out
 
 
 def test_search_refreshes_a_registry_that_was_never_synchronised(cli_world: CliWorld) -> None:

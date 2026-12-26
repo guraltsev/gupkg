@@ -9,7 +9,8 @@ Usage and API
 -------------
 ``init_settings(path, layer, mode, force=...)`` writes a new file; ``set_setting(path, layer, key, text)`` sets one dotted key
 from the text the user typed (a TOML value such as ``true``, ``90`` or ``"auto"``; anything that is not a TOML value is
-taken as a string); ``add_registry`` and ``remove_registry`` edit the ``[[registry]]`` array. Each returns the data that was
+taken as a string); ``add_registry`` and ``remove_registry`` edit the ``[[registry]]`` array of schema 5, ``edit_sources`` writes the
+``[[source]]`` array of schema 6. Each returns the data that was
 written. ``SettingsEditError`` carries the message.
 
 Implementation Approach
@@ -26,11 +27,12 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from .core import write_text_atomic
-from .model.settings import SCHEMA, Layer, RegistryEntry, SettingsError, documented_defaults, validate_layer
+from .model.settings import SCHEMA, SCHEMA_SOURCES, Layer, RegistryEntry, SettingsError, documented_defaults, validate_layer
 from .tomlio import dumps, dumps_tables, read_toml
 
 
@@ -133,8 +135,8 @@ def set_setting(path: Path, layer: str, key: str, text_value: str) -> dict[str, 
     SettingsEditError
         If the key is unknown or the value is not valid for it (the schema's message), or the file cannot be read or edited.
     """
-    if key in ("schema", "registry"):
-        raise SettingsEditError(f"'{key}' cannot be set here; use `gupkg registry add|remove` for the registries")
+    if key in ("schema", "registry", "source"):
+        raise SettingsEditError(f"'{key}' cannot be set here; use `gupkg source add|remove` for the sources")
     # Load the file and make sure it names its schema before any key is added.
     text = _read_text(path)
     data = _read(path)
@@ -246,7 +248,81 @@ def remove_registry(path: Path, layer: str, name: str, inherited: tuple[Registry
     return data
 
 
+def edit_sources(path: Path, layer: str, entries: Sequence[RegistryEntry]) -> Path | None:
+    """Make *entries* the ``[[source]]`` array of the file at *path*, which becomes a file of schema 6.
+
+    The rest of the file stays as it is. ``[[registry]]`` and ``[store] paths`` go, because the array holds both.
+
+    Parameters
+    ----------
+    path : Path
+        The settings file of the layer.
+    layer : str
+        The layer's name, for messages.
+    entries : sequence of RegistryEntry
+        All sources, in priority order.
+
+    Returns
+    -------
+    Path or None
+        The copy of the old file, when that had schema 5: an older gupkg can read only that.
+
+    Raises
+    ------
+    SettingsEditError
+        If the result is not valid, or the file cannot be read or edited.
+    """
+    text, data = _with_schema(_read_text(path)), _read(path)
+    was_older = path.is_file() and data.get("schema", SCHEMA) != SCHEMA_SOURCES
+
+    # The data first: what the schema accepts is what the edited text must parse to.
+    data = {key: value for key, value in data.items() if key not in ("registry", "store", "source")}
+    data["schema"] = SCHEMA_SOURCES
+    data["source"] = [{"name": item.name, "from": item.source} for item in entries]
+    _validate(layer, data, path)
+
+    # The text: drop the old blocks and tables, name the schema, and add the array at the end.
+    edited = _drop_tables(text, ("registry", "store", "source"))
+    edited = re.sub(r"(?m)^(\s*schema\s*=\s*)\d+", rf"\g<1>{SCHEMA_SOURCES}", edited, count=1)
+    edited = _append_registries(edited, data["source"], "source")
+
+    # Keep the old file under a name of its own, never over an earlier copy.
+    saved = None
+    if was_older:
+        saved, number = path.with_name(f"{path.stem}.schema5{path.suffix}"), 1
+        while saved.exists():
+            number += 1
+            saved = path.with_name(f"{path.stem}.schema5-{number}{path.suffix}")
+        write_text_atomic(saved, _read_text(path))
+    try:
+        _write_edited(path, data, edited)
+    except SettingsEditError:
+        if saved is not None:
+            saved.unlink()
+        raise
+    return saved
+
+
 # --- supporting helpers ---
+
+
+def _drop_tables(text: str, names: Sequence[str]) -> str:
+    """Return *text* without the tables, arrays of tables and empty arrays called one of *names*; comments of a template stay."""
+    eol = _eol(text)
+    lines = text.splitlines()
+    either = "|".join(map(re.escape, names))
+    header = re.compile(rf"^\s*\[\[?\s*(?:{either})\s*\]")
+    empty = re.compile(rf"^\s*(?:{either})\s*=\s*\[\s*\]\s*(?:#.*)?$")
+    index = 0
+    while index < len(lines):
+        if header.match(lines[index]):
+            end = next((j for j in range(index + 1, len(lines)) if _is_header(lines[j])), len(lines))
+            del lines[index:_end_of_content(lines, index + 1, end)]
+        elif empty.match(lines[index]):
+            del lines[index]
+        else:
+            index += 1
+    return eol.join(lines) + eol
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -400,20 +476,20 @@ def _set_key(text: str, table: str, key: str, value: Any) -> str:
     return eol.join(lines) + eol
 
 
-def _append_registries(text: str, entries: list[dict[str, Any]]) -> str:
+def _append_registries(text: str, entries: list[dict[str, Any]], array: str = "registry") -> str:
     """Return *text* with a ``[[registry]]`` block per entry at the end; no entries means ``registry = []`` above the tables."""
     eol = _eol(text)
     lines = text.splitlines()
     if not entries:
         first = next((index for index, line in enumerate(lines) if _ANY_HEADER.match(line)), len(lines))
-        lines.insert(_end_of_content(lines, 0, first) if first == len(lines) else first, "registry = []")
+        lines.insert(_end_of_content(lines, 0, first) if first == len(lines) else first, f"{array} = []")
         return eol.join(lines) + eol
     # An empty ``registry = []`` written by a removal gives way to the blocks.
     lines = [line for line in lines if not _EMPTY_ARRAY.match(line)]
     while lines and not lines[-1].strip():
         lines.pop()
     for entry in entries:
-        lines += ([""] if lines else []) + dumps_tables({"registry": [entry]}).strip().splitlines()
+        lines += ([""] if lines else []) + dumps_tables({array: [entry]}).strip().splitlines()
     return eol.join(lines) + eol
 
 

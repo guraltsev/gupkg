@@ -71,6 +71,25 @@ def test_update_switches_to_the_vendors_newer_version_in_one_call_and_check_only
     assert read_receipt(package, "1.1.0").data["checksum"]["decision"] == "verified"
 
 
+def test_a_version_written_by_update_does_not_differ_from_the_registrys_pin_of_it(world: World) -> None:
+    """The registry writes the same definition with other line ends and with its defaults spelled out; that is no edit to warn about."""
+    # Arrange: update writes 1.1.0; then the registry pins the same version in its own spelling.
+    installed(world)
+    world.announce("tool", "1.1.0")
+    assert world.one("update", "tool").ok
+    written = world.user / "tool" / "1.1.0"
+    pin = world.base / "pin" / "tool" / "1.1.0"
+    shutil.copytree(written, pin, ignore=shutil.ignore_patterns("App", "App.*"))
+    text = (written / "pkg.toml").read_bytes()
+    assert b"\r" not in text and b"modes = [" in text
+    (pin / "pkg.toml").write_bytes(b"# pinned by the registry\n" + text)
+    world.registry({"tool": {"versions": {"1.1.0": pin}}}, fingerprints=[("tool", "1.1.0")])
+
+    results = [world.one("install", "tool@1.1.0"), world.one("verify", "tool")]
+
+    assert all(item.ok for item in results) and not [text for item in results for text in item.warnings if "fingerprint" in text]
+
+
 def test_an_administrator_downloading_a_system_package_writes_and_populates_the_version(elevated_world: World) -> None:
     """Elevated, on a system package, --download-only: the new version, populated, appears in the system root; the package stays on its old version."""
     installed(elevated_world, "system")

@@ -119,7 +119,9 @@ paths = []                   # folders of packed versions, searched in this orde
 ```
 
 `[store] paths` lists the folders that keep packed versions (`gupkg pkg pack -o`), in the order `install` and `update` search them.
-Each may be absolute, a network path or relative to the root, and may hold `%NAME%`; the default is none.
+Each may be absolute, a network path or relative to the root, and may hold `%NAME%`; the default is none. This is the form of gupkg 1.1.21; the first
+`gupkg source add` turns it and `[[registry]]` into one list, `[[source]]`, in a file with `schema = 6`, and keeps the old file as
+`settings.schema5.toml` for an older gupkg.
 
 `shortcut_prefix` is relative to `integration.start_menu`, never a full path, and may not contain `..`; `pkg adopt --prefix`
 overrides it for one call. Where a root's shortcuts go is `integration.start_menu`. Put it in the root's own
@@ -172,7 +174,11 @@ one call (`skipped-cli`; the manager relays `--skip-checksum=user-approved` afte
 `--settings` is refused, so only the system root's own settings count. `verify` and `list --details` flag installs that were not
 verified.
 
-## Registries
+## Sources and registries
+
+`gupkg source add NAME FROM` adds a repository or a folder with packed versions to one ordered list (README, "Sources"); `source status` shows what is
+connected and what is wrong. A system root takes versions only from a folder that standard users cannot change; a drive without permissions (exFAT)
+cannot be one. What follows is about the repositories, which older versions call registries.
 
 `[[registry]]` entries name one or more registries (the official one and, for example, a private share);
 `gupkg registry add NAME SOURCE` and `remove NAME` edit them. `gupkg registry sync` downloads each into

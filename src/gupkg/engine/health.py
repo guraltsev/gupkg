@@ -35,7 +35,7 @@ from ..model.state import PackageFilesError, PackageView
 from ..system.port import Mode, System
 from .effects import verify_each
 from ..launchers import VERSION_LAUNCHERS, launcher_text
-from ..services.fingerprint import FingerprintError, differing_files, file_digests, verify_directory
+from ..services.fingerprint import FingerprintError, differences, verify_directory
 from .filelog import NO_LOG, compare_app, is_self_updating, settled_log, skipped_paths
 from .packed import advice
 from .planner import provided_names
@@ -335,7 +335,7 @@ def stale_launchers(directory: Path, reference: Path | None) -> tuple[str, ...]:
     if reference is None:
         return ()
     try:
-        differing = differing_files(file_digests(reference), file_digests(directory))
+        differing = differences(reference, directory)
         names = tuple(line.removesuffix(" (changed)") for line in differing)
         if not names or any(not line.endswith(" (changed)") or name not in VERSION_LAUNCHERS for line, name in zip(differing, names)):
             return ()
