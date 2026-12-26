@@ -99,6 +99,7 @@ row.
 
 | Version | Commit | Date | SHA-256 | Notes |
 |---|---|---|---|---|
+| 1.1.22 | `671920bc66a6accd2c358ad4d27bc78b738fa2b9` | 2026-12-26 | 1b4674954dbcbae36fa84301089e29ce8cd7b0d29c49d2425bacdb25b13b179e | Folder sources and gupkg source, --from, --refresh-definition, file logs; verify reports effects that were not applied; cleanup --plan lists what goes; update without a recipe takes registry versions |
 | 1.1.21 | `8951f00bb777bdded4bc8da3b6dcaa75fcc98feb` | 2026-12-26 | 368e1cb011e04c58348272539034479bb454cf576ddb1bc700c5db03010ff2bb | Pack old versions, file logs, persist; fix --refresh resetting settings |
 | 1.1.20 | `1963ab12bd6c60e14438859bf97023e291b4104a` | 2026-12-20 | 1e28df07b8bbc1b64715188556d63b28c03f1526416b9e17241324caf881c914 | Readable run output and logs (one line per unchanged package, closing summary); update records the hash of a recipe it copies; --refresh-recipe and a warning for an old kept recipe |
 | 1.1.19 | `016218cbdf6e2a364e8e1341ec1515570b0463e3` | 2026-12-19 | eacfef8c4c3e2cf8357bcc1d8a0395a56e0ffa3bfc331647c9fe928bad634970 | verify --fix rewrites launchers of an older gupkg; no stray folders for packages that are not installed; sync status line |
