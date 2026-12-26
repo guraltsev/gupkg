@@ -37,8 +37,9 @@ from . import authoring, settingsedit
 from ._version import __version__
 from .authoring import AuthoringError
 from .catalog.catalog import Catalog, CatalogError, ListFilter, parse_selector
-from .catalog.local import canonical_path
-from .catalog.registry import cache_state, registry_cache_dir, sync_registry
+from .catalog.local import canonical_path, root_of_path
+from .catalog.registry import cache_state, load_registry, registry_cache_dir, sync_registry
+from .catalog.stores import connect_stores
 from .engine import lifecycle
 from .engine.context import Engine, stop_marker
 from .engine.errors import describe
@@ -47,12 +48,13 @@ from .model.checksum import ChecksumInvalid, parse_skip_flag
 from .model.plan import EXIT_FAILED, EXIT_INPUT, EXIT_OK, EXIT_USER, OVERWRITE_KINDS, BatchResult, Request, parse_overwrite
 from .model.scope import ModeRefused, Scope
 from .model.settings import LAYER_ROOT, Settings, SettingsError, relative_folder
+from .packing import PackError, pack_version
 from .pinning import PinError, pin_hash
 from .pkgcheck import check_directory
 from .report import results
-from .report.console import ConsoleReporter
+from .report.console import ConsoleReporter, format_bytes
 from .report.documents import ListDocument
-from .report.events import Prompt, Step, Warning, emit
+from .report.events import Prompt, Step, Warning, emit, use_reporter
 from .report.logfile import list_run_logs, running_gupkg_logs_base, validate_log_file_name
 from .report.session import RunSession
 from .selfmgmt.location import RunningGupkg, locate_running_gupkg
@@ -225,7 +227,7 @@ def _configure_streams() -> None:
 def _needs_scope(args: argparse.Namespace) -> bool:
     """Return whether the command works on a root: ``pkg new|check|export|bundle`` and ``self status`` need none, so they build no scope."""
     if args.command == "pkg":
-        return args.pkg_command in ("pin", "adopt") or bool(getattr(args, "install", False))
+        return args.pkg_command in ("pin", "adopt", "pack", "accept", "persist") or bool(getattr(args, "install", False))
     return not (args.command == "self" and args.self_command == "status")
 
 
@@ -238,6 +240,15 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
         return _usage_error(tokens, str(error))
     # A target never names a mode (``system:name``, ``user:name``): the mode of a run is the mode of its token.
     targets = list(getattr(args, "targets", None) or ([args.target] if getattr(args, "target", None) else []))
+    into_store = args.command == "pkg" and args.pkg_command == "pack" and args.output is not None
+    if args.command == "pkg" and args.pkg_command == "pack":
+        # With -o the one argument is a version directory; otherwise the arguments are packages of the root.
+        if into_store and (len(args.names) > 1 or args.all):
+            return _usage_error(tokens, "pkg pack -o takes one version directory")
+        if not into_store and bool(args.names) == args.all:
+            return _usage_error(tokens, "pkg pack needs the name of a package, or --all")
+        args.directory = args.names[0] if args.names else "."
+        targets = [] if into_store else list(args.names)
     for target in targets:
         try:
             parse_selector(target)
@@ -250,10 +261,11 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
             machine = FakeSystem.sandbox(args.sandbox, machine)
         scope, layers = None, ()
 
-        # `pkg adopt` works on the root the version directory stands in (two levels up unless --root says otherwise): it installs
-        # there and reads that root's settings.
-        if args.command == "pkg" and args.pkg_command == "adopt" and args.root is None:
-            args.root = Path(os.path.abspath(args.directory)).parent.parent
+        # `pkg adopt` and `pkg pack` work on the root the version directory stands in (two levels up unless --root says otherwise):
+        # adopt installs there, and both read that root's settings and registries. Pack also sees through grouping folders.
+        if args.command == "pkg" and (args.pkg_command == "adopt" or into_store) and args.root is None:
+            above = root_of_path(args.directory) if into_store else None
+            args.root = above or Path(os.path.abspath(args.directory)).parent.parent
         # Commands that work on a root get their scope and the settings layers behind it.
         if _needs_scope(args):
             scope, layers = build_scope_and_layers(
@@ -398,6 +410,9 @@ def _lifecycle(run: _Run, command: str, targets: list[str], make: Callable[[str]
         _document(run, results.result_document(command, BatchResult()))
         return EXIT_OK
 
+    # Probe the stores once for the whole call; the commands that never unpack do not wait for a slow drive.
+    if command in ("install", "update", "switch", "verify"):
+        run.scope = connect_stores(run.scope)
     stop_path = _stop_path(run)
     session = _session(run, command, stop_path)
     try:
@@ -441,6 +456,10 @@ def _execute(
     # A call that names only folders reads no registry entry.
     if command in ("update", "install") and any(parse_selector(item).kind != "path" for item in targets):
         _refresh_registries(run)
+
+    # An update that cannot see a store may miss a newer version, so it says so once.
+    if command == "update" and run.scope.offline_stores:
+        emit(Warning(f"not connected, so not searched for new versions: {', '.join(map(str, run.scope.offline_stores))}"))
 
     # Run the batch and build the machine document; a root-wide cleanup also prunes the root's logs and registry trees.
     engine = _engine(run, session, stop_path)
@@ -487,7 +506,7 @@ def _requests(args: argparse.Namespace, command: str) -> Callable[[str], Request
     if command == "cleanup":
         return lambda target: Request("cleanup", target, keep=args.keep, bundled=args.bundled, sweep=not args.targets)
     if command == "verify":
-        return lambda target: Request("verify", target, fix=args.fix)
+        return lambda target: Request("verify", target, fix=args.fix, full=args.files)
     if command == "repair":
         return lambda target: Request("repair", target, overwrite=args.overwrite)
     return lambda target: Request("link", target, link_to=args.entry, unlink=args.unlink)
@@ -881,7 +900,7 @@ def _cmd_settings(run: _Run) -> int:
 
 
 def _cmd_pkg(run: _Run) -> int:
-    """Run the authoring commands ``pkg new|adopt|check|pin|launchers|bundle|export``."""
+    """Run the commands ``pkg new|adopt|check|pack|accept|persist|pin|launchers|bundle|export``."""
     args = run.args
     action = args.pkg_command
     command = f"pkg {action}"
@@ -899,6 +918,15 @@ def _cmd_pkg(run: _Run) -> int:
             return _pkg_check(run)
         if action == "adopt":
             return _pkg_adopt(run)
+        if action == "pack":
+            if args.output is not None:
+                return _pkg_pack(run)
+            names = args.names or [view.name for view in _catalog(run).list(ListFilter()).views if view.local is not None and view.name.casefold() != "gupkg"]
+            return _lifecycle(run, command, names, lambda target: Request("pack", target))
+        if action == "accept":
+            return _lifecycle(run, command, [args.target], lambda target: Request("accept", target))
+        if action == "persist":
+            return _lifecycle(run, command, [args.target], lambda target: Request("persist", target, paths=tuple(args.paths)))
         if action == "pin":
             return _pkg_pin(run)
         # ``launchers`` and ``export`` are short enough to run here.
@@ -916,7 +944,7 @@ def _cmd_pkg(run: _Run) -> int:
             return EXIT_OK
         # Whatever remains is ``bundle``.
         return _pkg_bundle(run)
-    except (AuthoringError, PinError) as error:
+    except (AuthoringError, PackError, PinError) as error:
         print(f"error: {error}", file=sys.stderr)
         _document(run, results.error_document(command, "refused", str(error), EXIT_USER))
         return EXIT_USER
@@ -1007,6 +1035,55 @@ def _pkg_adopt(run: _Run) -> int:
 
     # The install result is the run's result document (and its exit code); the adopt summary above went to the human output.
     return _lifecycle(run, "install", [folder.parent.name], lambda target: Request("install", target, overwrite=args.overwrite))
+
+
+def _pkg_pack(run: _Run) -> int:
+    """Pack the ``App`` of a shipped version into a 7z archive in the store and say how to install from it."""
+    folder = Path(os.path.abspath(run.args.directory))
+    name, version = folder.parent.name, folder.name
+
+    # A registry that publishes this version vouches for its own pkg.toml, so an install would refuse the packed one.
+    for registry in run.scope.settings.registries:
+        entry = load_registry(registry.name, registry_cache_dir(run.scope.root, registry.name), run.scope).entry(name)
+        if entry is not None and entry.version(version) is not None:
+            raise PackError(
+                f"registry {registry.name} publishes {name} {version}, so gupkg would refuse to install a packed copy with another source. "
+                "Rename the version folder first, for example with `.local.1` at the end."
+            )
+
+    scope, store = connect_stores(run.scope), Path(os.path.abspath(run.args.output))
+
+    # The work is shown like a run: steps, and a bar at a terminal.
+    with use_reporter(ConsoleReporter(sys.stderr if run.json else None, color=run.scope.settings["ui.color"])):
+        packed = pack_version(run.system, folder, store, scope=scope)
+
+    # Say where the archive is and how to install it; what may be deleted is the user's decision.
+    root = root_of_path(folder) or folder.parent.parent
+    known = any(canonical_path(item) == canonical_path(store) for item in (*scope.stores, *scope.offline_stores))
+    _human(run, "\n".join((
+        f"packed {name} {version}: {format_bytes(packed.unpacked_size)} in {packed.files} files -> {format_bytes(packed.size)}",
+        f"  archive  {packed.archive}",
+        f"  sha256   {packed.sha256}",
+        *(() if known else (
+            f"{store} is not a store of this root yet. Add it, so that install and update search it:",
+            f"  {_store_command(scope, str(store))}",
+        )),
+        f"To free the space here, delete {folder / 'App'}. To get it back:",
+        f'  gupkg --root "{root}" install "{folder.parent.relative_to(root).as_posix()}@{version}"',
+        "Files that change in App from now on (saves, settings, mods) are not in the archive. Unpacking needs up to "
+        f"{packed.dictionary_mb} MB of memory.",
+    )))
+    _document(run, results.envelope(
+        "pkg pack", ok=True, exit_code=EXIT_OK, package=name, version=version, archive=str(packed.archive), sha256=packed.sha256,
+        size=packed.size, unpacked_size=packed.unpacked_size, files=packed.files, stored=str(packed.stored),
+    ))
+    return EXIT_OK
+
+
+def _store_command(scope: Scope, store: str) -> str:
+    """Return the command that adds the folder *store* after the stores that are configured already."""
+    paths = [*scope.settings["store.paths"], store]
+    return f'gupkg --root "{scope.root}" settings set store.paths "[{", ".join(f"'{path}'" for path in paths)}]"'
 
 
 def _sandbox_install(run: _Run, version_dir: Path) -> dict[str, Any]:
@@ -1359,7 +1436,7 @@ maintenance:
   settings       show | path | init | set
 
 authoring:
-  pkg            new | adopt | check | pin | launchers | bundle | export
+  pkg            new | adopt | check | pack | pin | launchers | bundle | export
 
 gupkg itself:
   self           status | repair | update
@@ -1431,7 +1508,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _options(sub, mutating=True, plan=True, skip=True, events=True)
 
     # Switch, uninstall and check act on installed packages.
-    sub = _add("switch", "Activate another local version of an installed package (the way back).",
+    sub = _add("switch", "Activate another version of an installed package, normally a local one (the way back).",
               "gupkg switch firefox 134.0")
     sub.add_argument("targets", nargs=1, metavar="TARGET")
     sub.add_argument("version")
@@ -1449,7 +1526,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = _add("verify", "Health check: drift, App and registry fingerprints, unverified installs. Changes nothing without --fix.",
               "gupkg verify firefox --fix")
     sub.add_argument("targets", nargs="*", metavar="TARGET", help="packages to verify (default: every package)")
-    sub.add_argument("--fix", action="store_true", help="re-apply the integration and rebuild a missing App")
+    sub.add_argument("--fix", action="store_true", help="re-apply the integration, rebuild a missing App and restore changed files from App.7z")
+    sub.add_argument("--files", action="store_true", help="read every file of App; otherwise only files whose size or time changed are read")
     _options(sub, mutating=True, events=True)
 
     # The commands that report: list, info, search, logs, shell.
@@ -1537,7 +1615,7 @@ def _build_parser() -> argparse.ArgumentParser:
         _options(leaf)
 
     # The authoring commands of the ``pkg`` group.
-    sub = _add("pkg", "Authoring: create, validate, pin, bundle and export package definitions.", "gupkg pkg check .")
+    sub = _add("pkg", "Authoring: create, validate, pack, pin, bundle and export package definitions.", "gupkg pkg check .")
     actions = sub.add_subparsers(dest="pkg_command", required=True, metavar="<action>", parser_class=_Parser)
     # Each ``pkg`` action is a leaf parser; new and check come first.
     leaf = actions.add_parser("new", help="write a starter package definition", description="Write a starter package definition.", epilog="example:\n  gupkg pkg new mytool --track github:owner/mytool")
@@ -1572,6 +1650,40 @@ def _build_parser() -> argparse.ArgumentParser:
     leaf.add_argument("--no-install", action="store_true", help="write pkg.toml and the launchers only")
     _overwrite_option(leaf)
     _options(leaf, mutating=True)
+    # Pack compresses old versions where they are, or one shipped version into a store.
+    leaf = actions.add_parser(
+        "pack", help="keep old versions as App.7z, which `gupkg switch` unpacks again",
+        description="Compress the App of every old version of a package into App.7z beside it, then delete that App once the archive has "
+                    "been read back and compared. `gupkg switch NAME VERSION` unpacks it, without the vendor. The active version is not "
+                    "packed. With -o, compress the App of one shipped version (an adopted game) into a store instead: `gupkg install` and "
+                    "`gupkg update` find it in the folders of the setting store.paths, and its App is not deleted. 7-Zip runs with Ultra, "
+                    "LZMA2, a 2048 MB dictionary (less when it would need over 80% of the memory), word size 64, solid and one thread. "
+                    "This can take hours.",
+        epilog="example:\n  gupkg pkg pack gimp\n  gupkg pkg pack gimp@3.0\n  gupkg pkg pack --all\n"
+               "  gupkg pkg pack C:\\Games\\Teardown\\v1.0 -o D:\\GameStore",
+    )
+    leaf.add_argument("names", nargs="*", metavar="NAME[@VERSION]", help="packages whose old versions are packed; with -o a version directory (default: the current folder)")
+    leaf.add_argument("--all", action="store_true", help="pack the old versions of every package of the root")
+    leaf.add_argument("-o", "--output", metavar="STORE", help="pack one version directory into this folder, outside every gupkg root")
+    _options(leaf, mutating=True, events=True)
+    # Accept and persist are the two answers to files of App that changed for a reason.
+    leaf = actions.add_parser(
+        "accept", help="take the files of App as they are now as the right ones",
+        description="Write the file log of a version again from its App, after a change on purpose such as a mod or a patch. `gupkg verify` "
+                    "compares with it from then on.",
+        epilog="example:\n  gupkg pkg accept teardown",
+    )
+    leaf.add_argument("target", metavar="NAME[@VERSION]", help="the package (default version: the active one)")
+    _options(leaf, mutating=True, events=True)
+    leaf = actions.add_parser(
+        "persist", help="move data that a program keeps in App to the package's data folder",
+        description="Move files or folders of the active version from App to <package>\\data, where every version uses them: settings, saves, "
+                    "logs. A folder is replaced by a link; a file is copied, and saved again whenever its version is left. Only in the user root.",
+        epilog="example:\n  gupkg pkg persist teardown saves config.ini",
+    )
+    leaf.add_argument("target", metavar="NAME")
+    leaf.add_argument("paths", nargs="+", metavar="PATH", help="a file or folder, relative to App")
+    _options(leaf, mutating=True, events=True)
     # Pin and bundle work with receipts and the running gupkg.
     leaf = actions.add_parser("pin", help="pin the hash of an install without a checksum", description="Copy the hash of an install without a checksum into the version's pkg.toml.", epilog="example:\n  gupkg pkg pin mytool@1.0")
     leaf.add_argument("target", metavar="TARGET")

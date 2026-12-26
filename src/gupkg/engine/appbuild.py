@@ -17,7 +17,9 @@ Implementation Approach
 -----------------------
 The scratch folder is created through ``require_work_folder``, so an elevated run uses it only when it is
 admin-only. A shipped ``App`` is never modified, and ``--refresh`` replaces an existing recoverable ``App`` by moving
-the old folder aside first and restoring it if the new one cannot be put in place. The only network addresses fetched
+the old folder aside first and restoring it if the new one cannot be put in place. The archive of a packed version
+(``store:``, made by ``gupkg pkg pack``) is unpacked where it is, without a copy; only an elevated run copies it into the
+cache first, and deletes the copy afterwards. The only network addresses fetched
 are those written in the version's ``pkg.toml`` (the built-in download script) or what a custom script fetches itself
 (decision D28). The events of the Fetch, Verify, Unpack and Prepare phases are emitted here, by the code that does
 the work.
@@ -34,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from ..catalog.local import DATA_DIR_NAME, is_reparse_point
+from ..catalog.stores import stored_archives
 from ..model.checksum import (
     SKIPPED_SETTING,
     USER_APPROVED,
@@ -53,17 +56,20 @@ from ..model.checksum import (
 from ..model.manifest import INSTALLER_LABEL, Manifest
 from ..model.scope import Scope
 from ..model.state import PackageView
-from ..model.version import MANIFEST_NAME
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME
+from ..system.port import Mode
 from ..report.events import Prompt, Step, Warning, emit, phase
-from ..services.artifact import fetch_artifact, reverify
+from ..services.artifact import ArchiveNotFound, fetch_artifact, fetch_store_archive, reverify
 from ..services.hooks import HookContext, HookPaths
 from ..services.http import HttpClient
 from ..services.populate import populate_app, populate_git, prepare_app, run_custom_populate
 from ..services.safepath import remove_tree
+from ..services.unpack import LOCAL_ARCHIVE_LIMITS
 from ..services.unpack.gitsource import CommitMismatch
 from ..redact import redact_url
-from .context import MAX_RECORDED_FILES, Engine, require_trusted_tools, require_work_folder
-from .fingerprint import aggregate_digest, app_files
+from .context import Engine, require_trusted_tools, require_work_folder
+from .discard import delete_leftover, keep_changed, replaced_folder, require_unused
+from .filelog import LOG_NAME, FileRecord, is_disposable, scan_app, settled_log, write_log
 from .installer import InstallerError, run_installer
 from .portable import create_markers, scratch_name
 
@@ -101,11 +107,12 @@ def populate_version(
     name: str,
     version: str,
     skip: str | None,
-    record_manifest: bool,
     replace: bool = False,
+    persist: Sequence[str] = (),
     allow_installer: bool = True,
     known: Sequence[KnownHash] = (),
     stale_hint: str | None = None,
+    connect: Callable[[Path], None] | None = None,
 ) -> Populated:
     """Build ``<version_dir>\\App`` from the version's ``[source]`` and return the receipt sections.
 
@@ -128,10 +135,10 @@ def populate_version(
         Identity passed to hooks and shown in events.
     skip : str, optional
         The ``--skip-checksum`` decision of the call.
-    record_manifest : bool
-        Whether the SHA-256 of every file is recorded (the package's and the global setting together).
     replace : bool
-        Replace an ``App`` that exists (``--refresh``).
+        Replace an ``App`` that exists (``--refresh``). Files of it that differ from its log are kept in ``.gupkg\\replaced``.
+    persist : sequence of str
+        The paths below ``App`` that hold data; they are no part of the program and not in the file log.
     allow_installer : bool
         The ``hooks.allow_vendor_installers`` setting; a version that runs a vendor installer is refused when it is false.
     known : sequence of KnownHash
@@ -139,6 +146,9 @@ def populate_version(
     stale_hint : str, optional
         Added to a ``checksum-changed`` refusal of the download: what to run instead (an old version that can no longer be
         downloaded).
+    connect : callable, optional
+        Called with the finished ``App`` just before it takes the place of the old one, which is still there: it connects the
+        saved state of a portable package when no later step will.
 
     Returns
     -------
@@ -167,6 +177,17 @@ def populate_version(
     kind = "git" if source.kind == "git" and source.populate == "download" else source.populate
     if kind == "none":
         raise AppBuildError(f"{name} {version} ships its App and has nothing to populate it from")
+
+    # An App that a program uses cannot be replaced: say so before anything is downloaded. Its log is read before a new one is written.
+    markers = manifest.portable.markers if manifest.portable is not None else ()
+    no_program, old_log = (*persist, *(marker.path for marker in markers)), None
+    if replace and target.is_dir():
+        require_unused(target)
+        old_log = {} if is_disposable(version) else settled_log(package_path, version, no_program)[0]
+
+    # What the registry and the tracker vouch for is the vendor's file, not the archive that was packed here from its App.
+    if source.store_archive is not None:
+        known = ()
 
     # A download is checked against every hash that names this version; they must agree before a byte is fetched. Who vouches
     # for the hash is named if the download then matches none of them.
@@ -199,7 +220,10 @@ def populate_version(
         checksum: ChecksumRecord | None = None
 
         # The three ways of filling App: the built-in download script, a git checkout, a custom script.
-        if kind == "download":
+        if source.store_archive is not None:
+            checksum = _unpack_stored(engine, context, client, manifest, paths, name, version)
+            sections["source"]["url"] = source.download_url
+        elif kind == "download":
             # Download, verify and unpack (or run the vendor installer); the receipt keeps the credential-free URL.
             checksum, ran = _download_and_unpack(
                 engine, client, manifest, paths, name, version, skip, allow_installer, vouched_by, stale_hint,
@@ -233,11 +257,13 @@ def populate_version(
                 for line in create_markers(staged, manifest):
                     emit(Step(line, "info"))
 
-            # Record the SHA-256 of every file (decision D41), unless the package or the settings opt out.
-            files = app_files(staged) if record_manifest else None
+            # Log every file (decision D41) before data is connected, which is no part of the program.
+            files = scan_app(staged, no_program)
+            if connect is not None:
+                connect(staged)
             emit(Step("the finished App is moved into place", "ok"))
-            _move_into_place(staged, target, work_root, replace, engine.replace)
-        sections["app"] = app_section(files, engine.max_recorded_files)
+            move_into_place(staged, target, work_root, engine.replace, package_path=package_path, version=version, log=old_log,
+                            skip=no_program, replace=replace, new_log=files)
         sections["inputs"] = _inputs(version_dir) if kind == "script" else []
         return Populated(sections, checksum)
     finally:
@@ -315,6 +341,53 @@ def _download_and_unpack(
     return fetched.record, ran
 
 
+def _unpack_stored(
+    engine: Engine, context: Scope, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str,
+) -> ChecksumRecord:
+    """Find the archive of a packed version in the stores, verify it and unpack it into the staged ``App``."""
+    source = manifest.source
+    copy = None
+    if context.mode is Mode.SYSTEM:
+        paths.cache.mkdir(parents=True, exist_ok=True)
+        copy = paths.cache / f"{scratch_name('store')}.7z"
+    try:
+        with phase("Fetch"):
+            try:
+                fetched = fetch_store_archive(
+                    source.download_url, stored_archives(context, source.store_archive, version),
+                    expected_sha256=source.sha256, sha256_from=source.sha256_from, copy_to=copy,
+                )
+            except ArchiveNotFound as error:
+                # Say what may be wrong with the stores, and the one setting that names them.
+                looked = f" Looked for {source.store_archive} in {', '.join(map(str, context.stores)) or 'no store'}."
+                offline = f"{looked} Not connected: {', '.join(map(str, context.offline_stores))}." if context.offline_stores else looked
+                raise ArchiveNotFound(
+                    f"{name} {version} cannot be unpacked: {error}.{offline} Connect the drive, or correct store.paths in "
+                    f"{context.data_dir / 'settings.toml'}, and run the command again."
+                ) from error
+        with phase("Verify"):
+            emit(Step(f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})", "ok"))
+
+        # In a normal run the archive was hashed a moment ago, and reading tens of gigabytes again would protect nothing: whoever
+        # can change it can change this package too. An elevated run hashes its admin-only copy again, like any download.
+        with phase("Unpack"):
+            if copy is not None:
+                reverify(fetched)
+            hook = HookContext(
+                name, version, engine.system, engine.scope, client,
+                HookPaths(paths.package_root, paths.version_root, paths.app, fetched.download.path, paths.work, paths.cache),
+            )
+            populate_app(
+                engine.system, manifest, fetched.download.path, paths.app, context=hook, filename=fetched.download.filename,
+                seven_zip=engine.seven_zip_path(), limits=LOCAL_ARCHIVE_LIMITS,
+            )
+        return fetched.record
+    finally:
+        # The copy is as large as the archive, which is still in its store: never leave it behind, whatever happened.
+        if copy is not None:
+            copy.unlink(missing_ok=True)
+
+
 def _checkout(
     engine: Engine, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str, skip: str | None,
 ) -> ChecksumRecord:
@@ -337,8 +410,39 @@ def _checkout(
     return git_record(verification, report.commit or "", url=source.download_url)
 
 
-def _move_into_place(staged: Path, target: Path, work_root: Path, replace: bool, move: Callable[[Path, Path], None]) -> None:
-    """Rename the finished *staged* folder to *target*; an old ``App`` is moved aside first and restored on failure."""
+def move_into_place(
+    staged: Path, target: Path, work_root: Path, move: Callable[[Path, Path], None], *, package_path: Path, version: str,
+    log: Mapping[str, FileRecord] | None, skip: Sequence[str], replace: bool, new_log: Mapping[str, FileRecord] | None = None,
+) -> None:
+    """Rename the finished *staged* folder to *target*; an old ``App`` is moved aside first, restored on failure and then deleted.
+
+    Parameters
+    ----------
+    staged, target : Path
+        The finished folder and the ``App`` it becomes.
+    work_root : Path
+        The work folder of the package, on the same disk.
+    move : callable
+        Renames a folder.
+    package_path : Path
+        The package root.
+    version : str
+        The version.
+    log : mapping of str to FileRecord, optional
+        The log of the old ``App``: files of it that differ are kept (``None``: nobody knows, so all of it is kept). An empty log
+        says that nothing of it is worth keeping.
+    skip : sequence of str
+        The paths that are no part of the program.
+    replace : bool
+        Whether an ``App`` that holds files may be replaced.
+    new_log : mapping of str to FileRecord, optional
+        The log of *staged*, written once it is in place.
+
+    Raises
+    ------
+    AppBuildError
+        If there is an ``App`` that may not be replaced, or the folder cannot be renamed; the old ``App`` is back in its place.
+    """
     old: Path | None = None
 
     # An empty App folder is simply replaced; a populated one is set aside only when a refresh was requested.
@@ -346,16 +450,19 @@ def _move_into_place(staged: Path, target: Path, work_root: Path, replace: bool,
         if target.is_dir() and not any(target.iterdir()):
             target.rmdir()
         elif replace:
-            old = work_root / scratch_name("old-App")
-            move(target, old)
+            # It waits where no cleanup deletes it, unless nothing of it is worth keeping.
+            old = work_root / scratch_name("old-App") if log == {} else replaced_folder(package_path, version)
         else:
             raise AppBuildError(f"{target} already holds an App; use --refresh to rebuild it")
 
-    # The single rename that publishes the App; on failure the old App is put back before the error is raised.
+    # The single rename that publishes the App; on failure, also Ctrl-C, the old App is put back before the error is raised.
     try:
-        move(staged, target)
-    except OSError as error:
         if old is not None:
+            old.parent.mkdir(parents=True, exist_ok=True)
+            move(target, old)
+        move(staged, target)
+    except BaseException as error:
+        if old is not None and old.exists() and not target.exists():
             try:
                 move(old, target)
             except OSError as restore_error:
@@ -364,11 +471,18 @@ def _move_into_place(staged: Path, target: Path, work_root: Path, replace: bool,
                     f"The App cannot be moved into place at {target}: {error}; the previous App is kept in {old} "
                     f"(it could not be put back: {restore_error})"
                 ) from error
+        if not isinstance(error, OSError):
+            raise
         raise AppBuildError(f"The App cannot be moved into place at {target}: {error}") from error
+    if new_log is not None:
+        write_log(target.parent, new_log)
 
-    # The replacement succeeded, so the previous App is no longer needed.
+    # The replacement succeeded, so the previous App is no longer needed, except for files that nobody else has.
     if old is not None:
-        remove_tree(old)
+        if log == {}:
+            delete_leftover(old)
+        else:
+            keep_changed(old, log, skip, work_root)
 
 
 # ---------------------------------------------------------------------------
@@ -503,35 +617,6 @@ def _vouched_by(sha256_from: str | None) -> str:
     }.get(sha256_from or "", "the version's pkg.toml")
 
 
-def app_section(files: Mapping[str, str] | None, limit: int = MAX_RECORDED_FILES) -> dict[str, Any]:
-    """Return the ``[app]`` receipt section: whether the files are recorded, their count, one digest and the list.
-
-    An ``App`` of more than *limit* (``MAX_RECORDED_FILES``) files records the count and the digest but not the list (the receipt
-    stays small enough to be read, see ``MAX_RECEIPT_BYTES``); ``verify`` then still sees that something changed, though
-    it cannot name the file.
-
-    Parameters
-    ----------
-    files : Mapping[str, str] or None
-        Relative path to SHA-256 for every file of the finished ``App``, or ``None`` when files are not recorded.
-    limit : int
-        The largest file count whose list is stored in the receipt.
-
-    Returns
-    -------
-    dict[str, Any]
-        The ``[app]`` section: ``recorded``, and when recorded ``count``, ``fingerprint`` and ``files`` or ``files_omitted``.
-    """
-    if files is None:
-        return {"recorded": False}
-    section: dict[str, Any] = {"recorded": True, "count": len(files), "fingerprint": aggregate_digest(files)}
-    if len(files) > limit:
-        section["files_omitted"] = True
-    else:
-        section["files"] = dict(files)
-    return section
-
-
 def _inputs(version_dir: Path) -> list[str]:
     """Return the inputs of a populate script: everything in the version directory except ``App`` and ``.gupkg``.
 
@@ -540,7 +625,7 @@ def _inputs(version_dir: Path) -> list[str]:
     """
     names: list[str] = []
     for entry in sorted(os.scandir(version_dir), key=lambda item: item.name):
-        if entry.name.casefold() in ("app", "app.info", ".gupkg"):
+        if entry.name.casefold() in ("app", "app.info", ".gupkg", LOG_NAME.casefold(), ARCHIVE_NAME.casefold()):
             continue
         names.append(entry.name)
         if entry.name == "pkg.local" and entry.is_dir(follow_symlinks=False):

@@ -37,9 +37,6 @@ from ..services.unpack import Limits
 from ..system.port import Mode, System
 
 
-# The largest App whose files are listed one by one in a receipt (about 150 bytes each, under the receipt size limit).
-MAX_RECORDED_FILES = 4000
-
 # The variables an elevated run lets a package's ``${NAME}`` see: the machine's own, never the user's (D19).
 MACHINE_VARIABLES = frozenset(name.casefold() for name in (
     "SystemRoot", "SystemDrive", "WINDIR", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
@@ -127,7 +124,6 @@ class Engine:
     clock: Callable[[], datetime] | None = None
     installer_timeout: float = 1800.0
     replace: Callable[[Path, Path], None] = os.replace
-    max_recorded_files: int = MAX_RECORDED_FILES
     terminal: bool = False
 
     @property

@@ -109,11 +109,17 @@ color = "auto"                # auto | always | never (NO_COLOR is honoured)
 allow_vendor_installers = true
 
 [install]
-record_manifest = true        # false: no package records the SHA-256 of every App file
+record_manifest = true        # no effect any more: App.files is always written
 
 [adopt]
 shortcut_prefix = ""          # `gupkg pkg adopt`: a folder put before each shortcut name, relative to integration.start_menu; "" for none
+
+[store]
+paths = []                   # folders of packed versions, searched in this order
 ```
+
+`[store] paths` lists the folders that keep packed versions (`gupkg pkg pack -o`), in the order `install` and `update` search them.
+Each may be absolute, a network path or relative to the root, and may hold `%NAME%`; the default is none.
 
 `shortcut_prefix` is relative to `integration.start_menu`, never a full path, and may not contain `..`; `pkg adopt --prefix`
 overrides it for one call. Where a root's shortcuts go is `integration.start_menu`. Put it in the root's own
@@ -232,9 +238,10 @@ updated.
 ## The health check
 
 `gupkg verify [TARGET...]` (every package of the root when no target is named) reports a package that drifted from its install
-record (a missing shortcut, shim or `PATH` entry), an `App` whose files differ from the recorded fingerprint, a version that
-differs from its registry fingerprint, and installs that nothing verified. `verify --fix` re-applies the integration and rebuilds
-a missing `App`. When the only difference from the registry is a launcher (`install.cmd`, `manage.cmd`) written by an older gupkg,
+record (a missing shortcut, shim or `PATH` entry), an `App` whose files differ from its file log `App.files`, a version that
+differs from its registry fingerprint, and installs that nothing verified. It reads only the files whose size or time changed;
+`--files` reads all. `verify --fix` re-applies the integration, rebuilds a missing `App`, and restores changed files when `App.7z` is still
+there. For other changed files the message names the commands to choose from. When the only difference from the registry is a launcher (`install.cmd`, `manage.cmd`) written by an older gupkg,
 `verify` says so and `verify --fix` writes it again from the running gupkg's templates, without touching the integration. `gupkg-manager verify <names>|--all [--fix]` does the same from the manager. `gupkg list --broken --details` and `gupkg info NAME` show the
 same facts. `gupkg self status` checks gupkg's own tree against its `MANIFEST.sha256`.
 

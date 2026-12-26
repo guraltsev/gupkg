@@ -15,7 +15,8 @@ Usage and API
 -------------
 Call ``copy_distribution(source, root, required=...)``; it returns a ``CopyResult`` (destination, status,
 whether the source was marked). ``required`` is the ``Scope`` the install will use: the staged
-``pkg.toml``'s ``modes`` are checked before anything is moved into place. ``DistributionRefused`` (exit
+``pkg.toml``'s ``modes`` are checked before anything is moved into place. ``copy_definition(source, target)`` copies a
+version directory without its ``App`` under the same rules (``gupkg pkg pack``). ``DistributionRefused`` (exit
 code 2) reports a source that must not be copied.
 
 Implementation Approach
@@ -110,7 +111,7 @@ class CopyResult:
 
 
 def copy_distribution(
-    source: Path, root: Path, *, required: Scope | None = None, limits: CopyLimits = CopyLimits()
+    source: Path, root: Path, *, required: Scope | None = None, limits: CopyLimits = CopyLimits(), leave_archive: bool = False,
 ) -> CopyResult:
     """Copy the version directory *source* to ``<root>\\<name>\\<version>``, never overwriting.
 
@@ -125,6 +126,8 @@ def copy_distribution(
         refused (``ModeRefused``) before anything is moved into the root.
     limits : CopyLimits
         Bounds on entries, bytes, depth and the size of ``pkg.toml``; a source beyond them is refused.
+    leave_archive : bool
+        Whether an ``App.7z`` stays behind, because the caller unpacks it from where it is.
 
     Returns
     -------
@@ -181,7 +184,7 @@ def copy_distribution(
         # Copy the source tree into the staging folder, translating a mid-copy change into a refusal.
         staged.mkdir(parents=True)
         try:
-            marked, count = _copy_tree(source, staged, limits)
+            marked, count = _copy_tree(source, staged, limits, skip=frozenset({"app.7z"}) if leave_archive else frozenset())
         except (FileNotFoundError, NotADirectoryError) as error:
             # Something that was listed is gone or is not what it was: the source changed while it was being read.
             raise DistributionRefused(f"{source} changed while it was being read ({error}); refusing the copy") from error
@@ -222,6 +225,36 @@ def copy_distribution(
                 break
 
 
+def copy_definition(source: Path, target: Path, *, limits: CopyLimits = CopyLimits()) -> int:
+    """Copy a version directory without its files (``App``, ``App.7z`` and what describes them) to the new folder *target*, under the rules of an install.
+
+    What this function accepts, ``copy_distribution`` accepts later, so a folder stored with it can be installed.
+
+    Parameters
+    ----------
+    source : Path
+        The version directory.
+    target : Path
+        The folder to create; its parent must exist.
+    limits : CopyLimits
+        Bounds on entries, bytes and depth.
+
+    Returns
+    -------
+    int
+        The number of files copied.
+
+    Raises
+    ------
+    DistributionRefused
+        If the folder holds a link or an unsafe name, or is larger than *limits* allow.
+    OSError
+        If a file cannot be read or written.
+    """
+    target.mkdir()
+    return _copy_tree(source, target, limits, skip=frozenset({"app", "app.7z", "app.files", "app.info"}))[1]
+
+
 def _name_problem(name: str) -> str | None:
     """Return why *name* cannot be a file or folder name on Windows, or ``None`` when it can."""
     if name != name.rstrip(" .") or name != name.lstrip(" "):
@@ -233,10 +266,11 @@ def _name_problem(name: str) -> str | None:
     return None
 
 
-def _copy_tree(source: Path, target: Path, limits: CopyLimits) -> tuple[bool, int]:
+def _copy_tree(source: Path, target: Path, limits: CopyLimits, skip: frozenset[str] = frozenset()) -> tuple[bool, int]:
     """Copy *source* into the existing folder *target*; return whether any file was marked and the file count.
 
-    The walk stops with ``DistributionRefused`` as soon as the entries, the bytes or the depth pass *limits*.
+    The entries of *source* itself whose folded names are in *skip* are left out. The walk stops with ``DistributionRefused``
+    as soon as the entries, the bytes or the depth pass *limits*.
     """
     # Running totals for the limits, and the work stack of folders still to copy.
     marked = False
@@ -258,6 +292,9 @@ def _copy_tree(source: Path, target: Path, limits: CopyLimits) -> tuple[bool, in
         if not os.path.samestat(before, after):
             raise DistributionRefused(f"{folder} changed while it was being read; refusing the copy")
         _require_plain(folder, source)
+
+        if folder == source:
+            entries = [entry for entry in entries if entry.name.casefold() not in skip]
 
         # Enforce the entry limit, then check and copy every entry of this folder.
         entries_seen += len(entries)
@@ -339,10 +376,15 @@ def _is_marked(path: Path) -> bool:
 
 
 def _contains(existing: Path, copy: Path) -> bool:
-    """Return whether *existing* holds every file of *copy* with the same content (it may hold more)."""
+    """Return whether *existing* holds every file of *copy* with the same content (it may hold more).
+
+    What gupkg writes about ``App`` differs between two installs of one version, so ``App.files`` and ``App.info`` do not count.
+    """
     for folder, _, files in os.walk(copy):
         relative = Path(folder).relative_to(copy)
         for name in files:
+            if Path(folder) == copy and name.casefold() in ("app.files", "app.info"):
+                continue
             other = existing / relative / name
             if not other.is_file() or other.read_bytes() != (Path(folder) / name).read_bytes():
                 return False

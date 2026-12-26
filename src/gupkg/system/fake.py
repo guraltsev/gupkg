@@ -217,6 +217,8 @@ class FakeSystem(WindowsLinks):
         Whether a 7-Zip executable that exists may run for real.
     state_file : Path, optional
         JSON file that persists the registry, its log and the counters.
+    memory : int
+        What ``physical_memory`` reports (32 GiB by default); a sandbox reports the real machine's.
     pid : int
         What ``process_id`` reports.
     live_pids : set of int
@@ -261,6 +263,8 @@ class FakeSystem(WindowsLinks):
         Report the configured elevation flag.
     scratch_directory
         Create a private folder below the fake's own root (never the real temporary folder), yield it, delete it on exit.
+    physical_memory
+        Return the configured memory size; a sandbox asks the real system.
     process_id
         Return the configured process id (the real one by default).
     process_is_running
@@ -297,6 +301,7 @@ class FakeSystem(WindowsLinks):
     delegate: System | None = None
     real_7zip: bool = True
     state_file: Path | None = None
+    memory: int = 32 * 1024**3
     pid: int = field(default_factory=os.getpid)
     live_pids: set[int] = field(default_factory=set)
     failures: dict[str, BaseException] = field(default_factory=dict)
@@ -595,6 +600,16 @@ class FakeSystem(WindowsLinks):
             yield folder
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+
+    def physical_memory(self) -> int:
+        """Return the configured memory size; a sandbox asks the real system.
+
+        Returns
+        -------
+        int
+            The memory in bytes.
+        """
+        return self.delegate.physical_memory() if self.delegate is not None else self.memory
 
     def process_id(self) -> int:
         """Return the configured process id (the real one by default).

@@ -1,0 +1,385 @@
+"""Keep the log of a version's files, ``App.files``, and compare an ``App`` with it.
+
+``App`` holds the program and nothing else, so a difference from the log is a fault: damage, a change by hand, or a program that
+keeps data in its own folder. The log lies beside ``App`` (or beside ``App.7z``, whose files it describes just as well). It is written
+when gupkg finishes an ``App`` and when it packs one.
+
+Usage and API
+-------------
+``scan_app(app, skip)`` reads every file; ``write_log(version_dir, files)`` and ``read_log(version_dir)`` store and load the result.
+``compare_app(app, log, skip, full=...)`` returns a ``Difference``. ``skipped_paths(manifest, kept)`` names what is no part of the
+program, ``is_self_updating(package, version)`` the programs that replace their own files. ``settled_log(...)`` returns the log of a
+version, and makes one from the receipt of an older gupkg when that still matches.
+
+Implementation Approach
+-----------------------
+One line per file: SHA-256, CRC-32, size, modification time and path. The CRC-32 is there because it is what a 7z archive lists: an
+archive can so be compared with the log without unpacking it. The quick comparison reads the content of a file only when its size
+or time differs, so it is fast even for a large game; it does not see a change that keeps both, which is why the full one
+exists. Paths are compared without regard to letter case, as Windows does. Links are recorded by name and never followed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import zlib
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..core import write_bytes_atomic
+from ..model.manifest import Manifest
+from ..model.state import PackageFiles, plain_path
+from ..services.safepath import is_reparse_point
+from .fingerprint import LINK_MARK, aggregate_digest, diff_app
+from .receipts import read_receipt
+
+# The name of the log inside a version folder.
+LOG_NAME = "App.files"
+# The first line of a log.
+_HEADER = "gupkg-files 1"
+# The end of a version name whose program updates itself inside App, as the official recipes write it.
+_SELF_UPDATING_SUFFIX = "-autoupdate"
+# Packages that change their own App and do not say so in their version name: they have a package manager inside them.
+_SELF_UPDATING = frozenset({"msys2", "latex-toolkit"})
+# The bytes read at once.
+_CHUNK = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    """What the log knows about one file.
+
+    Attributes
+    ----------
+    sha256 : str
+        The SHA-256 of the content, or ``LINK_MARK`` for a link.
+    crc32 : int
+        The CRC-32 of the content.
+    size : int
+        The size in bytes.
+    mtime_ns : int
+        The modification time in nanoseconds.
+    """
+
+    sha256: str
+    crc32: int
+    size: int
+    mtime_ns: int
+
+
+@dataclass(frozen=True)
+class Difference:
+    """How an ``App`` differs from its log; it is true when there is any difference.
+
+    Attributes
+    ----------
+    modified : tuple of str
+        Files with another content.
+    missing : tuple of str
+        Files that are gone.
+    extra : tuple of str
+        Files that the log does not have.
+    """
+
+    modified: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+    extra: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        """Return whether there is any difference."""
+        return bool(self.modified or self.missing or self.extra)
+
+    def __str__(self) -> str:
+        """Return the difference in words, with at most ten names of each kind."""
+        parts = []
+        for names, word in ((self.modified, "changed"), (self.missing, "deleted"), (self.extra, "added")):
+            if names:
+                parts.append(f"{word}: {', '.join(names[:10])}{f' and {len(names) - 10} more' if len(names) > 10 else ''}")
+        return "; ".join(parts)
+
+
+class FileLogError(ValueError):
+    """Report a file log that cannot be used."""
+
+
+def skipped_paths(manifest: Manifest | None, kept: PackageFiles) -> tuple[str, ...]:
+    """Return the paths below ``App`` that are no part of the program: persisted data and the markers gupkg creates.
+
+    Parameters
+    ----------
+    manifest : Manifest or None
+        The definition of the version.
+    kept : PackageFiles
+        The files of the package, which may name more persisted paths.
+
+    Returns
+    -------
+    tuple of str
+        Relative paths of files and folders.
+    """
+    markers = manifest.portable.markers if manifest is not None and manifest.portable is not None else ()
+    return (*kept.persisted(manifest), *(plain_path(marker.path) for marker in markers))
+
+
+def is_self_updating(package: str, version: str) -> bool:
+    """Return whether the program replaces its own files, so that no comparison with a log means anything.
+
+    Parameters
+    ----------
+    package, version : str
+        The names of the package and the version.
+
+    Returns
+    -------
+    bool
+        ``True`` for a version whose name ends in ``-autoupdate`` and for the packages with a package manager inside.
+
+    Examples
+    --------
+    >>> is_self_updating("firefox", "145.0-autoupdate"), is_self_updating("gimp", "3.2")
+    (True, False)
+    """
+    return is_disposable(version) or package.casefold() in _SELF_UPDATING
+
+
+def is_disposable(version: str) -> bool:
+    """Return whether the ``App`` of a self-updating version holds nothing of the user's: a browser, not a system like msys2.
+
+    Parameters
+    ----------
+    version : str
+        The name of the version.
+
+    Returns
+    -------
+    bool
+        ``True`` for a version whose name ends in ``-autoupdate``.
+    """
+    return version.casefold().endswith(_SELF_UPDATING_SUFFIX)
+
+
+def scan_app(app: Path, skip: Sequence[str] = ()) -> dict[str, FileRecord]:
+    """Read every file of *app* and return its record by relative path.
+
+    Parameters
+    ----------
+    app : Path
+        The ``App`` folder.
+    skip : sequence of str
+        Paths that are left out, with everything below them.
+
+    Returns
+    -------
+    dict of str to FileRecord
+        The records, sorted by path.
+
+    Raises
+    ------
+    OSError
+        If a folder cannot be listed or a file cannot be read.
+    """
+    found = {relative: _read(path, is_link) for relative, path, is_link in _walk(app, skip)}
+    return dict(sorted(found.items(), key=lambda item: item[0].casefold()))
+
+
+def compare_app(app: Path, log: Mapping[str, FileRecord], skip: Sequence[str] = (), *, full: bool = False) -> Difference:
+    """Compare the files of *app* with *log*.
+
+    Parameters
+    ----------
+    app : Path
+        The ``App`` folder.
+    log : mapping of str to FileRecord
+        The log.
+    skip : sequence of str
+        Paths that are left out on both sides, with everything below them.
+    full : bool
+        Read every file; otherwise only those whose size or time differs.
+
+    Returns
+    -------
+    Difference
+        Empty when the files are those of the log.
+
+    Raises
+    ------
+    OSError
+        If a folder cannot be listed or a file cannot be read.
+    """
+    is_skipped = _skipper(skip)
+    expected = {path.casefold(): (path, record) for path, record in log.items() if not is_skipped(path)}
+    modified, extra = [], []
+    for relative, path, is_link in _walk(app, skip):
+        known = expected.pop(relative.casefold(), None)
+        if known is None:
+            extra.append(relative)
+            continue
+
+        # A file with the size and time of the log is taken as unchanged by the quick comparison.
+        record = known[1]
+        if not full and not is_link and record.sha256 != LINK_MARK:
+            status = os.stat(path)
+            if (status.st_size, status.st_mtime_ns) == (record.size, record.mtime_ns):
+                continue
+        if _read(path, is_link).sha256 != record.sha256:
+            modified.append(relative)
+    missing = [path for path, _ in expected.values()]
+    return Difference(*(tuple(sorted(names, key=str.casefold)) for names in (modified, missing, extra)))
+
+
+def write_log(version_dir: Path, files: Mapping[str, FileRecord]) -> None:
+    """Write ``App.files`` of a version.
+
+    Parameters
+    ----------
+    version_dir : Path
+        The version folder.
+    files : mapping of str to FileRecord
+        What ``scan_app`` returned.
+
+    Raises
+    ------
+    FileLogError
+        If the version folder or the log is a link.
+    """
+    path = version_dir / LOG_NAME
+    if is_reparse_point(version_dir) or is_reparse_point(path):
+        raise FileLogError(f"{path} is a link; refusing to write through it")
+    lines = [_HEADER, *(f"{item.sha256} {item.crc32:08x} {item.size} {item.mtime_ns} {name}" for name, item in files.items())]
+    # Windows allows names that are no valid Unicode text; they must survive the round trip.
+    write_bytes_atomic(path, ("\n".join(lines) + "\n").encode("utf-8", "surrogatepass"))
+
+
+def read_log(version_dir: Path) -> dict[str, FileRecord] | None:
+    """Return the log of a version, or ``None`` when it has none.
+
+    Parameters
+    ----------
+    version_dir : Path
+        The version folder.
+
+    Returns
+    -------
+    dict of str to FileRecord or None
+        The records by relative path.
+
+    Raises
+    ------
+    FileLogError
+        If the log is a link or damaged.
+    """
+    path = version_dir / LOG_NAME
+    if is_reparse_point(path):
+        raise FileLogError(f"{path} is a link and is not followed")
+    if not path.is_file():
+        return None
+    try:
+        # Only a line feed ends a line: a file name may hold the other characters that ``splitlines`` splits at.
+        header, *lines, last = path.read_bytes().decode("utf-8", "surrogatepass").split("\n")
+        if header != _HEADER or last:
+            raise ValueError("it is cut off or has an unknown format")
+        found = {}
+        for line in lines:
+            sha256, crc32, size, mtime, name = line.split(" ", 4)
+            found[name] = FileRecord(sha256, int(crc32, 16), int(size), int(mtime))
+    except (OSError, ValueError) as error:
+        raise FileLogError(f"{path} cannot be read: {error}") from error
+    return found
+
+
+def settled_log(package_path: Path, version: str, skip: Sequence[str]) -> tuple[dict[str, FileRecord] | None, str]:
+    """Return the log of a version, made from the receipt of an older gupkg when there is none yet.
+
+    Older versions recorded hashes in ``App.info``. When ``App`` still agrees with them the log is written, and used from then on.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+    version : str
+        The version.
+    skip : sequence of str
+        The paths that are no part of the program.
+
+    Returns
+    -------
+    tuple
+        The log and an empty text; or ``None`` and the reason.
+
+    Raises
+    ------
+    OSError
+        If ``App`` cannot be read or the log cannot be written.
+    """
+    version_dir, app = package_path / version, package_path / version / "App"
+    try:
+        log = read_log(version_dir)
+    except FileLogError as error:
+        return None, str(error)
+    if log is not None:
+        return log, ""
+
+    # Compare once with the receipt: by its list, or by its one digest, which cannot leave anything out.
+    recorded = (read_receipt(package_path, version).data or {}).get("app")
+    listed = recorded.get("files") if isinstance(recorded, dict) else None
+    if not app.is_dir() or not isinstance(recorded, dict) or not (isinstance(listed, dict) or recorded.get("fingerprint")):
+        return None, NO_LOG
+    if isinstance(listed, dict):
+        changed = Difference(*map(tuple, diff_app(app, {str(key): str(value) for key, value in listed.items()}, skip)))
+        if changed:
+            return None, f"its files differ from the installed ones ({changed})"
+        files = scan_app(app, skip)
+    else:
+        everything = scan_app(app)
+        if aggregate_digest({name: item.sha256 for name, item in everything.items()}) != str(recorded["fingerprint"]).lower():
+            # Persisted data changes the digest by right, so nothing follows from a difference then.
+            return None, NO_LOG if skip else "its files differ from the installed ones (an older gupkg did not record which)"
+        is_skipped = _skipper(skip)
+        files = {name: item for name, item in everything.items() if not is_skipped(name)}
+    write_log(version_dir, files)
+    return files, ""
+
+
+# Why nothing can be said about the files of a version that no gupkg recorded.
+NO_LOG = "it has no file log, so gupkg cannot tell whether its files are the installed ones"
+
+
+# --- supporting helpers ---
+
+
+def _read(path: Path, is_link: bool) -> FileRecord:
+    """Return the record of one file; both checksums come from one reading."""
+    if is_link:
+        return FileRecord(LINK_MARK, 0, 0, 0)
+    digest, crc, size = hashlib.sha256(), 0, 0
+    with open(path, "rb") as handle:
+        while chunk := handle.read(_CHUNK):
+            digest.update(chunk)
+            crc, size = zlib.crc32(chunk, crc), size + len(chunk)
+        mtime = os.fstat(handle.fileno()).st_mtime_ns
+    return FileRecord(digest.hexdigest(), crc, size, mtime)
+
+
+def _skipper(skip: Sequence[str]) -> Callable[[str], bool]:
+    """Return a function that tells whether a relative path is one of *skip* or lies below one."""
+    prefixes = tuple(item.replace("\\", "/").strip("/").casefold() for item in skip if item.strip())
+    return lambda path: any(path.casefold() == item or path.casefold().startswith(item + "/") for item in prefixes)
+
+
+def _walk(app: Path, skip: Sequence[str]) -> Iterator[tuple[str, Path, bool]]:
+    """Yield ``(relative path with /, path, is a link)`` of every file and link below *app* that *skip* does not name."""
+    is_skipped = _skipper(skip)
+    stack = [Path(app)]
+    while stack:
+        for entry in list(os.scandir(stack.pop())):
+            path = Path(entry.path)
+            relative = path.relative_to(app).as_posix()
+            if is_skipped(relative):
+                continue
+            is_link = is_reparse_point(path)
+            if not is_link and entry.is_dir(follow_symlinks=False):
+                stack.append(path)
+            else:
+                yield relative, path, is_link

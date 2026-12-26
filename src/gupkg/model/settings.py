@@ -149,6 +149,17 @@ def relative_folder(value: Any) -> str:
     return value
 
 
+def _folders(value: Any) -> list[str]:
+    """Accept a list of folder paths, or one path as text (empty for none); return the list."""
+    folders = ([value] if value else []) if isinstance(value, str) else value
+    if not isinstance(folders, list) or any(not isinstance(item, str) or not item.strip() for item in folders):
+        raise ValueError("must be a folder path or a list of folder paths")
+    # `D:games` means the current folder of drive D:, which changes from run to run.
+    if any(re.match(r"[A-Za-z]:(?![\\/])", item) for item in folders):
+        raise ValueError("must not hold a drive without a folder: write D:\\ and the folder")
+    return folders
+
+
 def _count(value: Any) -> int:
     """Accept a whole number of one or more."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -169,6 +180,7 @@ _SCHEMA: dict[str, Any] = {
     "hooks": {"allow_vendor_installers": _boolean},
     "install": {"record_manifest": _boolean},
     "adopt": {"shortcut_prefix": relative_folder},
+    "store": {"paths": _folders},
 }
 # The top-level keys a settings file may hold.
 _TOP_LEVEL = ("schema", "registry", *_SCHEMA)
@@ -192,9 +204,13 @@ _DOCS: dict[str, str] = {
         "Folder put before the shortcut names that `gupkg pkg adopt` writes, relative to the Start Menu folder above\n"
         "(never a full path). Empty means none. `gupkg pkg adopt --prefix FOLDER` overrides it for one call."
     ),
+    "store.paths": (
+        "Folders that keep packed versions (`gupkg pkg pack`), searched in this order by `gupkg install` and `gupkg update`,\n"
+        "e.g. ['D:\\GameStore', '%USERPROFILE%\\Archive']. A path that is not absolute starts at the root. Empty: no store."
+    ),
     "install.record_manifest": (
-        "Record a fingerprint of every file of App after an install, so `gupkg verify` can notice changes. Turn it off for\n"
-        "very large programs such as games; a package can also say `record_manifest = false` in its pkg.toml."
+        "No effect any more: every install lists the files of App in App.files, so `gupkg verify` can notice changes.\n"
+        "It is still accepted, for settings files that an older gupkg reads too."
     ),
     "checksum.missing": (
         "What to do with a download whose version has no known SHA-256: \"install\" it and record it as unverified,\n"
@@ -549,6 +565,7 @@ def default_layer(mode: str) -> Layer:
             "hooks": {"allow_vendor_installers": True},
             "install": {"record_manifest": True},
             "adopt": {"shortcut_prefix": ""},
+            "store": {"paths": []},
         },
         origin="built-in",
     )

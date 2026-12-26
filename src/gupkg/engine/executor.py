@@ -29,11 +29,13 @@ import shutil
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from ..catalog.catalog import TrackerSync
 from ..catalog.local import DATA_DIR_NAME, canonical_path, is_inside, is_reparse_point, tree_hash
+from ..catalog.packagefiles import write_hold
 from ..catalog.record import write_install_record
 from ..distcopy import COPIED, DIVERGED, CopyResult, DistributionRefused, copy_distribution
 from ..model.checksum import ORIGIN_NOT_VERIFIED, REGISTRY_FINGERPRINT, ChecksumMismatch, ChecksumRecord
@@ -42,18 +44,20 @@ from ..model.scope import Scope
 from ..model.plan import OVERWRITE_SHORTCUTS, InstallPlan, PackageResult, Request
 from ..model.settings import Settings
 from ..model.state import Effect, InstallRecord, Link, PackageView
-from ..model.version import MANIFEST_NAME
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, compare_versions
 from ..report.events import Step, Warning, emit, phase, release_package_log
 from ..services.safepath import remove_tree
-from .appbuild import Populated, app_section, populate_version, registry_known_hash
+from .appbuild import Populated, populate_version, registry_known_hash
 from .context import Engine, require_work_folder
 from .effects import LOCATION_FILE, EffectError, apply_effect, changes_environment, effect_context, find_unowned, remove_effect
 from ..launchers import VERSION_LAUNCHERS
 from ..services.fingerprint import FingerprintError, differing_files, file_digests, verify_directory
-from .fingerprint import app_files
+from .filelog import NO_LOG, scan_app, settled_log, skipped_paths, write_log
+from .packed import drop_app, settle_copies, unpack_app
 from .planner import Chosen, CleanupPlan, UnownedFile, check_unowned, name_key, provided_names
 from .portable import hand_back, hand_over, scratch_name
 from .receipts import read_receipt, update_receipt
+from .stateio import read_track_state
 
 
 class FingerprintMismatch(ChecksumMismatch):
@@ -161,6 +165,7 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
     with phase("Resolve"):
         for step in plan.phases[0].steps:
             emit(Step(step.text, step.kind))
+        created = not os.path.lexists(version_dir)
         origin = _copy_in(engine, run)
         if run.tracker is not None and run.tracker.action in ("copy", "refresh"):
             sync_registry_tracker(engine, run.view, package_path, run.tracker)
@@ -170,7 +175,25 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
     # Fetch, Verify, Unpack, Prepare: populate App unless it is already there.
     populated: Populated | None = None
     populate = plan.populate
-    if populate is not None and populate.needed:
+    connect = partial(_hand_over_data, engine, run) if _rebuilds_active_data(run) else None
+    unpacks = populate is not None and populate.needed and populate.kind == "packed"
+    if unpacks:
+        # The archive beside pkg.toml has the files: nothing is fetched and nothing of the vendor runs.
+        for name in ("Fetch", "Verify"):
+            emit_skipped(name)
+        # The archive of a folder outside the root is unpacked from there: a copy of it would take the space twice.
+        state = run.chosen.state
+        try:
+            populated = unpack_app(
+                engine, package_path, plan.package, replace(state, path=version_dir), run.view.kept, connect, archive=state.path / ARCHIVE_NAME,
+            )
+        except BaseException:
+            # A definition that this run copied in is of no use without its files.
+            if created:
+                remove_tree(version_dir)
+                prune_empty_package(package_path)
+            raise
+    elif populate is not None and populate.needed:
         # Build the App now; any failure here leaves nothing outside the version directory and the work folder. The
         # registry's pin of this version is a known hash of it, and a file the vendor has replaced since says what to run.
         installed = run.view.installed is not None
@@ -180,11 +203,15 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
             f"This version can no longer be downloaded; run `gupkg update {plan.package} --download-only` to get the vendor's "
             f"current version, then `gupkg install {plan.package}`."
         )
+        # A version folder that was named by its path in a store brings that store along, configured or not.
+        given = run.distribution or (plan.copy_in.source if plan.copy_in is not None and plan.copy_in.origin == "distribution" else None)
+        sources = replace(context, stores=(given.parent.parent, *context.stores)) if given is not None else context
         populated = populate_version(
-            engine, context, package_path, version_dir, manifest, name=plan.package, version=version,
-            skip=run.request.skip, record_manifest=_records_manifest(manifest, run.settings), replace=run.request.refresh,
+            engine, sources, package_path, version_dir, manifest, name=plan.package, version=version,
+            skip=run.request.skip, persist=_persisted(run), replace=run.request.refresh,
             allow_installer=bool(run.settings["hooks.allow_vendor_installers"]),
             known=registry_known_hash(run.view, version), stale_hint=stale,
+            connect=connect,
         )
     else:
         # The App is already in place, so the four population phases are reported as skipped.
@@ -216,6 +243,11 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
         if failures:
             finishing.fail()
 
+    # The archive of the active version is not needed any more. It stays when something failed: then it is the way back.
+    details: dict[str, Any] = {}
+    if unpacks and run.chosen.state.path == version_dir and not failures and not run.request.download_only:
+        details["note"] = _drop_archive(engine, run)
+
     # Collect every warning of the run, then build the result: a failed one names the effects that were not applied.
     # An unverified download is named in the result too (the console already showed it), so a script sees it.
     unverified = populated.checksum.note if populated is not None and populated.checksum is not None else None
@@ -232,7 +264,7 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
     return PackageResult(
         plan.package, plan.operation, True, _status(plan), version, plan.previous, context.mode, 0, None,
         str(receipt), engine.log_path(package_path), tuple(warnings),
-        {"origin": origin.kind, "populated": populated is not None, **({"label": origin.record.decision} if origin.record else {})},
+        {**details, "origin": origin.kind, "populated": populated is not None, **({"label": origin.record.decision} if origin.record else {})},
     )
 
 
@@ -307,9 +339,17 @@ def _status(plan: InstallPlan) -> str:
     return "installed"
 
 
-def _records_manifest(manifest: Any, settings: Settings) -> bool:
-    """Return whether this install records the SHA-256 of every ``App`` file (package opt-out and global setting)."""
-    return bool(manifest.record_manifest and settings["install.record_manifest"])
+def _drop_archive(engine: Engine, run: ExecutionInput) -> str:
+    """Delete the root's ``App.7z`` that was just unpacked and return what a person should know; a failure is only a warning."""
+    try:
+        settled = settle_copies(
+            engine, run.plan.package_path, run.plan.package, run.chosen.state, run.view.kept, needs_app=True, just_unpacked=True,
+        )
+    except OSError as error:
+        run.warnings.append(f"{ARCHIVE_NAME} of {run.plan.version} could not be deleted ({error}); `gupkg cleanup {run.plan.package}` does it later")
+        emit(Warning(run.warnings[-1]))
+        return "unpacked; the packed copy is still there"
+    return "unpacked; the packed copy is gone" if settled.removed else settled.why
 
 
 def _describe(effects: Sequence[Effect]) -> list[str]:
@@ -340,7 +380,7 @@ def _copy_in(engine: Engine, run: ExecutionInput) -> _Origin:
     # A distribution folder is copied (or was copied already by an elevated caller); a divergent existing copy is refused.
     if run.precopied is not None or copy.origin == "distribution":
         source = run.distribution if run.precopied is not None else copy.source
-        outcome = run.precopied or copy_distribution(source, context.root, required=context)
+        outcome = run.precopied or copy_distribution(source, context.root, required=context, leave_archive=True)
         if outcome.status == DIVERGED:
             raise DistributionRefused(
                 f"{outcome.destination} exists and differs from {source}; it was left alone. Install the local copy "
@@ -355,6 +395,16 @@ def _copy_in(engine: Engine, run: ExecutionInput) -> _Origin:
         _require_same_manifest(run, version_dir, created=created)
         _verify_distribution(run, version_dir, origin, created=created)
         return origin
+
+    # A packed version is copied like a registry's; no registry publishes it, so nothing vouches for its definition.
+    if copy.origin == "store":
+        created = not os.path.lexists(version_dir)
+        copy_registry_version(engine, run.context, plan.package_path, copy.source, plan.version or "")
+        emit(Step(f"Copied {plan.version} from the store {copy.source.parent.parent}", "add"))
+        _require_same_manifest(run, version_dir, created=created)
+        if created and not (context.root / DATA_DIR_NAME / LOCATION_FILE).is_file():
+            carry_forward(run.view, version_dir)
+        return _Origin("store", str(copy.source), None, ChecksumRecord(ORIGIN_NOT_VERIFIED))
 
     # A registry version is copied by the staged, never-overwriting copy and verified the same way.
     if copy.origin == "registry":
@@ -469,7 +519,7 @@ def _differs_only_by_launchers(version_dir: Path, registry_copy: Path | None) ->
 
 
 def copy_registry_version(engine: Engine, context: Scope, package_path: Path, source: Path, version: str) -> Path:
-    """Copy one pinned version of a registry into ``<package>\\<version>``, never overwriting.
+    """Copy one version folder of a registry or a store into ``<package>\\<version>``, never overwriting.
 
     Parameters
     ----------
@@ -480,7 +530,7 @@ def copy_registry_version(engine: Engine, context: Scope, package_path: Path, so
     package_path : Path
         The package root.
     source : Path
-        The registry's version folder.
+        The version folder of the registry or the store.
     version : str
         The version directory name to create.
 
@@ -689,10 +739,9 @@ def _activate(engine: Engine, run: ExecutionInput, version_dir: Path) -> bool:
         emit_skipped("Activate")
         return False
     with phase("Activate"):
-        # A portable package's persisted state is handed over before ``current`` moves.
+        # Persisted state is handed over before ``current`` moves, also when only the version that is left persists any.
         system, package_path = engine.system, plan.package_path
-        if run.chosen.manifest.portable is not None:
-            _hand_over_data(engine, run, version_dir)
+        _hand_over_data(engine, run, version_dir / "App")
 
         # Switch the junction; if that fails after the old one was removed, put the previous version back.
         emit(Step(f"current -> {plan.version}", "add"))
@@ -708,31 +757,89 @@ def _activate(engine: Engine, run: ExecutionInput, version_dir: Path) -> bool:
                 except (OSError, RuntimeError):
                     pass
             raise OSError(f"current could not be switched to {plan.version}: {error}") from error
+    _note_going_back(run)
     return True
 
 
-def _hand_over_data(engine: Engine, run: ExecutionInput, version_dir: Path) -> None:
-    """Save the outgoing version's persisted state into ``data`` and link it into the incoming ``App`` (design 6.3)."""
-    plan = run.plan
-    data = plan.package_path / "data"
+def _note_going_back(run: ExecutionInput) -> None:
+    """Remember the version that was left for an older one, so that ``update`` waits for something newer; forget it once it is passed.
 
-    # The shared ``data`` folder must be a real folder, never a link that would redirect the state elsewhere.
-    if is_reparse_point(data):
-        raise DistributionRefused(f"{data} is a link; refusing to keep portable state through it")
+    An older number that the vendor itself offers as its newest is no step back: the vendor numbers anew. Then the versions here with a
+    higher number are the old ones.
+    """
+    plan, kept = run.plan, run.view.kept
+    left, superseded = kept.left, kept.superseded
+    if plan.version.casefold() in map(str.casefold, superseded):
+        superseded = ()
+    if plan.previous is not None and compare_versions(plan.version, plan.previous) < 0:
+        offered = (read_track_state(plan.package_path) or {}).get("found")
+        if isinstance(offered, str) and offered.casefold() == plan.version.casefold():
+            higher = [item.name for item in run.view.local.versions if compare_versions(item.name, plan.version) > 0]
+            left, superseded = None, tuple(dict.fromkeys((*superseded, *higher)))
+        elif left is None or compare_versions(plan.previous, left) > 0:
+            left = plan.previous
+    if left is not None and compare_versions(plan.version, left) >= 0:
+        left = None
 
-    # Save the outgoing version's persisted items into ``data``.
-    previous = run.view.local.version(plan.previous) if run.view.local and plan.previous else None
-    if previous is not None and previous.manifest is not None and previous.manifest.portable and previous.populated:
-        saved = hand_back(engine.system, previous.path / "App", data, previous.manifest.portable.persist)
-        for item in saved:
-            emit(Step(f"saved {item} to data\\", "info"))
+    # The switch itself is done: a failure here only means that ``update`` will offer the newer version again.
+    after = replace(kept, left=left, back_to=plan.version if left is not None else None, superseded=superseded)
+    if kept.hold_problem is None and after != kept:
+        try:
+            write_hold(plan.package_path, after)
+        except (OSError, ValueError) as error:
+            run.warnings.append(f"it could not be noted that you went back from {plan.previous}, so `gupkg update` will offer it again: {error}")
+            emit(Warning(run.warnings[-1]))
+            return
+        if left is not None:
+            emit(Step(f"`gupkg update` waits for a version newer than {left}", "info"))
+
+
+def _persisted(run: ExecutionInput) -> tuple[str, ...]:
+    """Return the paths below ``App`` that hold data in the version of this run."""
+    return run.view.kept.persisted(run.chosen.manifest)
+
+
+def _rebuilds_active_data(run: ExecutionInput) -> bool:
+    """Tell whether the run makes the ``App`` of the active version again and it persists data; ``_activate`` does nothing then."""
+    skipped = next(item for item in run.plan.phases if item.name == "Activate").skipped
+    return bool(skipped) and run.plan.previous == run.plan.version and bool(_persisted(run))
+
+
+def _hand_over_data(engine: Engine, run: ExecutionInput, incoming: Path) -> None:
+    """Save the outgoing version's persisted state into ``data`` and link it into the *incoming* ``App`` (design 6.3).
+
+    When the active version is rebuilt, the outgoing and the incoming ``App`` are the old and the new one of that version.
+    """
+    _save_data(engine, run)
 
     # Link the saved items into the incoming App.
-    wanted = run.chosen.manifest.portable.persist if run.chosen.manifest.portable else ()
+    data = run.plan.package_path / "data"
+    wanted = _persisted(run)
     if wanted:
+        if is_reparse_point(data):
+            raise DistributionRefused(f"{data} is a link; refusing to keep portable state through it")
         data.mkdir(parents=True, exist_ok=True)
-        for item in hand_over(engine.system, version_dir / "App", data, wanted):
+        for item in hand_over(engine.system, incoming, data, wanted, run.view.kept.persist):
             emit(Step(f"persisted {item} (data\\)", "info"))
+
+
+def _save_data(engine: Engine, run: ExecutionInput) -> None:
+    """Copy what the active version persists from its ``App`` into ``data``: a persisted file is a copy there, not a link."""
+    # Only a populated version that persists something has state to save.
+    plan, view = run.plan, run.view
+    previous = view.local.version(plan.previous) if view.local and plan.previous else None
+    if previous is None or previous.manifest is None or not previous.populated:
+        return
+    persist = view.kept.persisted(previous.manifest)
+    if not persist:
+        return
+
+    # The shared ``data`` folder must be a real folder, never a link that would redirect the state elsewhere.
+    data = plan.package_path / "data"
+    if is_reparse_point(data):
+        raise DistributionRefused(f"{data} is a link; refusing to keep portable state through it")
+    for item in hand_back(engine.system, previous.path / "App", data, persist):
+        emit(Step(f"saved {item} to data\\", "info"))
 
 
 def _integrate(engine: Engine, run: ExecutionInput) -> tuple[list[Effect], list[str], str | None]:
@@ -839,13 +946,14 @@ def _write_receipt(
     plan = run.plan
     sections: dict[str, Any] = dict(populated.sections) if populated is not None else {}
 
-    # An App that was already there (shipped, or prepared by an earlier run) is fingerprinted once: the first
-    # record is never overwritten, so a later repair cannot bless a file that was changed since.
-    app = plan.package_path / (plan.version or "") / "App"
-    if populated is None and app.is_dir() and _records_manifest(run.chosen.manifest, run.settings):
-        existing = read_receipt(plan.package_path, plan.version or "").data or {}
-        if "app" not in existing:
-            sections["app"] = app_section(app_files(app), engine.max_recorded_files)
+    # An App that was already there (shipped, or from an older gupkg) is logged once: a log is never replaced here, so a later
+    # repair cannot bless a file that was changed since.
+    version_dir = plan.package_path / (plan.version or "")
+    if populated is None and (version_dir / "App").is_dir():
+        skip = skipped_paths(run.chosen.manifest, run.view.kept)
+        log, why = settled_log(plan.package_path, plan.version or "", skip)
+        if log is None and why == NO_LOG and "app" not in (read_receipt(plan.package_path, plan.version or "").data or {}):
+            write_log(version_dir, scan_app(version_dir / "App", skip))
 
     # The checksum facts come from the population, else from the verification of the copied version.
     checksum = populated.checksum if populated is not None and populated.checksum is not None else origin.record
@@ -895,6 +1003,8 @@ def execute_uninstall(engine: Engine, run: ExecutionInput) -> PackageResult:
     ------
     OSError
         If ``--purge`` cannot delete the package root; the message says what is already done and how to finish.
+    PortableError
+        If the persisted state cannot be saved into ``data``; nothing was removed.
     """
     plan, context = run.plan, run.context
     package_path = plan.package_path
@@ -903,6 +1013,10 @@ def execute_uninstall(engine: Engine, run: ExecutionInput) -> PackageResult:
     remaining: list[Effect] = []
     failures: list[str] = []
     changed_environment = False
+
+    # Save the settings first: when that fails nothing has been removed yet. A purge deletes them with the rest.
+    if not run.request.purge:
+        _save_data(engine, run)
 
     # Integrate: remove what the install record says was applied.
     if not plan.effects:
@@ -1002,17 +1116,17 @@ def _purge_failure_text(name: str, package_path: Path, error: OSError) -> str:
 # ---------------------------------------------------------------------------
 
 
-def execute_cleanup(engine: Engine, package_path: Path, plan: CleanupPlan, gupkg_found: bool) -> PackageResult:
+def execute_cleanup(engine: Engine, view: PackageView, plan: CleanupPlan, gupkg_found: bool) -> PackageResult:
     """Remove what a ``CleanupPlan`` names: ``App`` folders, receipts, work entries and (with ``--bundled``) bundled copies.
 
     Parameters
     ----------
     engine : Engine
         The machine boundary and run settings.
-    package_path : Path
-        The package root.
+    view : PackageView
+        The package.
     plan : CleanupPlan
-        What to remove.
+        What to remove. What the disk shows only now, such as a changed or running ``App``, still keeps it.
     gupkg_found : bool
         Whether a launcher of this root would find a gupkg through ``gupkg-location`` or ``PATH`` (steps 2 and 3 of the
         launcher order); ``False`` keeps every bundled copy (design 21.8).
@@ -1022,15 +1136,30 @@ def execute_cleanup(engine: Engine, package_path: Path, plan: CleanupPlan, gupkg
     PackageResult
         ``cleaned`` with the lists of what was removed in ``details``.
     """
-    removed: dict[str, list[str]] = {"apps": [], "receipts": [], "work": [], "bundled": []}
+    package_path, local = view.path, view.local
+    removed: dict[str, list[str]] = {"apps": [], "archives": [], "receipts": [], "work": [], "bundled": []}
+    kept, warnings = list(plan.kept_apps), []
 
-    # Remove the App folders the plan names, each only if it lies inside the package root.
-    for version in plan.drop_apps:
-        target = package_path / version / "App"
-        if is_inside(target, package_path):
-            remove_tree(target)
-            removed["apps"].append(version)
-            emit(Step(f"removed the App of {version}", "remove"))
+    # Of a version with both App and App.7z one goes; of the others the plan names the Apps that can be built again.
+    for version, needed in (*plan.settle, *((version, None) for version in plan.drop_apps)):
+        state = local.version(version)
+        try:
+            if needed is None:
+                why = drop_app(engine, package_path, plan.package, state, local.kept)
+                gone = "App" if why is None else None
+                why = why or "from now on this version depends on the vendor still having it"
+            else:
+                settled = settle_copies(engine, package_path, plan.package, state, local.kept, needs_app=needed)
+                gone, why = settled.removed, settled.why
+        except (OSError, ValueError) as error:
+            gone, why = None, str(error)
+        if gone is None:
+            kept.append((version, why))
+            warnings.append(f"{plan.package} {version}: nothing was deleted: {why}")
+            emit(Warning(warnings[-1]))
+        else:
+            removed["apps" if gone == "App" else "archives"].append(version)
+            emit(Step(f"removed the {gone} of {version}: {why}", "remove"))
 
     # Remove the receipts of versions whose App is gone.
     for version in plan.drop_receipts:
@@ -1066,7 +1195,7 @@ def execute_cleanup(engine: Engine, package_path: Path, plan: CleanupPlan, gupkg
 
     # Report what was removed and what was kept.
     return PackageResult(
-        plan.package, "cleanup", True, "cleaned", None, None, None, 0, None, None, engine.log_path(package_path), (),
-        {**removed, "kept": [{"version": version, "why": why} for version, why in plan.kept_apps],
+        plan.package, "cleanup", True, "cleaned", None, None, None, 0, None, None, engine.log_path(package_path), tuple(warnings),
+        {**removed, "kept": [{"version": version, "why": why} for version, why in kept],
          **({"bundled_kept": "no launcher of this root would find another gupkg (gupkg-location or PATH)"} if plan.drop_bundled and not gupkg_found else {})},
     )

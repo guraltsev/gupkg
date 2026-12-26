@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from gupkg.engine.receipts import MAX_RECEIPT_BYTES, read_receipt
 from gupkg.model.checksum import parse_skip_flag
 from gupkg.report.events import PhaseEnd, PhaseStart, Warning, use_reporter
 from gupkg.system.port import Mode
@@ -203,27 +202,6 @@ def test_a_changed_app_file_is_reported_whatever_the_receipt_claims(world_with_t
     result = world_with_tool_installed.one("verify", "tool")
 
     assert not result.ok and "app-modified" in kinds(result)
-
-
-def test_an_app_with_too_many_files_to_list_is_still_checked_by_its_digest(world: World) -> None:
-    """Over the engine's max_recorded_files the receipt keeps the count and the digest only; a change is still reported."""
-    # Arrange: a limit of five recorded files and an app with six.
-    world.engine.max_recorded_files = 5
-    members = {f"lib/file{index:05d}.dat": f"{index}\n" for index in range(6)}
-    world.publish("big", "1.0.0", members=members)
-    assert world.one("install", "big").ok
-    receipt = world.user / "big" / "1.0.0" / "App.info"
-
-    # Assert: the receipt omits the file list, keeps the count and stays small.
-    section = read_receipt(world.user / "big", "1.0.0").data["app"]
-    assert section["files_omitted"] is True and "files" not in section and section["count"] == 6
-    assert receipt.stat().st_size < MAX_RECEIPT_BYTES and world.one("verify", "big").status == "healthy"
-
-    # Change one file and verify again.
-    (world.user / "big" / "1.0.0" / "App" / "lib" / "file00007.dat").write_text("changed", encoding="utf-8")
-    result = world.one("verify", "big")
-
-    assert not result.ok and "app-modified" in kinds(result) and "too many files" in result.details["problems"][0]["message"]
 
 
 def test_an_elevated_verify_does_not_read_the_users_environment(elevated_world: World) -> None:

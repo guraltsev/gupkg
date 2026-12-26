@@ -11,6 +11,7 @@ Usage and API
 ``SevenZip(system, executable)`` is built once per unpack. ``listing(archive, kind)``
 returns a ``Listing`` (archive type, SFX offset and entries) and ``extract(archive, dest,
 kind)`` unpacks. ``kind`` forces a 7-Zip format such as ``"Nsis"`` or ``"tar"``.
+``pack(folder, archive, dictionary_mb)`` writes a new 7z archive and ``test(archive)`` reads one back.
 
 Implementation Approach
 -----------------------
@@ -35,6 +36,10 @@ from ...system.port import ProcessAborted, System
 LIST_TIMEOUT = 300.0
 # Seconds allowed for extracting an archive.
 EXTRACT_TIMEOUT = 3600.0
+# How ``pack`` compresses: 7z, level 9 (Ultra), LZMA2, word size 64, solid, one thread. The dictionary is the caller's choice.
+_PACK_SWITCHES = ("-t7z", "-mx=9", "-m0=lzma2", "-mfb=64", "-ms=on", "-mmt=1")
+# The percentage at the start of a progress line (``-bsp1``).
+_PERCENT = re.compile(r"\s*(\d{1,3})%")
 # One ``Key = Value`` line of 7-Zip's technical listing.
 _FIELD = re.compile(r"^(?P<key>[A-Za-z][A-Za-z ]*?) = ?(?P<value>.*)$")
 # A Unix mode string that marks a symbolic link (``lrwxrwxrwx``).
@@ -61,6 +66,8 @@ class Entry:
         Whether the entry is a link.
     encrypted : bool
         Whether the entry is encrypted.
+    crc32 : int
+        The CRC-32 of the content; 0 for an empty file and when the archive has none.
     """
 
     path: str
@@ -68,6 +75,7 @@ class Entry:
     size: int
     is_link: bool
     encrypted: bool
+    crc32: int = 0
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,10 @@ class SevenZip:
         Return the table of contents of *archive*, parsed as format *kind* when given.
     extract
         Unpack *archive* into the existing, empty folder *destination*.
+    pack
+        Compress everything inside a folder into a new 7z archive.
+    test
+        Read a whole archive back and check it.
     """
 
     def __init__(self, system: System, executable: Path | None = None) -> None:
@@ -146,7 +158,7 @@ class SevenZip:
         return parse_listing(result.stdout)
 
     def extract(self, archive: Path, destination: Path, kind: str | None = None,
-                watch: Callable[[], str | None] | None = None) -> None:
+                watch: Callable[[], str | None] | None = None, timeout: float = EXTRACT_TIMEOUT) -> None:
         """Unpack *archive* into the existing, empty folder *destination*.
 
         7-Zip is killed when *watch* returns text.
@@ -161,6 +173,8 @@ class SevenZip:
             A 7-Zip format name that overrides detection.
         watch : callable, optional
             Polled while 7-Zip runs; returning text stops the extraction with that reason.
+        timeout : float
+            Seconds the extraction may take.
 
         Raises
         ------
@@ -173,11 +187,82 @@ class SevenZip:
             argv.append(f"-t{kind}")
         argv += ["--", str(archive)]
         try:
-            result = self.system.run(argv, on_line=subprocess_lines(argv), timeout=EXTRACT_TIMEOUT, watch=watch)
+            result = self.system.run(argv, on_line=subprocess_lines(argv), timeout=timeout, watch=watch)
         except ProcessAborted as error:
             raise SevenZipError(f"7-Zip was stopped: {error}") from error
         if result.returncode != 0:
             raise SevenZipError(_failure("extract", archive, result.stdout, result.stderr, result.returncode))
+
+    def pack(self, folder: Path, archive: Path, dictionary_mb: int, progress: Callable[[int], None] | None = None,
+             exclude: Sequence[str] = ()) -> None:
+        """Compress everything inside *folder* (not the folder itself) into the new 7z file *archive*.
+
+        The settings are fixed: level 9 (Ultra), LZMA2, word size 64, solid, one thread. There is no time limit: a game may
+        take hours.
+
+        Parameters
+        ----------
+        folder : Path
+            The folder whose contents are packed, hidden files and empty folders included.
+        archive : Path
+            The file to create, as an absolute path outside *folder*.
+        dictionary_mb : int
+            The dictionary size in MiB; 7-Zip lowers it by itself when there is less data.
+        progress : callable, optional
+            Called on this thread about five times a second with the percentage done.
+        exclude : sequence of str
+            Paths below *folder* that are left out, with everything below them.
+
+        Raises
+        ------
+        SevenZipError
+            If 7-Zip exits with any status but zero; a warning (status 1) means that a file was left out.
+        """
+        argv = [str(self.executable), "a", *_PACK_SWITCHES, f"-md={dictionary_mb}m", "-sccUTF-8", "-bsp1"]
+        argv += [*(f"-x!{item.replace('/', chr(92))}" for item in exclude), "--", str(archive), "*"]
+        self._run_with_progress("write", argv, archive, progress, cwd=folder)
+
+    def test(self, archive: Path, progress: Callable[[int], None] | None = None) -> None:
+        """Decompress all of *archive* without writing anything and check it against its checksums.
+
+        Parameters
+        ----------
+        archive : Path
+            The archive to read.
+        progress : callable, optional
+            Called on this thread about five times a second with the percentage done.
+
+        Raises
+        ------
+        SevenZipError
+            If the archive is damaged or 7-Zip fails.
+        """
+        argv = [str(self.executable), "t", "-sccUTF-8", "-bsp1", "--", str(archive)]
+        self._run_with_progress("verify", argv, archive, progress)
+
+    def _run_with_progress(self, action: str, argv: list[str], archive: Path, progress: Callable[[int], None] | None,
+                           cwd: Path | None = None) -> None:
+        """Run 7-Zip with ``-bsp1`` and pass the percentage it prints to *progress*; any status but zero is an error."""
+        percent = 0
+
+        # The lines arrive on reader threads, which must not emit events; the watcher runs on the calling thread.
+        def _hear(line: str) -> None:
+            """Remember the newest percentage."""
+            nonlocal percent
+            found = _PERCENT.match(line)
+            if found:
+                percent = min(int(found.group(1)), 100)
+
+        def _watch() -> None:
+            """Report the newest percentage; never stop 7-Zip."""
+            if progress is not None:
+                progress(percent)
+
+        # 7-Zip names a file it could not read on standard error, so that is what the message quotes when there is any.
+        result = self.system.run(argv, cwd=cwd, on_line=_hear, watch=_watch)
+        if result.returncode != 0:
+            shown = "" if result.stderr.strip() else result.stdout
+            raise SevenZipError(_failure(action, archive, shown, result.stderr, result.returncode))
 
 
 def parse_listing(text: str) -> Listing:
@@ -204,7 +289,7 @@ def parse_listing(text: str) -> Listing:
 
     >>> t = 'Path = a.zip\\nType = zip\\n\\n----------\\nPath = x.txt\\nSize = 5\\n'
     >>> parse_listing(t)
-    Listing(type='zip', offset=0, entries=(Entry(path='x.txt', is_dir=False, size=5, is_link=False, encrypted=False),))
+    Listing(type='zip', offset=0, entries=(Entry(path='x.txt', is_dir=False, size=5, is_link=False, encrypted=False, crc32=0),))
     """
     # Split the output at the dashed line into the archive header and the entry blocks.
     lines = text.splitlines()
@@ -272,7 +357,8 @@ def _entry(fields: dict[str, str]) -> Entry | None:
         is_link = is_link or "L" in letters
     # The size is absent for folders and some links.
     size = int(fields["Size"]) if fields.get("Size", "").isdigit() else 0
-    return Entry(path, is_dir, size, is_link, fields.get("Encrypted") == "+")
+    crc = fields.get("CRC", "")
+    return Entry(path, is_dir, size, is_link, fields.get("Encrypted") == "+", int(crc, 16) if re.fullmatch(r"[0-9A-Fa-f]{1,8}", crc) else 0)
 
 
 def _failure(action: str, archive: Path, stdout: str, stderr: str, status: int) -> str:

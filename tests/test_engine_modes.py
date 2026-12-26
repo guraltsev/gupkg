@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from gupkg.model.scope import PORTABLE_REFUSAL, SYSTEM_ONLY_REFUSAL, USER_ONLY_REFUSAL
+from gupkg.services.safepath import remove_tree
 from gupkg.system.port import Mode
 from tests.support.engine import World, pkg_text
 
@@ -257,3 +258,55 @@ def test_a_portable_package_integrates_like_any_user_package(world: World) -> No
     assert result.ok and result.mode == "user", result.error
     shim_folder = world.fake.scope_folders(Mode.USER).bin_dir
     assert (shim_folder / "tool.exe").is_file() and str(shim_folder) in world.fake.get_path(Mode.USER)
+
+
+@pytest.mark.parametrize("damage", [pytest.param(False, id="refresh"), pytest.param(True, id="missing-app")])
+def test_a_rebuild_of_the_active_app_keeps_the_saved_state(world: World, damage: bool) -> None:
+    """``install --refresh`` and the rebuild of a missing ``App`` do not move ``current``, but the new ``App`` needs the state all the same."""
+    # Arrange: the active version holds settings that only its App has so far, and state in the linked folder.
+    publish(world, "1.0.0")
+    assert world.one("install", "tool").ok
+    package = world.user / "tool"
+    app = package / "1.0.0" / "App"
+    (app / "Data" / "state.txt").write_text("user state\n", encoding="utf-8")
+    expected = "user settings\n"
+    if damage:
+        # Only what was saved in data can come back when the App itself is gone.
+        (package / "data" / "settings.ini").write_text(expected, encoding="utf-8")
+        remove_tree(app)
+    else:
+        (app / "settings.ini").write_text(expected, encoding="utf-8")
+        (app / "app.exe").write_text("damaged", encoding="utf-8")
+
+    result = world.one("install", "tool", refresh=not damage)
+
+    # The program is the vendor's again; settings and state are the user's, in App and in data.
+    assert result.ok, result.error
+    assert (app / "app.exe").read_text(encoding="utf-8") == "app"
+    for folder in (app, package / "data"):
+        assert (folder / "settings.ini").read_text(encoding="utf-8") == expected
+        assert (folder / "Data" / "state.txt").read_text(encoding="utf-8") == "user state\n"
+    assert link_target(app / "Data") == link_target(package / "data" / "Data")
+
+
+@pytest.mark.parametrize("way", [pytest.param("update", id="update-to-a-version-without-the-table"), pytest.param("uninstall", id="uninstall")])
+def test_settings_are_saved_however_a_version_is_left(world: World, way: str) -> None:
+    """A persisted file is a copy in ``App``: what the program wrote there goes to ``data`` whenever the version stops being the active one."""
+    # Arrange: the active version's App holds settings that data does not have yet.
+    publish(world, "1.0.0")
+    assert world.one("install", "tool").ok
+    package = world.user / "tool"
+    (package / "1.0.0" / "App" / "settings.ini").write_text("user settings\n", encoding="utf-8")
+
+    # Act: leave the version, by an update to one that persists nothing or by an uninstall.
+    if way == "update":
+        world.publish("tool", "2.0.0", mode="user", members=MEMBERS)
+        assert world.one("update", "tool").ok
+    else:
+        assert world.one("uninstall", "tool").ok
+
+    # Assert: the settings are saved, and coming back brings them along.
+    assert (package / "data" / "settings.ini").read_text(encoding="utf-8") == "user settings\n"
+    back = world.one("switch", "tool", version="1.0.0") if way == "update" else world.one("install", "tool")
+    assert back.ok, back.error
+    assert (package / "1.0.0" / "App" / "settings.ini").read_text(encoding="utf-8") == "user settings\n"

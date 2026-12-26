@@ -24,6 +24,7 @@ import pytest
 
 from gupkg.catalog.record import read_install_record
 from gupkg.engine import lifecycle
+from gupkg.engine.filelog import read_log
 from gupkg.engine.receipts import read_receipt
 from gupkg.model.plan import INSTALL_PHASES, Request
 from gupkg.report.documents import read_plan, read_results
@@ -107,7 +108,8 @@ def test_install_creates_the_whole_machine_state(world: World) -> None:
     assert record.mode == "user" and sorted(effect.kind for effect in record.effects) == ["env", "path", "path", "shim", "shortcut"]
     receipt = read_receipt(package, "1.0.0").data
     assert receipt["checksum"]["decision"] == "verified" and "run" not in receipt and receipt["built"]["gupkg"]
-    assert receipt["app"]["count"] == 1 and receipt["app"]["files"] == {"app.exe": hashlib.sha256(b"tool 1.0.0\n").hexdigest()}
+    log = read_log(package / "1.0.0")
+    assert {name: item.sha256 for name, item in log.items()} == {"app.exe": hashlib.sha256(b"tool 1.0.0\n").hexdigest()}
 
 
 def test_install_again_is_a_repair_that_downloads_nothing(world: World) -> None:

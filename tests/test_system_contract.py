@@ -296,6 +296,11 @@ def test_elevation_is_reported_as_a_bool(machine: System) -> None:
     assert isinstance(machine.is_elevated(), bool)
 
 
+def test_the_physical_memory_is_reported_in_bytes(machine: System) -> None:
+    """``physical_memory`` answers with a plausible size: from 1 GiB to 64 TiB."""
+    assert 2**30 <= machine.physical_memory() <= 2**46
+
+
 def test_a_scratch_directory_is_private_empty_and_deleted_on_exit(machine: System) -> None:
     """`scratch_directory` yields an empty existing folder, two calls give two folders, and the folder and its content are gone afterwards."""
     with machine.scratch_directory("gupkg-contract-") as first, machine.scratch_directory("gupkg-contract-") as second:

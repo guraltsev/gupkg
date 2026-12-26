@@ -41,7 +41,7 @@ from pathlib import Path
 
 from ...system.port import System
 from ..safepath import UnsafePath, check_member_set, confine, is_reparse_point, safe_file_name
-from .sevenzip import Listing, SevenZip, SevenZipError
+from .sevenzip import EXTRACT_TIMEOUT, Listing, SevenZip, SevenZipError
 
 # Size of the blocks used when copying and decompressing.
 _COPY_BLOCK = 1024 * 1024
@@ -73,6 +73,8 @@ class Limits:
         Most uncompressed bytes in total, nested archives included.
     max_file_bytes : int
         Most uncompressed bytes in one file.
+    extract_seconds : float
+        Seconds one 7-Zip extraction may take.
 
     Examples
     --------
@@ -88,6 +90,12 @@ class Limits:
     max_entries: int = 200_000
     max_total_bytes: int = 8 * 1024**3
     max_file_bytes: int = 4 * 1024**3
+    extract_seconds: float = EXTRACT_TIMEOUT
+
+
+# The limits of a local archive named by a ``file:`` address with a pinned SHA-256 (a packed game). The hash names one exact
+# file that its owner chose, so these only stop accidents; the free space of the disk is the real bound.
+LOCAL_ARCHIVE_LIMITS = Limits(max_entries=2_000_000, max_total_bytes=2 * 1024**4, max_file_bytes=2 * 1024**4, extract_seconds=24 * 3600.0)
 
 
 @dataclass
@@ -481,7 +489,7 @@ def _unpack_watched(tool: SevenZip, archive: Path, destination: Path, budget: Bu
     """
     watch = _FolderWatch(destination, budget.bytes_left, budget.entries_left, budget.limits.max_file_bytes)
     try:
-        tool.extract(archive, destination, kind, watch=watch)
+        tool.extract(archive, destination, kind, watch=watch, timeout=budget.limits.extract_seconds)
     except SevenZipError as error:
         raise UnpackError(str(error)) from error
 
@@ -538,8 +546,11 @@ def _extract_with_seven_zip(tool: SevenZip, archive: Path, destination: Path, bu
         listing = tool.listing(archive, forced)
         if listing.type != "7z":
             raise UnpackError(f"{archive.name} is an executable with no archive inside")
-    # Judge the listing, then extract under the folder watcher.
+    # Judge the listing, and refuse what cannot fit on the disk now rather than after half an hour of unpacking.
     _judge(listing, budget)
+    needed, free = sum(entry.size for entry in listing.entries), shutil.disk_usage(destination).free
+    if needed > free:
+        raise UnpackError(f"{archive.name} unpacks to {needed / 1024**3:.1f} GiB, but its disk has only {free / 1024**3:.1f} GiB free")
     _unpack_watched(tool, archive, destination, budget, forced)
 
 

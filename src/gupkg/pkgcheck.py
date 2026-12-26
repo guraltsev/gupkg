@@ -38,7 +38,7 @@ from .model.manifest import (
 )
 from .model.template import TemplateError, references
 from .model.trackspec import TrackSpecError, parse_spec, provider_captures
-from .model.version import MANIFEST_NAME, TRACKER_DIR_NAME, is_version_name
+from .model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, is_version_name
 from .services.hints import scan_directory
 from .services.hooks import PKG_MODULE_API
 
@@ -438,7 +438,7 @@ def _has_content(folder: Path) -> bool:
 
 def _app_error(path: Path, manifest: Manifest) -> str | None:
     """Return the error for an ``App`` that is missing or empty and cannot be recovered."""
-    if _has_content(path / "App"):
+    if _has_content(path / "App") or (path / ARCHIVE_NAME).is_file():
         return None
     source = manifest.source
     if source.populate == "download":

@@ -3,7 +3,7 @@
 ``fetch_artifact`` is what the built-in download script calls: it applies the rule *before*
 a byte is requested, downloads through the shared client, compares the hash that was observed
 with the one the version declares, and returns the file with the ``ChecksumRecord`` the receipt
-stores. ``fetch_git`` does the same for a git source, whose commit is the anchor.
+stores. ``fetch_store_archive`` finds and verifies an archive in the stores. ``fetch_git`` does the same for a git source, whose commit is the anchor.
 
 Usage and API
 -------------
@@ -29,20 +29,25 @@ warning event, which the engine reports in the Verify phase, and an elevated run
 
 from __future__ import annotations
 
+import hashlib
+import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from ..model.checksum import (
+    ChecksumChanged,
     ChecksumMismatch,
     ChecksumRecord,
     check_before_download,
     git_gate,
     git_record,
     hashes_equal,
+    normalize_sha256,
     verify_observed,
 )
-from ..report.events import Step, Warning, emit
+from ..report.events import Progress, Step, Warning, emit
 from ..system.port import Mode, System
 from .http import Download, DownloadMismatch, HttpClient, file_digest
 from .unpack.gitsource import CommitMismatch, checkout_commit
@@ -132,6 +137,77 @@ def fetch_artifact(
     return FetchedArtifact(download, record)
 
 
+class ArchiveNotFound(OSError):
+    """Report that no store has the archive of a packed version, naming where it was looked for."""
+
+    error_code = "archive-not-found"
+
+
+def fetch_store_archive(
+    url: str, found: Sequence[tuple[Path, str | None]], *, expected_sha256: str, sha256_from: str | None, copy_to: Path | None = None,
+) -> FetchedArtifact:
+    """Return the first archive that has the expected hash, with its receipt record; no store is ever changed.
+
+    When none has it, the first archive with the hash that its own store vouches for is taken: the same version, packed another time.
+
+    Parameters
+    ----------
+    url : str
+        The ``store:`` address written in the version's ``pkg.toml``, for the receipt.
+    found : sequence of (Path, str or None)
+        The files to try, in store order, each with the hash that its store's own definition of the version names.
+    expected_sha256 : str
+        The hash in the version's ``pkg.toml``.
+    sha256_from : str or None
+        The provenance of the hash, recorded in the receipt.
+    copy_to : Path, optional
+        Copy the archive to this file and verify and return the copy (an elevated run: a standard user could swap the original
+        between the check and the use). Without it the archive is used where it is.
+
+    Returns
+    -------
+    FetchedArtifact
+        The archive (or its copy) and the checksum record.
+
+    Raises
+    ------
+    ChecksumChanged
+        If there are files and none has a hash that is vouched for.
+    ArchiveNotFound
+        If there is no file, or none can be read or copied.
+    """
+    # Each file is read once, which takes minutes: first those that can have the expected hash, then those of another pack.
+    named = normalize_sha256(expected_sha256)
+    tries = [(path, named) for path, own in found if own in (None, named)] + [(path, own) for path, own in found if own not in (None, named)]
+    problems: list[str] = []
+    observed = None
+    for path, wanted in tries:
+        try:
+            digest, size = _read_archive(path, copy_to)
+        except OSError as error:
+            problems.append(f"{path} cannot be read: {error}")
+            continue
+        if digest != wanted:
+            observed = digest
+            problems.append(f"{path} changed or is damaged: its SHA-256 is {digest}, but pkg.toml names {wanted}")
+            continue
+
+        # Say what was passed over, and that the files may differ from the pack that the version's pkg.toml names.
+        for problem in problems:
+            emit(Warning(problem))
+        emit(Step(f"found {path}", "ok"))
+        if wanted != named:
+            emit(Warning(f"{path} is another pack of this version than pkg.toml names; the definition beside it vouches for it"))
+        verification = check_before_download(url, wanted, None)
+        return FetchedArtifact(Download(copy_to or path, size, digest, url, path.name), verify_observed(
+            verification, digest, url=url, final_url=path.as_uri(), size=size, sha256_from=sha256_from))
+
+    # Nothing usable: a wrong file is another failure than a missing one, because it may be a damaged disk.
+    if observed is not None:
+        raise ChecksumChanged("; ".join(problems) + ". Nothing was installed.", url, expected=named, observed=observed)
+    raise ArchiveNotFound("; ".join(problems) or "its archive is in no connected store")
+
+
 def reverify(fetched: FetchedArtifact) -> None:
     """Hash the cached file again and require it to be the file that was verified.
 
@@ -216,6 +292,28 @@ def fetch_git(
 
 
 # --- supporting helpers ---
+
+
+def _read_archive(path: Path, copy_to: Path | None) -> tuple[str, int]:
+    """Hash the archive *path* with a progress bar, writing it to *copy_to* on the way when given; return the digest and the size."""
+    # A copy that cannot fit is refused before hours of copying.
+    total = path.stat().st_size
+    if copy_to is not None:
+        free = shutil.disk_usage(copy_to.parent).free
+        if total > free:
+            raise OSError(f"it is copied to {copy_to.parent} first, which has {free / 1024**3:.1f} GiB free of the {total / 1024**3:.1f} GiB needed")
+
+    # Read once for both the hash and the copy; report at most five times a second and once at the end.
+    digest, done, last = hashlib.sha256(), 0, time.monotonic()
+    with open(path, "rb") as source, open(copy_to or "nul", "wb") as target:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+            target.write(block)
+            done += len(block)
+            if done >= total or time.monotonic() - last >= 0.2:
+                last = time.monotonic()
+                emit(Progress(path.name, done, total))
+    return digest.hexdigest(), done
 
 
 def _warn_skipped(url: str, decision: str, what: str) -> None:

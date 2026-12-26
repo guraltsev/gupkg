@@ -59,7 +59,7 @@ FINGERPRINT_ALGORITHM = 1
 # Text hashed before the file lines, so a future algorithm version cannot collide with this one.
 HEADER = f"gupkg-fingerprint-{FINGERPRINT_ALGORITHM}\n"
 # Case-folded top-level names that are payload or bundled tooling, not part of a pinned version.
-EXCLUDED_TOP_LEVEL = frozenset({"app", "app.info", "gupkg"})
+EXCLUDED_TOP_LEVEL = frozenset({"app", "app.7z", "app.files", "app.info", "gupkg"})
 # Read size when hashing a file.
 _CHUNK = 1024 * 1024
 # Limits that refuse a hostile or mistaken tree: file count.

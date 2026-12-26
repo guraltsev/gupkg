@@ -95,7 +95,7 @@ def test_a_normal_shell_writes_the_manifest_the_support_files_and_the_launchers(
     version = world.user / "tool" / "1.1.0"
     written = sorted(item.name for item in version.iterdir() if item.name not in ("App", "App.info"))
     assert result.ok and result.details["populated"] is True and current(world.user / "tool") == "1.0.0"
-    assert written == ["icons", "install.cmd", "manage.cmd", "pkg.toml"]
+    assert written == ["App.files", "icons", "install.cmd", "manage.cmd", "pkg.toml"]
 
 
 def test_the_new_version_directory_is_pinned_and_carries_no_update_check_code(world: World) -> None:

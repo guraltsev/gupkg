@@ -33,7 +33,7 @@ def build(world: World, version_dir: Path, **options):
     manifest = parse_manifest((version_dir / "pkg.toml").read_text(encoding="utf-8"))
     return populate_version(
         world.engine, world.mode_context(), version_dir.parent, version_dir, manifest, name="tool", version=version_dir.name,
-        skip=None, record_manifest=True, **options,
+        skip=None, **options,
     )
 
 
@@ -169,7 +169,7 @@ def test_the_old_app_is_put_back_when_the_new_one_cannot_be_moved_into_place(wor
 
 
 def test_when_the_old_app_cannot_be_put_back_it_is_kept_and_named(world: World) -> None:
-    """If even the restore fails, the previous App is not deleted: it stays in the work folder and the error says where."""
+    """If even the restore fails, the previous App is not deleted: it stays in the folder that no cleanup empties and the error says where."""
     # Arrange: a built app with a file of the previous version.
     folder = world.publish("tool", "1.0.0")
     build(world, folder)
@@ -190,6 +190,6 @@ def test_when_the_old_app_cannot_be_put_back_it_is_kept_and_named(world: World) 
     with pytest.raises(AppBuildError, match="previous App is kept in"):
         build(world, folder, replace=True)
 
-    # Assert: the previous app is kept in the work folder and named.
-    kept = list((folder.parent / ".gupkg" / "work").glob("old-App-*"))
+    # Assert: the previous app is kept and named.
+    kept = list((folder.parent / ".gupkg" / "replaced").glob("1.0.0-*"))
     assert len(kept) == 1 and (kept[0] / "keep.txt").read_text() == "previous"

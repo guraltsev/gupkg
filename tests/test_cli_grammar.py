@@ -42,7 +42,7 @@ COMMANDS = [
 # The subcommands of the commands that have them.
 SUBCOMMANDS = [
     ("registry", "sync"), ("registry", "status"), ("registry", "list"), ("registry", "add"), ("registry", "remove"),
-    ("pkg", "new"), ("pkg", "check"), ("pkg", "adopt"), ("pkg", "pin"), ("pkg", "bundle"), ("pkg", "launchers"), ("pkg", "export"),
+    ("pkg", "new"), ("pkg", "check"), ("pkg", "adopt"), ("pkg", "pack"), ("pkg", "pin"), ("pkg", "bundle"), ("pkg", "launchers"), ("pkg", "export"),
     ("settings", "show"), ("settings", "path"), ("settings", "init"), ("settings", "set"),
     ("self", "status"), ("self", "repair"), ("self", "update"),
 ]

@@ -47,15 +47,16 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
         ("requires", '["other-package"]', "Other packages this one needs. Information only: gupkg installs nothing for it."),
         ("requires_gupkg", '">=1.0"', "The oldest gupkg that may install the package; an older one refuses it (exit code 6)."),
         ("record_manifest", "false",
-         "false: record no fingerprint of App's files after an install, so `gupkg verify` cannot notice changes\n"
-         "(for very large programs such as games, or an App that holds a venv). Default true."),
+         "Read by gupkg up to 1.1: false recorded no fingerprint of App's files. Newer ones always write App.files,\n"
+         "which `gupkg verify` compares App with. Default true."),
     )),
     ("source", False,
      "How the version's App is filled, by one method: download_url (downloaded), script (filled by a script), or\n"
      "neither (shipped: App is already in the version directory).", (
         ("download_url", '"https://example.org/tool-1.0-win64.zip"',
          "The artifact of this version: downloaded, verified and unpacked into App. With shipped = true it only rebuilds a\n"
-         'missing App. In a tracker a template such as "${asset_url}".'),
+         'missing App. In a tracker a template such as "${asset_url}". "store:Tool/Tool-1.0.7z" is an archive that\n'
+         "`gupkg pkg pack` made; it is searched for in the folders of the setting store.paths."),
         ("script", '"pkg.local/populate.py"',
          "A script that fills App instead: a Python hook, or a .ps1, .cmd, .bat or .exe that gets the context as JSON.\n"
          "Not together with download_url."),

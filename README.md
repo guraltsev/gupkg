@@ -165,11 +165,13 @@ A root (the run's root; each mode has its own) holds package folders. A package 
     1.2.3\                             # a pinned version directory
       pkg.toml
       App\                             # the payload: the files that run (empty or absent until populated)
+      App.7z                           # instead of App: the files of an old version, packed (`gupkg pkg pack`)
+      App.files                        # the size, time and SHA-256 of every file of App, written by gupkg
       pkg.local\                       # optional trusted hook modules and populate scripts
       install.cmd, manage.cmd         # package launchers (double-click installs / opens this version)
       gupkg\                           # optional: a bundled gupkg (bundled mode)
     1.2.4\                             # pinned, not populated yet: status "available"
-    data\                              # portable packages only: persistent state
+    data\                              # persistent state: what `persist` names (portable packages, `gupkg pkg persist`)
     .gupkg\                            # package.toml (install record), logs\, locks\, work\, state\   (each <version>\App.info records how its App was built)
 ```
 
@@ -214,7 +216,7 @@ gupkg update   <target>... [--check-only | --download-only] [--refresh-recipe] [
                                                         ask the vendor, download and verify the new version, switch to it
 gupkg switch   <target> <version>                       activate another local version (rollback)
 gupkg uninstall <target>... [--purge] [--yes]           remove the integration; --purge also deletes the package folder and its data
-gupkg verify   [<target>...] [--fix]                    drift, App fingerprint, registry fingerprint, unverified installs
+gupkg verify   [<target>...] [--fix] [--files]          drift, changed files of App, registry fingerprint, unverified installs
 gupkg list     [--installed|--available|--outdated|--broken|--local] [--details] [--names]
 gupkg info     <target>...
 gupkg search   <query> [--registry R] [--offline]
@@ -224,7 +226,7 @@ gupkg logs     [<target>] [--open | --path]
 gupkg shell                                             the PATH line of a root with integrate = "none"
 gupkg registry sync|status|list|add|remove
 gupkg settings show|path|init|set KEY VALUE
-gupkg pkg new|adopt|check|pin|launchers|bundle|export
+gupkg pkg new|adopt|check|pack|accept|persist|pin|launchers|bundle|export
 gupkg self status|repair|update [--check-only | --download-only]
 gupkg tui <target> | gupkg manager ...     start gupkg-tui, gupkg-manager of this gupkg
 ```
@@ -239,17 +241,17 @@ gupkg tui <target> | gupkg manager ...     start gupkg-tui, gupkg-manager of thi
    the run warns and names `gupkg update NAME --refresh-recipe`, which replaces it with the registry's and saves the old
    one in `<root>\<name>\.gupkg\recipes\`. `gupkg-manager update --all --refresh-recipe` does it for every package.
 2. **Ask the vendor.** The tracker runs and its version is compared with the installed one and the local version directories.
-3. **Pick** the newest of the vendor's version and any newer local version that is already prepared (one left by
+3. **Pick** the newest of the vendor's version, the packed versions in the root's stores (see Stores) and any newer local version that is already prepared (one left by
    `--download-only`, or a version directory you added by hand).
 4. **Write and prepare** the version directory (`<root>\<name>\<version>\`): download, verify (see Checksums) and unpack.
 5. **Switch** `current` and re-apply the integration. The old version stays; `gupkg switch NAME OLD` goes back.
 
 `--check-only` stops after step 3 and writes nothing (status `update-available` or `up-to-date`). `--download-only` stops
 after step 4 (status `prepared`); a later `gupkg update NAME` switches to the prepared version. A package with no recipe
-only considers local versions, and says so. When the vendor cannot be asked (offline, a tracker error) and the registry pins a
-version newer than the installed one, that version is installed, verified by the registry's hash, with a warning that names the
-tracker's error; otherwise the package fails with that error. `NAME@VERSION` switches to that local version without asking the
-vendor.
+only considers local versions and the stores, and says so. When the vendor cannot be asked (offline, a tracker error) and the registry pins a
+version newer than the installed one, or a store has one, the higher of these is installed, verified by its hash, with a warning
+that names the tracker's error; otherwise the package fails with that error. `NAME@VERSION` switches to that version, from the root, the registry or a
+store, without asking the vendor.
 
 A version whose download failed or was refused stays written without its `App`; the next `update` downloads it again.
 
@@ -421,6 +423,59 @@ and links to missing files are skipped and listed. Without `--root` the root is 
 with `--force` and kept as `pkg.toml.old`. The `.lnk` files are only read. `--json` prints the install's result document, or
 the adopt document with `--no-install`. Under `--sandbox` the fake machine cannot read real `.lnk` files.
 
+**`App` holds the program and nothing else.** gupkg lists the files of every `App` it finishes in `App.files`, beside `App`. A
+difference is reported by `verify` as a fault, with three ways out:
+
+- The program keeps data there: `gupkg pkg persist NAME PATH...` moves the files or folders to `<package>\data`, for this and
+  every later version. A folder becomes a link; a file is copied, and saved again when its version is left. User root only.
+- You changed it on purpose (a mod, a patch): `gupkg pkg accept NAME[@VERSION]` takes the files as they are now as the right ones.
+- It is damaged: `gupkg install NAME --refresh` installs the program again. Files that differed are kept in
+  `<package>\.gupkg\replaced`.
+
+`verify` reads only files whose size or time changed; `verify --files` reads all. Programs that update themselves in `App` are not
+compared: a version whose name ends in `-autoupdate`, `msys2` and `latex-toolkit`.
+
+`gupkg pkg pack NAME[@VERSION]... | --all` packs the old versions of a package where they are: `App` becomes `App.7z`, and `pkg.toml`
+stays as it is. `gupkg switch NAME VERSION` unpacks it, without the vendor, and deletes the archive afterwards. The active version,
+a newer one that waits to be activated and gupkg itself are not packed, and an `App` with changed files is refused. `App` is deleted only
+after the archive was read back and compared with `App.files`. The archives are on the same disk as the program: copy the version folders
+elsewhere (`E:\Backup\<name>\<version>`) to survive a broken disk. `gupkg install E:\Backup\<name>\<version>` brings one back: the archive
+is unpacked from where it is and stays there. (An administrator run copies it first, up to 8 GB.) Settings in `data` are not in them.
+
+`gupkg pkg pack [VERSION-DIR] -o STORE` compresses the `App` of a shipped version (an adopted game) into
+`STORE\<name>\<name>-<version>.7z` instead. Beside the archive goes a copy of the version folder without `App`. `App` is not deleted.
+STORE must be outside every gupkg root. A version that a registry publishes, that has another source or `[[prepare]]` steps, or whose
+`App` holds links is refused.
+
+Both use 7-Zip with Ultra, LZMA2, dictionary 2048 MB, word size 64, solid, one thread. That needs about 21 GB of memory; the dictionary is
+halved until it fits in 80% of the machine's.
+
+**Stores.** The setting `store.paths` of a root lists the folders that keep packed versions, in the order they are searched:
+
+```toml
+[store]
+paths = ['D:\GameStore', '\\nas\games', '..\Archive']    # a path that is not absolute starts at the root
+```
+
+`gupkg --root C:\Games settings set store.paths "['D:\GameStore', 'E:\Archive']"` writes it. Both `pkg.toml` files name the
+archive only by its path below a store (`download_url = "store:Teardown/Teardown-v1.0.7z"`) and its `sha256`, so a store can move
+and several can hold copies. `install` and `update` look in the stores by themselves; no recipe is needed. They choose so:
+
+1. **The highest version wins**, wherever it is. `update` compares the vendor's newest version (when the package has a recipe)
+   with the newest one in the stores, and never goes back to an older one.
+2. **For one and the same version** the version folder in the root comes first (it is never overwritten), then the registry's copy
+   (`install` only), then the stores in their order, then the vendor.
+3. **`install` of a package that has version folders in the root takes the newest of those**; the registry and the stores count
+   only when there is none. `NAME@VERSION` names any version directly.
+4. **A copy that cannot be used does not hide a good one.** A store that is not connected, a definition that is not valid, a missing
+   archive or one with another SHA-256 is skipped with a warning, and the next store
+   or source is asked. The same goes for a version for another mode or a newer gupkg. Two stores may hold the same version packed at
+   different times: the archive that `pkg.toml` names is preferred, then one that the definition beside it vouches for.
+
+`list` does not look into the stores, because they may be slow drives; `update --check-only` does. The archive is verified and
+unpacked where it is; an elevated run copies it into the admin-only cache first (and deletes the copy), and takes versions only from
+a store that standard users cannot change.
+
 ### Output and logs
 
 A run reports what it does as events: phases (`Track`, `Resolve`, `Write`, `Fetch`, `Verify`, `Unpack`, `Prepare`,
@@ -506,7 +561,7 @@ description = "Fast text search"                       # information only
 project_url = "https://github.com/BurntSushi/ripgrep"  # information only, never fetched
 modes = ["system", "user"]                             # the modes it may be installed in (default: both), or ["portable"]
 requires_gupkg = ">=1.0"                               # minimum gupkg; an older one exits with code 6
-record_manifest = true                                 # false: no App fingerprint (very large trees only)
+record_manifest = true                                 # read by gupkg up to 1.1; newer ones always write App.files
 
 [source]
 download_url = "https://github.com/BurntSushi/ripgrep/releases/download/14.1.0/ripgrep-14.1.0-x86_64-pc-windows-msvc.zip"
@@ -611,7 +666,7 @@ module = "pkg.local/fix.py"                                 # escape hatch (hook
   `target = "python"`, `search_path = true`. gupkg never creates the venv or installs dependencies: in system mode the
   administrator makes `$App\.venv` with a system-wide Python, in user mode the user does, and a missing or broken venv or
   dependency is an error of the tool when it runs. The venv is inside `App`, so it is per version (an update needs a
-  new one) and such a package sets `record_manifest = false`, or `check` reports the venv's files as extra. A `.bat` or
+  new one), and `verify` reports its files as added until `gupkg pkg accept` takes them. A `.bat` or
   `.cmd` target runs through `cmd.exe` with every argument passed as text. For shell behaviour
   write a content shim instead, `content = "@echo off\r\n..."` with a name such as `tool.cmd`; `content` cannot be combined
   with the other shim options. Names may not be device names, streams or end in a dot or space.
@@ -718,7 +773,7 @@ A hash of another version is never used.
 | Situation | Result |
 | --- | --- |
 | At least one known hash, and the download matches it | Verified; the receipt names where the hash came from. |
-| Two known hashes disagree, or the download matches none | Refused: "the vendor changed the file of version \(V\) without changing its version". Nothing is installed; exit code 3, error code `checksum-changed`. A repair of an old version whose file was replaced adds how to get the vendor's current version. |
+| Two known hashes disagree, or the download matches none | Refused: "the vendor changed the file of version \(V\) without changing its version" (for a packed version's `store:` archive: it "changed or is damaged"). Nothing is installed; exit code 3, error code `checksum-changed`. A repair of an old version whose file was replaced adds how to get the vendor's current version. |
 | No known hash | The setting `checksum.missing` decides. |
 
 `checksum.missing` (in `[checksum]`, schema 5) applies to `gupkg`, `gupkg-tui` and `gupkg-manager` alike:

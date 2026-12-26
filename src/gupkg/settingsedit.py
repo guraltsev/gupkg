@@ -335,11 +335,22 @@ def _trailing_comment(rest: str) -> str:
     return ""
 
 
+def _parses(value: str) -> bool:
+    """Tell whether *value* is a complete TOML value, with or without a comment after it."""
+    try:
+        tomllib.loads("v = " + value)
+    except tomllib.TOMLDecodeError:
+        return False
+    return True
+
+
 def _set_key(text: str, table: str, key: str, value: Any) -> str:
     """Return *text* with ``key = value`` set in *table* (dotted name), changing as little of the text as possible."""
     eol = _eol(text)
     lines = text.splitlines()
     entry = dumps({key: value}).strip()
+    if isinstance(value, list):
+        entry = f"{key} = [{', '.join(dumps({'v': item}).strip().removeprefix('v = ') for item in value)}]"
 
     # Find the table: an active header first, then the commented header of a template.
     start, switch_on = None, False
@@ -369,7 +380,12 @@ def _set_key(text: str, table: str, key: str, value: Any) -> str:
     for index in range(start + 1, end):
         found = active.match(lines[index])
         if found:
-            lines[index] = found.group(1) + entry + _trailing_comment(found.group(2))
+            # The old value may be a list over several lines: it ends where it parses.
+            last, rest = index, found.group(2)
+            while last + 1 < end and not _parses(rest):
+                last += 1
+                rest += "\n" + lines[last]
+            lines[index:last + 1] = [found.group(1) + entry + _trailing_comment(rest)]
             break
     else:
         for index in range(start + 1, end):

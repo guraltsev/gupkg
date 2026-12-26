@@ -311,6 +311,8 @@ class System(Protocol):
         Return why *path* is not admin-only, or ``None`` when it is.
     scratch_directory
         Return a context manager that creates a private empty temporary folder, yields it, and deletes it on exit.
+    physical_memory
+        Return the bytes of physical memory of the machine.
     process_id
         Return the id of this process (recorded in a package lock so another run can tell whether the holder lives).
     process_is_running
@@ -561,6 +563,20 @@ class System(Protocol):
         -------
         AbstractContextManager[Path]
             Context manager yielding the folder.
+        """
+
+    def physical_memory(self) -> int:
+        """Return the bytes of physical memory of the machine.
+
+        Returns
+        -------
+        int
+            The installed memory that Windows can use.
+
+        Raises
+        ------
+        OSError
+            If Windows does not report it.
         """
 
     def process_id(self) -> int:

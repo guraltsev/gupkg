@@ -29,6 +29,7 @@ gupkg.model.settings : the ``[roots]`` and ``[integration]`` tables the scope re
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -37,7 +38,7 @@ from pathlib import Path
 from ..selfmgmt.elevation import UntrustedLocationError, untrusted_message
 from ..system.port import Mode, System
 from .manifest import PORTABLE
-from .settings import LAYER_DEFAULTS, Settings, expand_env
+from .settings import LAYER_DEFAULTS, Settings, SettingsError, expand_env
 
 # Exit codes of design 10.1 that mode handling can return.
 EXIT_REFUSED = 2  # the install mode does not allow the operation
@@ -133,6 +134,10 @@ class Scope:
     system : System, optional
         The machine boundary that ``require_trusted`` asks; not part of the scope's identity. A system-mode scope without
         one refuses every location, because it cannot judge it.
+    stores : tuple of Path
+        The folders that keep packed versions, in the order they are searched (``[store] paths``).
+    offline_stores : tuple of Path
+        The configured stores that could not be reached when the run started (``gupkg.catalog.stores.connect_stores``).
     """
 
     mode: Mode
@@ -144,6 +149,8 @@ class Scope:
     integrate: str
     settings: Settings
     system: System | None = field(default=None, compare=False, repr=False)
+    stores: tuple[Path, ...] = ()
+    offline_stores: tuple[Path, ...] = ()
 
     def require_trusted(self, path: Path, what: str) -> None:
         """Refuse, in system mode, a *path* that standard users can change: the one trust check of an elevated run (T1, D19).
@@ -381,18 +388,29 @@ def make_scope(
     """
     root = Path(root)
     integrate = settings["integration.integrate"]
+    # A store that is not absolute starts at the root, so a root on a stick can name a folder beside it.
+    stores = tuple(_store(root, item, env) for item in settings["store.paths"])
     if integrate == "none":
         # Shims live in ``<root>\bin``; neither the Start Menu nor the environment is touched.
-        return Scope(mode, root, root_source, root / "bin", None, None, integrate, settings, system)
+        return Scope(mode, root, root_source, root / "bin", None, None, integrate, settings, system, stores)
     return Scope(
         mode, root, root_source,
         _folder(settings, "integration.bin", env, defaults.bin_dir if defaults else None),
         _folder(settings, "integration.start_menu", env, defaults.start_menu if defaults else None),
-        ENV_MACHINE if mode is Mode.SYSTEM else ENV_USER, integrate, settings, system,
+        ENV_MACHINE if mode is Mode.SYSTEM else ENV_USER, integrate, settings, system, stores,
     )
 
 
 # --- supporting helpers ---
+
+
+def _store(root: Path, text: str, env: Mapping[str, str]) -> Path:
+    """Return the folder of one configured store; one that names an undefined variable stays as written, so it is never found."""
+    try:
+        text = expand_env(text, env)
+    except SettingsError:
+        pass  # a store is optional: it is reported as not connected and must not stop every command
+    return Path(os.path.abspath(root / text))
 
 
 def _folder(settings: Settings, key: str, env: Mapping[str, str], known: Path | None) -> Path:

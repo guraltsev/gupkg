@@ -388,11 +388,10 @@ Rules:
   - **The active `App` is not dropped.** Removing it is valid on disk but
     leaves the package `broken` until repaired, so `cleanup` never removes
     the active `App`, nor gupkg's own running one.
-  - **Every install records an `App` fingerprint** (D41). The receipt
-    stores the SHA-256 of every file, and `check` reports modified, missing
-    or extra files. A package with a very large tree (msys2 has about
-    14,000 files) opts out with `record_manifest = false`; a global switch
-    remains.
+  - **Every install logs the files of `App`** (D41, issue 041). `App.files`
+    beside `App` has the SHA-256, size and time of every file, and `verify`
+    reports modified, missing or extra files. `record_manifest = false` has
+    no effect any more.
 
 - **`current` is switched only after a successful population.** Today it is
   linked first (`gupkg.py:208-240`). That order is reversed.
@@ -965,7 +964,7 @@ apply in this order, each addressing the tree as it is at that point: `nested`, 
 - Names are judged before anything is written: absolute paths, drives, `..`, `:` (streams),
   Windows device names, a trailing dot or space, link entries, encryption and names that differ only by
   letter case are refused, and so are archives over 200,000 entries, 8 GiB in total or 4 GiB in one
-  file (zip bombs); the limits are one budget shared by the artifact and every archive nested in it.
+  file (zip bombs; the archive of a packed version, a `store:` address with a pinned hash, has 2,000,000 entries and 2 TiB instead); the limits are one budget shared by the artifact and every archive nested in it.
   Declared sizes are only a hint, so the limits are enforced while data is written: gzip, bzip2 and xz
   wrappers are decompressed in process with a byte cap (xz with a 256 MiB decoder memory limit), and
   every 7-Zip run is watched (the staging folder is measured about five times a second, junctions are
@@ -1441,6 +1440,10 @@ gupkg shell                                               # print the PATH line 
 gupkg registry sync|status|list|add|remove
 gupkg pkg new <name>[@<version>] [--track github:owner/repo] [--dir D]   # authoring: a starter tracker and/or pinned version
 gupkg pkg check <path> [--install]                        # validate a package definition; --install runs a sandboxed install (section 16)
+gupkg pkg pack <target>... | --all                         # old versions: App -> App.7z beside pkg.toml (issue 041)
+gupkg pkg pack [<version-dir>] -o STORE                   # App -> a 7z archive in STORE that the version installs from (issue 040)
+gupkg pkg accept <target>                                 # the present files of App become the reference of verify (issue 041)
+gupkg pkg persist <target> <path>...                      # move data from App to data\, for every version (issue 041)
 gupkg pkg pin <target>                                    # receipt hash -> pkg.toml (explicit)
 gupkg pkg bundle <version-dir>                            # embed the running gupkg and write the version's launchers (section 21)
 gupkg pkg export <version-dir> -o X.zip                   # write a distribution ZIP; print its SHA-256
@@ -1633,6 +1636,9 @@ allow_vendor_installers = true
 
 [install]
 record_manifest = true        # false: no package records the SHA-256 of every App file (D41)
+
+[store]
+paths = []                    # folders of packed versions, searched in this order (issue 040)
 
 [check_updates]
 sources = "registry"          # registry | upstream | both: the sources of check-updates in this root (D56)
@@ -1833,7 +1839,10 @@ implementations.
   - non-current *recoverable* `App`s beyond `--keep N` (default 1 previous).
     This is safe because a recoverable `App` can be rebuilt (section 4). Each
     version directory and its `pkg.toml` stays, so switching back rebuilds
-    `App` from `[source]`. A shipped `App` is never dropped;
+    `App` from `[source]`. A shipped `App` is never dropped, nor one that
+    changed, is in use, or has no checksum for its download;
+  - the unneeded one of `App` and `App.7z` when a version has both and both
+    are good (issue 041);
   - receipts of versions that no longer exist;
   - `.gupkg\work`;
     - registry trees other than the active one;

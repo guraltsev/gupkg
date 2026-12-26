@@ -357,8 +357,10 @@ class VersionState:
         The hash of ``pkg.toml``.
     valid : bool
         Return whether the version directory passes validation.
+    packed : bool
+        Whether ``App.7z`` holds the files of ``App``.
     status : str
-        Return ``invalid``, ``available`` (valid, no ``App`` yet) or ``populated``.
+        Return ``invalid``, ``available`` (valid, no files yet), ``packed`` or ``populated``.
     """
 
     name: str
@@ -368,6 +370,7 @@ class VersionState:
     problems: tuple[str, ...] = ()
     manifest: Manifest | None = None
     pkg_toml_sha256: str | None = None
+    packed: bool = False
 
     @property
     def valid(self) -> bool:
@@ -376,10 +379,111 @@ class VersionState:
 
     @property
     def status(self) -> str:
-        """Return ``invalid``, ``available`` (valid, no ``App`` yet) or ``populated``."""
+        """Return ``invalid``, ``available`` (valid, no files yet), ``packed`` or ``populated``."""
         if self.problems:
             return "invalid"
-        return "populated" if self.populated else "available"
+        return "populated" if self.populated else "packed" if self.packed else "available"
+
+
+def plain_path(path: str) -> str:
+    """Return a relative path with ``/`` between its parts and nothing else, so that one file has one spelling.
+
+    Parameters
+    ----------
+    path : str
+        The path as a person wrote it.
+
+    Returns
+    -------
+    str
+        The same path; ``..`` stays, for the code that refuses it.
+
+    Examples
+    --------
+    >>> plain_path(".\\\\saves//slot 1\\\\")
+    'saves/slot 1'
+    """
+    return "/".join(part for part in path.replace("\\", "/").split("/") if part not in ("", "."))
+
+
+class PackageFilesError(ValueError):
+    """Report that a package's own list of persisted paths cannot be read, so nothing may be replaced or deleted."""
+
+
+@dataclass(frozen=True)
+class PackageFiles:
+    """What the user decided about a package: which paths of ``App`` hold data, and which versions ``update`` leaves alone.
+
+    Methods
+    -------
+    persisted
+        Return the persisted paths of a version.
+    holds
+        Return whether ``update`` must not go to a version by itself.
+
+    Attributes
+    ----------
+    persist : tuple[str, ...]
+        Paths below ``App`` that hold data in every version.
+    left : str | None
+        The highest version that the user went back from.
+    back_to : str | None
+        The version that the user went back to; a new install takes it again.
+    superseded : tuple[str, ...]
+        Versions with a higher number that are older all the same.
+    problem : str | None
+        Why the list of persisted paths cannot be used, or ``None``.
+    hold_problem : str | None
+        Why it is not known what ``update`` leaves alone, or ``None``. No data depends on that.
+    """
+
+    persist: tuple[str, ...] = ()
+    left: str | None = None
+    back_to: str | None = None
+    superseded: tuple[str, ...] = ()
+    problem: str | None = None
+    hold_problem: str | None = None
+
+    def persisted(self, manifest: Manifest | None) -> tuple[str, ...]:
+        """Return the persisted paths of the version with *manifest*: its own and those of the package.
+
+        Parameters
+        ----------
+        manifest : Manifest or None
+            The definition of the version.
+
+        Returns
+        -------
+        tuple of str
+            Relative paths with ``/``, each once, none below another one.
+
+        Raises
+        ------
+        PackageFilesError
+            If the files of the package cannot be used: acting without them could lose data.
+        """
+        if self.problem is not None:
+            raise PackageFilesError(self.problem)
+        own = manifest.portable.persist if manifest is not None and manifest.portable is not None else ()
+        paths = {path.casefold(): path for path in map(plain_path, (*own, *self.persist))}
+        return tuple(path for folded, path in paths.items() if not any(folded.startswith(other + "/") for other in paths))
+
+    def holds(self, version: str) -> bool:
+        """Return whether ``update`` must not go to *version* by itself.
+
+        Parameters
+        ----------
+        version : str
+            The version.
+
+        Returns
+        -------
+        bool
+            Whether it is superseded, or not higher than the version the user went back from.
+        """
+        if version.casefold() in (item.casefold() for item in self.superseded):
+            return True
+        return self.left is not None and compare_versions(version, self.left) <= 0
 
 
 @dataclass(frozen=True)
@@ -457,6 +561,8 @@ class LocalState:
         The tracker, if any.
     current : CurrentState
         The state of ``current``.
+    kept : PackageFiles
+        What the user decided about the package.
     valid_versions : tuple[VersionState, ...]
         Return the valid version directories, oldest first.
     """
@@ -465,6 +571,7 @@ class LocalState:
     versions: tuple[VersionState, ...] = ()
     tracker: TrackerState | None = None
     current: CurrentState = CurrentState("absent")
+    kept: PackageFiles = PackageFiles()
 
     def version(self, name: str) -> VersionState | None:
         """Return the version directory called *name* (letter case ignored), or ``None``.
@@ -619,15 +726,15 @@ class RegistryEntry:
 class Candidate:
     """A version that an install or update may choose, with where it comes from.
 
-    ``source`` is ``local`` (a version directory in the package root) or ``registry``
-    (a pinned version that would be copied in from ``registry``).
+    ``source`` is ``local`` (a version directory in the package root), ``registry`` (a pinned version that would be
+    copied in from ``registry``) or ``store`` (a packed version that would be copied in from a store).
 
     Attributes
     ----------
     version : str
         The version name.
     source : str
-        ``local`` or ``registry``.
+        ``local``, ``registry`` or ``store``.
     path : Path
         The directory it comes from.
     registry : str | None
@@ -707,6 +814,11 @@ class PackageView:
         return self.local.path if self.local is not None else None
 
     @property
+    def kept(self) -> PackageFiles:
+        """Return what the package's ``persist.toml`` and ``hold.toml`` say; nothing when there is no local package yet."""
+        return self.local.kept if self.local is not None else PackageFiles()
+
+    @property
     def following(self) -> str | None:
         """Return ``registry/name`` of the entry the package follows, or ``None``."""
         return f"{self.registry.registry}/{self.registry.name}" if self.registry is not None else None
@@ -782,6 +894,13 @@ def known_candidates(view: PackageView) -> tuple[Candidate, ...]:
     # An installed package only moves forward; ``switch`` is the explicit way back (design 5.3 rule 4).
     if view.installed is not None:
         found = [item for item in found if compare_versions(item.version, view.installed.version) > 0]
+
+    # What the user went back from is no update. A new install takes something newer than it, else what the user went back to.
+    if view.local is not None:
+        kept = view.local.kept
+        free = [item for item in found if not kept.holds(item.version)]
+        chosen = [item for item in found if kept.back_to is not None and item.version.casefold() == kept.back_to.casefold()]
+        found = free if free or view.installed is not None else chosen or found
 
     # Newest first; sorting is stable, so a local directory stays ahead of a registry version of the same name.
     found.sort(key=cmp_to_key(lambda left, right: compare_versions(right.version, left.version)))

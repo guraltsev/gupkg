@@ -38,11 +38,11 @@ from ...report.events import Step, emit
 from ...system.port import Mode, System
 from ..safepath import UnsafePath, confine, remove_tree, safe_file_name
 from .detect import detect_kind, require_kind
-from .extract import Budget, Limits, UnpackError, check_tree, extract_archive
+from .extract import LOCAL_ARCHIVE_LIMITS, Budget, Limits, UnpackError, check_tree, extract_archive
 from .gitsource import checkout_commit
 from .transform import keep_subdir, map_extract, merge_into, require_paths, strip_levels, verify_manifest
 
-__all__ = ["Budget", "Limits", "UnpackError", "UnpackPlan", "UnpackReport", "plan_from_source", "unpack_artifact", "unpack_git"]
+__all__ = ["LOCAL_ARCHIVE_LIMITS", "Budget", "Limits", "UnpackError", "UnpackPlan", "UnpackReport", "plan_from_source", "unpack_artifact", "unpack_git"]
 
 # The kinds that are extracted with an archive reader (the others are copied as plain files).
 _ARCHIVE_KINDS = ("zip", "7z", "tar", "sfx", "nsis", "msi")

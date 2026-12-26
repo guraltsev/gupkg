@@ -39,7 +39,7 @@ GROUP_TITLES = {
     FAILED: "Failed", REPAIR: "Needs repair", NOT_DONE: "Not done", CHANGED: "Changed", DOWNLOADED: "Downloaded, not switched",
 }
 # The statuses of a success that changed the machine; the word is the status itself.
-CHANGING = frozenset({"updated", "installed", "switched", "repaired", "uninstalled", "cleaned", "linked", "unlinked", "copied", "purged"})
+CHANGING = frozenset({"updated", "installed", "switched", "repaired", "uninstalled", "cleaned", "linked", "unlinked", "copied", "purged", "packed", "accepted", "persisted"})
 # The words of the other statuses, where the status itself is not plain English.
 WORDS = {
     "up-to-date": "up to date", "update-available": "update available", "not-installed": "not installed",

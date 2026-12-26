@@ -294,6 +294,8 @@ _TOP_KEYS = (
     "format", "description", "project_url", "modes", "requires", "requires_gupkg", "record_manifest",
     "source", "track", "prepare", "portable", "shortcut", "env", "path", "shim",
 )
+# The address of an archive kept in a store (`gupkg pkg pack`): the rest is its path below the store.
+STORE_SCHEME = "store:"
 # The keys of ``[source]``.
 _SOURCE_KEYS = (
     "download_url", "script", "shipped", "sha256", "sha256_from", "kind", "strip", "subdir",
@@ -654,6 +656,12 @@ class Source:
     nested: tuple[NestedArchive, ...] = ()
     extract: tuple[ExtractRule, ...] = ()
     headers: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def store_archive(self) -> str | None:
+        """Return the path below a store of the archive that a ``store:`` address names, or ``None`` for any other source."""
+        url = self.download_url
+        return url[len(STORE_SCHEME):] if url is not None and url.startswith(STORE_SCHEME) else None
 
     @property
     def populate(self) -> str:
@@ -1611,8 +1619,16 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
         web = re.match(r"(https?|file)://\S", download_url, re.IGNORECASE)
         # A git source may also be an ssh or scp-style address.
         remote = kind == "git" and re.match(r"(ssh|git)://\S|[\w.-]+@[\w.-]+:\S", download_url)
-        if not (web or remote):
-            collector.error("source.download_url", "must be an http://, https:// or file:// URL")
+        stored = download_url.startswith(STORE_SCHEME)
+        if stored:
+            # The archive is looked for below each store, so its path must stay there on any drive.
+            parts = download_url[len(STORE_SCHEME):].split("/")
+            if any(not part.strip(" .") or part != part.strip(" ") or part.endswith(".") or re.search(r'[\\:*?"<>|]', part) for part in parts):
+                collector.error("source.download_url", "store: needs the archive's path below a store, such as store:Game/Game-1.0.7z")
+            if sha256 is None:
+                collector.error("source.download_url", "a store: archive needs a sha256")
+        elif not (web or remote):
+            collector.error("source.download_url", "must be an http://, https://, file:// or store: address")
     # Unpack options: how many wrapper levels to strip, which subtree to keep, and
     # which files must exist afterwards. Every path must stay inside App.
     strip = table.get("strip")

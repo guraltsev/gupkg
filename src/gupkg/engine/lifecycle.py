@@ -48,6 +48,7 @@ from ..catalog.local import DATA_DIR_NAME, is_inside
 from ..catalog.record import read_install_record, write_install_record
 from ..catalog.registry import cache_state, registry_cache_dir
 from ..distcopy import COPIED, DIVERGED, CopyResult, DistributionRefused, copy_distribution
+from ..model.checksum import ChecksumChanged
 from ..model.manifest import (
     APP_MISSING_ERROR,
     NEEDS_NEWER_GUPKG,
@@ -79,6 +80,7 @@ from ..targets import ResolvedTarget, TargetRequest, resolve_target
 from ..report.events import Diagnostic, Error, Prompt, Step, Warning, emit, package_scope
 from ..launchers import write_launchers
 from ..report.logfile import prune_logs
+from ..services.artifact import ArchiveNotFound
 from ..services.safepath import remove_tree
 from .context import Engine
 from .lookup import look_one, plan_one
@@ -94,6 +96,7 @@ from .executor import (
     sync_registry_tracker,
 )
 from .health import Diagnosis, diagnose, stale_launchers
+from .keeping import accept_files, pack_versions, persist_paths
 from .locks import PackageBusy, package_lock
 from .planner import (
     Chosen,
@@ -535,7 +538,7 @@ def _require_supported_mode(target: _Target) -> None:
     view = selection.view
     try:
         candidate, _ = _choose(None, target, view, False)
-        if candidate.source == "registry":
+        if candidate.source != "local":
             manifest = parse_manifest((candidate.path / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
         else:
             state = view.local.version(candidate.version) if view.local is not None else None
@@ -636,6 +639,15 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
         return _cleanup(engine, target)
     if operation == "link":
         return _link(engine, target)
+    if operation in ("pack", "accept", "persist"):
+        # These work on the version that the target names, or on the package.
+        selection = target.resolved.resolved
+        view, version = _view(target), selection.version if selection.named_version else None
+        if operation == "pack":
+            return pack_versions(engine, view, version, target.resolved.scope.mode)
+        if operation == "accept":
+            return accept_files(engine, view, version, target.resolved.scope.mode)
+        return persist_paths(engine, view, target.request.paths, target.resolved.scope.mode)
     return _verify(engine, target)
 
 
@@ -681,13 +693,32 @@ def _view(target: _Target) -> PackageView:
 def _install_like(engine: Engine, target: _Target) -> PackageResult:
     """Plan and run ``install``, ``update``, ``switch`` or ``repair`` for one target."""
     undo: list[Callable[[], None]] = []
+    prepared: ExecutionInput | None = None
+    fresh = False
     try:
-        return execute_install(engine, _prepare_install(engine, target, execute=True, undo=undo))
-    except BaseException:
+        prepared = _prepare_install(engine, target, execute=True, undo=undo)
+        fresh = not (prepared.plan.package_path / prepared.chosen.candidate.version).exists()
+        return execute_install(engine, prepared)
+    except BaseException as error:
         # A distribution that an elevated run copied before it could plan is removed again when nothing was installed.
         for step in reversed(undo):
             step()
-        raise
+
+        # A packed version whose archive is unusable was only just copied in: take it out again, or it would be chosen for good.
+        copied = prepared.plan.copy_in if prepared is not None else None
+        if not fresh or copied is None or copied.origin != "store" or not isinstance(error, (ArchiveNotFound, ChecksumChanged)):
+            raise
+        remove_tree(prepared.plan.package_path / prepared.chosen.candidate.version)
+        prune_empty_package(prepared.plan.package_path)
+
+        # A version that was named is not replaced by another one; otherwise the next best is taken, if there is any.
+        if target.request.operation == "switch" or _names_version(target):
+            raise
+        target.catalog.leave_out(prepared.view, prepared.chosen.candidate.version, str(error))
+        try:
+            return _install_like(engine, target)
+        except CatalogError:
+            raise error from None
 
 
 def _update(engine: Engine, target: _Target) -> PackageResult:
@@ -783,6 +814,7 @@ def _prepare_install(
     registry = _Registry()
     precopied: CopyResult | None = None
     copy_in: CopyIn | None = None
+    store_notes: tuple[str, ...] = ()
     distribution: Path | None = resolved.source
 
     if distribution is not None:
@@ -822,8 +854,10 @@ def _prepare_install(
             state = None
         # Continue from the destination package, whatever it looks like now.
         view = _describe_destination(catalog, name, context)
-        if state is None:
-            state = view.local.version(version) if view.local is not None else None
+        here = view.local.version(version) if view.local is not None else None
+        if state is None or (state.packed and here is not None and (here.populated or here.packed)):
+            # The root's own files of the version come before an archive elsewhere.
+            state = here
         chosen = Chosen(candidate, manifest, state)
         package_path = context.package_dir(name)
     else:
@@ -836,10 +870,15 @@ def _prepare_install(
             if NEEDS_NEWER_GUPKG in str(error):
                 raise NeedsNewerGupkg(str(error)) from error
             raise
-        # A registry version is parsed from its published folder; a local one from its validated version state.
-        if candidate.source == "registry":
+        # A new package or a named version may have been looked for in the stores: say what was passed over there.
+        if execute and request.operation in ("install", "switch"):
+            store_notes = catalog.store_notes(view)
+            for note in store_notes:
+                emit(Warning(note))
+        # A registry or store version is parsed from the folder it comes from; a local one from its validated version state.
+        if candidate.source != "local":
             manifest = parse_manifest((candidate.path / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
-            registry = _Registry(candidate.registry, candidate.fingerprint, candidate.path)
+            registry = _Registry(candidate.registry, candidate.fingerprint, candidate.path) if candidate.source == "registry" else registry
             state = None
         else:
             state = view.local.version(candidate.version) if view.local is not None else None
@@ -893,7 +932,7 @@ def _prepare_install(
     # Say where the download URL comes from, then plan.
     url_from = "pkg.toml"
     if copy_in is not None:
-        url_from = f"registry {copy_in.registry}" if copy_in.origin == "registry" else "distribution folder"
+        url_from = {"registry": f"registry {copy_in.registry}", "store": "store"}.get(copy_in.origin, "distribution folder")
     install_plan = plan_install(
         request, view, context, chosen, desired, notes=notes, copy_in=copy_in, package_path=package_path,
         url_from=url_from, drifted=drifted, allow_installer=bool(resolved.settings["hooks.allow_vendor_installers"]),
@@ -904,7 +943,7 @@ def _prepare_install(
     return ExecutionInput(
         install_plan, context, view, chosen, request, resolved.settings, tracker, distribution, registry.fingerprint,
         registry.name, registry.path, precopied=precopied,
-        warnings=list(resolved.warnings), replacing=replacing,
+        warnings=[*resolved.warnings, *store_notes], replacing=replacing,
     )
 
 
@@ -968,9 +1007,11 @@ def _choose(engine: Engine | None, target: _Target, view: PackageView, execute: 
                 if sync.action == "copy":
                     sync_registry_tracker(engine, view, target.resolved.scope.package_dir(view.name), sync)
             raise
-    # A registry version also needs to be copied into the package root.
+    # A registry or store version also needs to be copied into the package root.
     if candidate.source == "registry":
         return candidate, CopyIn("registry", candidate.path, candidate.registry, candidate.fingerprint)
+    if candidate.source == "store":
+        return candidate, CopyIn("store", candidate.path)
     return candidate, None
 
 
@@ -1086,6 +1127,8 @@ def _uninstall(engine: Engine, target: _Target) -> PackageResult:
         question = f"Delete {purge['package_root']} including its data folder {purge['data']}?"
         if lost:
             question += f" The App of {', '.join(lost)} cannot be rebuilt (no download_url or script): it is lost for good."
+        if purge["packed"]:
+            question += f" The packed versions {', '.join(purge['packed'])} are deleted too."
         _confirm(engine, question)
     # Hand the executor the plan; an uninstall has no chosen manifest, so an empty one stands in.
     chosen = Chosen(Candidate(view.installed.version if view.installed else "", "local", view.path), Manifest(ManifestKind.VERSION))
@@ -1131,7 +1174,7 @@ def _cleanup(engine: Engine, target: _Target) -> PackageResult:
     if context.mode is Mode.SYSTEM:
         # An elevated launcher refuses a gupkg that standard users can change, so it would not find it (design 21.3, 21.8).
         judge = context.system.directory_untrusted_reason if context.system is not None else (lambda folder: "cannot be judged")
-    return execute_cleanup(engine, view.path, cleanup_plan, launchers_find_gupkg(context.root, path_value, judge))
+    return execute_cleanup(engine, view, cleanup_plan, launchers_find_gupkg(context.root, path_value, judge))
 
 
 def _old_entries(engine: Engine, folder: Path) -> list[str]:
@@ -1237,14 +1280,13 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
     """Diagnose one package; with ``--fix`` run the repair plan for what can be repaired, then diagnose again."""
     # A verify needs a package to diagnose.
     request, resolved = target.request, target.resolved
-    context, settings = resolved.scope, resolved.settings
+    context = resolved.scope
     selection = resolved.resolved
     if selection is None:
         raise NotFound(f"{request.selector} was not found")
     view = selection.view
-    record_manifest = bool(settings["install.record_manifest"])
     owners = target.names.index().owners(view.name)
-    diagnosis = diagnose(engine.system, view, mode=context.mode, record_manifest=record_manifest, owners=owners)
+    diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners)
     # With ``--fix``, run the repair plan for the fixable problems, then diagnose the repaired package again.
     fixed: list[str] = []
     if request.fix and diagnosis.installed and diagnosis.fixable:
@@ -1254,14 +1296,16 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
             _rewrite_launchers(view)
         # The repair runs as a "repair" request sharing the name index; a failed repair is the result.
         if any(item.fixable and item.kind != "launchers" for item in diagnosis.problems):
-            fixing = _Target(replace(request, operation="repair", fix=False), resolved, target.catalog)
+            # Files that differ are taken from App.7z, which is the only reason they can be fixable.
+            damaged = any(item.fixable and item.kind.startswith("app-") for item in diagnosis.problems)
+            fixing = _Target(replace(request, operation="repair", fix=False, refresh=damaged), resolved, target.catalog)
             fixing.names = target.names
             outcome = _repair(engine, fixing, diagnosis)
             if not outcome.ok:
                 return outcome
         # Diagnose the repaired package again so the result shows what is left.
         view = target.catalog.describe(view.name)
-        diagnosis = diagnose(engine.system, view, mode=context.mode, record_manifest=record_manifest, owners=owners)
+        diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners)
     return _verify_result(view, context, diagnosis, fixed)
 
 

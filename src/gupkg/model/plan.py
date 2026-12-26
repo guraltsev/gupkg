@@ -52,7 +52,7 @@ from .manifest import INSTALLER_LABEL
 from .state import Effect
 
 # Every operation a ``Request`` may name.
-OPERATIONS = ("install", "update", "switch", "uninstall", "cleanup", "repair", "verify", "link")
+OPERATIONS = ("install", "update", "switch", "uninstall", "cleanup", "repair", "verify", "link", "pack", "accept", "persist")
 
 # The phases of an install-like plan, in order (design 13.1).
 INSTALL_PHASES = ("Resolve", "Fetch", "Verify", "Unpack", "Prepare", "Activate", "Integrate", "Finish")
@@ -176,6 +176,10 @@ class Request:
         (``OVERWRITE_KINDS``).
     refresh_recipe : bool
         ``update --refresh-recipe``: replace the package's own update recipe with the followed registry's, keeping the old one.
+    full : bool
+        ``verify --files``: read every file of ``App`` rather than only those whose size or time changed.
+    paths : tuple of str
+        ``persist``: the paths below ``App`` that hold data.
     """
 
     operation: str
@@ -194,6 +198,8 @@ class Request:
     unlink: bool = False
     overwrite: tuple[str, ...] = ()
     refresh_recipe: bool = False
+    full: bool = False
+    paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Refuse an operation the engine does not know and a negative or non-integer ``keep``.
@@ -411,8 +417,8 @@ class PopulatePlan:
 class CopyIn:
     """A version directory that is copied into the package root before the install.
 
-    ``origin`` is ``registry`` (a pinned version of a followed registry), ``distribution`` (a folder
-    outside every root, design 21.4) or ``tracker`` (the registry's tracker alone).
+    ``origin`` is ``registry`` (a pinned version of a followed registry), ``store`` (a packed version of a store),
+    ``distribution`` (a folder outside every root, design 21.4) or ``tracker`` (the registry's tracker alone).
 
     Methods
     -------
@@ -422,7 +428,7 @@ class CopyIn:
     Attributes
     ----------
     origin : str
-        ``registry``, ``distribution`` or ``tracker``.
+        ``registry``, ``store``, ``distribution`` or ``tracker``.
     source : Path
         The folder that is copied.
     registry : str | None

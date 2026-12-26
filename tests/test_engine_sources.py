@@ -264,8 +264,8 @@ def test_a_shipped_app_without_a_url_cannot_be_recovered(world: World) -> None:
 
 
 @pytest.mark.parametrize("opt_out", ["package", "global", "none"], ids=["package", "global", "none"])
-def test_verify_reports_a_modified_app_file_unless_the_fingerprint_is_switched_off(world: World, opt_out: str) -> None:
-    """A changed file of a shipped App is reported; `record_manifest = false` (package) or the global switch silences it."""
+def test_verify_reports_a_modified_app_file_whatever_an_older_gupkg_was_told(world: World, opt_out: str) -> None:
+    """A changed file of a shipped App is reported; `record_manifest = false` is accepted and has no effect any more."""
     top = "record_manifest = false\n" if opt_out == "package" else ""
     if opt_out == "global":
         world.write_app_settings(tables="[install]\nrecord_manifest = false\n")
@@ -276,8 +276,7 @@ def test_verify_reports_a_modified_app_file_unless_the_fingerprint_is_switched_o
     result = world.one("verify", "tool")
 
     reported = [item["kind"] for item in result.details["problems"]]
-    assert ("app-modified" in reported) == (opt_out == "none")
-    assert result.ok == (opt_out != "none")
+    assert "app-modified" in reported and not result.ok
 
 
 def test_a_repair_never_blesses_a_file_that_was_changed_since_the_install(world: World) -> None:

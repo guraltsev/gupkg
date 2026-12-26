@@ -11,6 +11,7 @@ Usage and API
 -------------
 ``hand_back(system, app, data_dir, persist)`` copies persisted state out of the outgoing ``App`` into ``data``;
 ``hand_over(system, app, data_dir, persist)`` links or copies it into the incoming ``App``;
+``copy_whole(source, target)`` copies a file or folder so that *target* is complete or absent;
 ``create_markers(app, manifest)`` creates the ``[portable] markers`` of a portable package in a staged ``App``. ``PortableError`` reports a persisted path that would leave ``App`` or ``data``.
 
 Implementation Approach
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -81,11 +83,11 @@ def hand_back(system: System, app: Path, data_dir: Path, persist: Sequence[str])
         if source.is_file():
             if os.path.lexists(target) and (target.is_dir() or is_reparse_point(target)):
                 raise PortableError(f"'{item}' is a file in the application but a folder in {data_dir}; nothing was changed")
-            write_bytes_atomic(target, source.read_bytes())
+            _replace_file(target, source.read_bytes())
             saved.append(item)
         # A folder the data folder lacks is copied whole.
         elif source.is_dir() and not target.exists():
-            shutil.copytree(source, target, symlinks=True)
+            copy_whole(source, target)
             saved.append(item)
         # An existing folder is merged, refusing a type clash first.
         elif source.is_dir():
@@ -97,12 +99,42 @@ def hand_back(system: System, app: Path, data_dir: Path, persist: Sequence[str])
     return saved
 
 
-def hand_over(system: System, app: Path, data_dir: Path, persist: Sequence[str]) -> list[str]:
+def copy_whole(source: Path, target: Path) -> None:
+    """Copy a file or folder to *target*, which does not exist, under another name first: a half copy never has the name of the data.
+
+    Parameters
+    ----------
+    source : Path
+        The file or folder. Links in it are copied as links.
+    target : Path
+        Its new place.
+
+    Raises
+    ------
+    OSError
+        If something cannot be copied; *target* does not exist then.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    copy = target.with_name(scratch_name(target.name))
+    try:
+        if source.is_dir():
+            shutil.copytree(source, copy, symlinks=True)
+        else:
+            shutil.copy2(source, copy)
+        os.rename(copy, target)
+    except BaseException:
+        if os.path.lexists(copy):
+            remove_tree(copy)
+        raise
+
+
+def hand_over(system: System, app: Path, data_dir: Path, persist: Sequence[str], inner: Sequence[str] = ()) -> list[str]:
     """Make *app* use the saved state in *data_dir*, and return what was linked or copied in.
 
     The first population migrates the vendor's default: an item that exists in ``app`` and not in ``data`` moves
     into ``data``. An item that exists in both keeps the saved state (the one in ``app`` is replaced). A saved
-    folder becomes a junction inside ``app``, a saved file is copied in.
+    folder becomes a junction inside ``app``, a saved file is copied in. A folder of which only parts were persisted until now first gets
+    the files of ``app`` that it lacks.
 
     Parameters
     ----------
@@ -114,6 +146,8 @@ def hand_over(system: System, app: Path, data_dir: Path, persist: Sequence[str])
         The package ``data`` folder that holds the saved state.
     persist : sequence of str
         The ``[portable] persist`` items, relative to ``App``.
+    inner : sequence of str
+        Paths that other versions persist, which may lie below an item.
 
     Returns
     -------
@@ -145,6 +179,8 @@ def hand_over(system: System, app: Path, data_dir: Path, persist: Sequence[str])
                     continue
                 system.remove_link(link)
             else:
+                if link.is_dir() and saved.is_dir() and _has_only(saved, data_dir, [part for part in inner if part.startswith(item + "/")]):
+                    _add_missing(link, saved)
                 remove_tree(link)
         # Link a saved folder, or copy a saved file, into the incoming App.
         link.parent.mkdir(parents=True, exist_ok=True)
@@ -228,6 +264,26 @@ def _confined(base: Path, relative: str) -> Path:
     return path
 
 
+def _replace_file(target: Path, content: bytes) -> None:
+    """Write *target* atomically, also over a read-only file."""
+    if target.is_file():
+        os.chmod(target, stat.S_IWRITE)
+    write_bytes_atomic(target, content)
+
+
+def _has_only(folder: Path, data_dir: Path, parts: Sequence[str]) -> bool:
+    """Tell whether every file of *folder* lies below one of *parts*, which are relative to *data_dir*."""
+    files = (Path(where, name).relative_to(data_dir).as_posix().casefold() for where, _, names in os.walk(folder) for name in names)
+    return bool(parts) and all(any(f"{file}/".startswith(f"{part.casefold()}/") for part in parts) for file in files)
+
+
+def _add_missing(source: Path, target: Path) -> None:
+    """Copy the files of *source* to *target* that are not there."""
+    shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True, ignore=lambda folder, names: [
+        name for name in names if (target / Path(folder).relative_to(source) / name).is_file()
+    ])
+
+
 def _merge_newer(source: Path, target: Path) -> int:
     """Copy the files of *source* into *target* when they are missing there or newer; return how many were copied.
 
@@ -256,6 +312,6 @@ def _merge_newer(source: Path, target: Path) -> int:
     # Write the planned copies, keeping the original timestamps so later merges compare correctly.
     for origin, other in plan:
         other.parent.mkdir(parents=True, exist_ok=True)
-        write_bytes_atomic(other, origin.read_bytes())
+        _replace_file(other, origin.read_bytes())
         os.utime(other, ns=(origin.stat().st_atime_ns, origin.stat().st_mtime_ns))
     return len(plan)

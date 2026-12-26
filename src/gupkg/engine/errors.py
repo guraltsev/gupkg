@@ -38,6 +38,7 @@ from ..model.manifest import ManifestError, NeedsNewerGupkg
 from ..model.scope import InputNeeded, ModeRefused
 from ..model.plan import EXIT_FAILED, EXIT_INTERNAL, EXIT_USER, PackageResult
 from ..model.settings import SettingsError
+from ..model.state import PackageFilesError
 from ..selfmgmt.elevation import UntrustedLocationError
 from ..services.hooks import HookError
 from ..services.http import HttpError
@@ -50,6 +51,7 @@ from .effects import EffectError
 from .installer import InstallerError
 from .locks import PackageBusy
 from .planner import PlanError
+from .packed import DamagedArchive, PackError
 from .portable import PortableError
 
 # (exception type, stable code, exit code): the first entry that matches wins. ``None`` means the exception class carries
@@ -83,6 +85,9 @@ _TABLE: tuple[tuple[type[BaseException], str, int | None], ...] = (
     (AppBuildError, "app-build-failed", EXIT_FAILED),
     (EffectError, "effect-error", EXIT_FAILED),
     (PortableError, "portable-error", EXIT_FAILED),
+    (PackError, "not-packed", EXIT_FAILED),
+    (DamagedArchive, "damaged-archive", EXIT_FAILED),
+    (PackageFilesError, "package-files", EXIT_FAILED),
     (OSError, "io-error", EXIT_FAILED),
 )
 

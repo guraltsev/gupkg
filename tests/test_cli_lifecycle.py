@@ -403,7 +403,7 @@ def test_a_failing_target_does_not_stop_the_rest_and_the_exit_code_is_the_failur
 
 
 def test_switch_goes_back_to_another_local_version(cli_world: CliWorld) -> None:
-    """switch activates an older local version of an installed package and plain update would not."""
+    """switch activates an older local version, and a plain update does not undo that; the newer version is taken by name."""
     cli_world.publish("tool", "1.0.0")
     cli_world.publish("tool", "2.0.0")
     assert cli_world.cli("install", "tool@1.0.0").code == 0
@@ -413,7 +413,8 @@ def test_switch_goes_back_to_another_local_version(cli_world: CliWorld) -> None:
 
     assert result.code == 0, result.err
     assert current(cli_world.user / "tool") == "1.0.0"
-    assert cli_world.cli("update", "tool").code == 0 and current(cli_world.user / "tool") == "2.0.0"
+    assert cli_world.cli("update", "tool").code == 0 and current(cli_world.user / "tool") == "1.0.0"
+    assert cli_world.cli("update", "tool@2.0.0").code == 0 and current(cli_world.user / "tool") == "2.0.0"
 
 
 def test_cleanup_removes_old_apps_only_when_asked(cli_world: CliWorld) -> None:

@@ -25,18 +25,19 @@ is read, except the machine state that the install record names.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..model.checksum import unverified_note
 from ..model.plan import effect_key
-from ..model.state import PackageView
+from ..model.state import PackageFilesError, PackageView
 from ..system.port import Mode, System
 from .effects import verify_each
 from ..launchers import VERSION_LAUNCHERS, launcher_text
 from ..services.fingerprint import FingerprintError, differing_files, file_digests, verify_directory
-from .fingerprint import aggregate_digest, app_files, diff_app
+from .filelog import NO_LOG, compare_app, is_self_updating, settled_log, skipped_paths
+from .packed import advice
 from .planner import provided_names
 from .receipts import read_receipt, receipt_checksum
 
@@ -108,7 +109,7 @@ class Diagnosis:
 
 
 def diagnose(
-    system: System, view: PackageView, *, mode: Mode, record_manifest: bool,
+    system: System, view: PackageView, *, mode: Mode, full: bool = False,
     owners: Mapping[tuple[str, str], str] | None = None,
 ) -> Diagnosis:
     """Diagnose one package.
@@ -121,8 +122,8 @@ def diagnose(
         The package, built without verifying effects.
     mode : Mode
         The run's mode (a system-mode run does not read the user's environment).
-    record_manifest : bool
-        The global ``install.record_manifest`` setting; when off, ``App`` files are not compared.
+    full : bool
+        Read every file of ``App``; otherwise only those whose size or time differs from the log.
     owners : mapping, optional
         Which other installed package provides each name (``planner.name_owners``); a name the package's record shares with
         another package is reported as a ``name-conflict`` problem. Nothing is changed.
@@ -142,6 +143,8 @@ def diagnose(
     if current.status not in ("absent", "valid"):
         problems.append(Problem("current", current.problem or f"current is {current.status}"))
     problems.extend(Problem("record", text) for text in view.problems)
+    if view.kept.hold_problem is not None:
+        notes.append(Problem("hold", view.kept.hold_problem))
     if current.status == "absent" and view.local.versions and view.record is not None and view.record.effects:
         problems.append(Problem("current-missing", _current_missing_text(view)))
     if view.installed is None:
@@ -152,7 +155,7 @@ def diagnose(
     state = view.local.version(version)
     manifest = state.manifest if state is not None else None
     if not view.installed.app_populated:
-        recoverable = bool(manifest is not None and manifest.source.recoverable)
+        recoverable = bool(manifest is not None and (manifest.source.recoverable or state.packed))
         problems.append(Problem(
             "app-missing", view.installed.app_problem or f"the App of {version} is missing or empty", recoverable,
         ))
@@ -182,9 +185,10 @@ def diagnose(
         notes.append(Problem("receipt", receipt.problem))
     elif receipt.data is not None:
         notes.extend(_receipt_notes(receipt.data, view))
-        if view.installed.app_populated and record_manifest:
-            problems.extend(_app_problems(receipt.data, view, state, manifest))
     if state is not None and manifest is not None:
+        if view.installed.app_populated:
+            found = _app_problems(view, state, full)
+            (notes if found and found[0].kind == "no-log" else problems).extend(found)
         problems.extend(_registry_problems(view, version, state.path, manifest))
     return Diagnosis(True, tuple(problems), tuple(notes), frozenset(drifted))
 
@@ -250,54 +254,33 @@ def _receipt_notes(data: dict, view: PackageView) -> list[Problem]:
     return notes
 
 
-def _app_problems(data: dict, view: PackageView, state, manifest) -> list[Problem]:
-    """Compare the files of the active ``App`` with the fingerprint recorded at install time (decision D41)."""
-    # Nothing to compare when no App fingerprint was recorded at install time.
-    app_record = data.get("app")
-    if not isinstance(app_record, dict) or not app_record.get("recorded"):
-        return []
-
-    # Files that the package persists legitimately change, so they are not compared.
-    skip: tuple[str, ...] = ()
-    if manifest is not None and manifest.portable is not None:
-        skip = manifest.portable.persist
-    # Large Apps record only one digest and take the separate path.
-    app = Path(view.installed.path) / "App"
-    if not isinstance(app_record.get("files"), dict):
-        return _large_app_problems(app_record, app, view, skip)
-
-    # Diff the files on disk against the recorded hashes.
+def _app_problems(view: PackageView, state, full: bool) -> list[Problem]:
+    """Compare the active ``App`` with its file log (decision D41): a difference is a fault, because ``App`` holds only the program."""
     try:
-        modified, missing, extra = diff_app(app, {str(k): str(v) for k, v in app_record["files"].items()}, skip)
+        skip = skipped_paths(state.manifest, view.local.kept)
+    except PackageFilesError as error:
+        return [Problem("package-files", str(error))]
+    if is_self_updating(view.name, state.name):
+        return []
+    try:
+        log, why = settled_log(view.path, state.name, skip)
+        changed = compare_app(state.path / "App", log, skip, full=full) if log is not None else None
     except OSError as error:
-        return [Problem("app-unreadable", f"The App of {view.installed.version} cannot be read: {error}")]
-    # Report each kind of difference, naming at most ten files.
+        return [Problem("app-unreadable", f"The App of {state.name} cannot be compared with its file log: {error}")]
+    if log is None:
+        if why == NO_LOG:
+            return [Problem("no-log", f"{view.name} {state.name}: {why}; `gupkg pkg accept {view.name}` makes one of the files as they are now")]
+        return [Problem("app-modified", f"{view.name} {state.name}: {why}. {advice(view.name, state.name)}", state.packed)]
+
+    # One problem per kind of difference, each naming at most ten files; the last one says what can be done.
     found = []
-    for kind, names, text in (("modified", modified, "changed"), ("missing", missing, "deleted"), ("extra", extra, "added")):
+    for kind, names, text in (("modified", changed.modified, "changed"), ("missing", changed.missing, "deleted"), ("extra", changed.extra, "added")):
         if names:
             shown = ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
-            found.append(Problem(f"app-{kind}", f"files of the App were {text} since the install: {shown}"))
+            found.append(Problem(f"app-{kind}", f"files of the App were {text} since the install: {shown}", state.packed))
+    if found:
+        found[-1] = Problem(found[-1].kind, f"{found[-1].message}. {advice(view.name, state.name)}", state.packed)
     return found
-
-
-def _large_app_problems(app_record: dict, app: Path, view: PackageView, skip: Sequence[str]) -> list[Problem]:
-    """Compare an ``App`` whose file list was not recorded (too many files) by its one digest; the files cannot be named."""
-    # Only a record that deliberately omitted its file list can be compared by digest.
-    fingerprint = app_record.get("fingerprint")
-    if not app_record.get("files_omitted") or not isinstance(fingerprint, str):
-        return []
-
-    # Persisted data changes the digest legitimately, so the comparison is skipped.
-    if skip:
-        return [Problem("receipt", f"the App of {view.installed.version} has too many files to list and persists data, so it is not compared")]
-    # Recompute the one digest of the App and compare.
-    try:
-        found = aggregate_digest(app_files(app))
-    except OSError as error:
-        return [Problem("app-unreadable", f"The App of {view.installed.version} cannot be read: {error}")]
-    if found == fingerprint.lower():
-        return []
-    return [Problem("app-modified", f"the App of {view.installed.version} differs from its install fingerprint (too many files to name which)")]
 
 
 def _registry_problems(view: PackageView, version: str, directory: Path, manifest) -> list[Problem]:

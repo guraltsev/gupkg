@@ -44,6 +44,9 @@ RESERVED_NAMES = frozenset({CURRENT_DIR_NAME, TRACKER_DIR_NAME, DATA_DIR_NAME})
 # The manifest file that makes a directory a version or tracker directory.
 MANIFEST_NAME = "pkg.toml"
 
+# The packed form of a version's ``App``, beside its ``pkg.toml``.
+ARCHIVE_NAME = "App.7z"
+
 # Characters that are never part of a version name: path syntax, control characters (C0 and C1), line and
 # paragraph separators, zero-width and bidirectional controls, and the byte order mark.
 _UNSAFE_NAME_CHARACTERS = re.compile(
@@ -278,6 +281,8 @@ def compare_versions(left: str, right: str) -> int:
     -1
     >>> compare_versions("1.0", "1.0.local.1")
     -1
+    >>> compare_versions("v1.0", "2.0"), compare_versions("v1.0", "1.0")
+    (-1, 0)
     """
     # Split off the local revisions and compare the main identifiers first.
     left_upstream, left_local = split_version(left)
@@ -373,7 +378,8 @@ def _identifier(token: str) -> int | str:
 
 def _parse_upstream(upstream: str) -> tuple[list[int | str], list[int | str] | None]:
     """Return the main identifiers and the prerelease identifiers (``None`` when stable)."""
-    upstream = upstream.strip().split("+", 1)[0]
+    # `v1.0` is another spelling of `1.0`; read as a word it would be newer than every number.
+    upstream = re.sub(r"^[vV](?=\d)", "", upstream.strip().split("+", 1)[0])
     prerelease = None
     main_part = upstream
     if "-" in upstream:

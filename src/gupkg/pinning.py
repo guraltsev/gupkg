@@ -10,6 +10,7 @@ Usage and API
 ``pin_hash(version_dir, record)`` edits ``<version_dir>\\pkg.toml`` and returns a ``PinResult``;
 ``pin_text(text, record)`` is the same edit on text. ``record`` is the receipt's
 ``ChecksumRecord`` (``gupkg.model.checksum.parse_checksum_record``). Errors are ``PinError``.
+``replace_source_keys(text, values)`` is the line edit itself, which ``gupkg.packing`` uses too.
 
 Implementation Approach
 -----------------------
@@ -24,6 +25,7 @@ A manifest that already carries a different hash is a conflict, never overwritte
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,8 +37,6 @@ from .model.manifest import ManifestError, ManifestKind, manifest_to_data, parse
 _SOURCE_HEADER = re.compile(r"^[ \t]*\[source\][ \t]*(#.*)?$")
 # Matches the start of any table header, which ends the ``[source]`` table.
 _ANY_HEADER = re.compile(r"^[ \t]*\[")
-# Matches an existing ``sha256`` / ``sha256_from`` key line, which pinning replaces.
-_KEY = {"sha256": re.compile(r"^[ \t]*sha256[ \t]*=", re.IGNORECASE), "sha256_from": re.compile(r"^[ \t]*sha256_from[ \t]*=")}
 
 
 class PinError(ValueError):
@@ -146,7 +146,7 @@ def pin_text(text: str, record: ChecksumRecord) -> PinResult:
         )
 
     # Edit the text, then prove the edit: the data must differ from the old data in exactly the two pinned keys.
-    new_text = _insert(text, observed)
+    new_text = replace_source_keys(text, {"sha256": f'"{observed}"', "sha256_from": '"manual"'})
     try:
         after = parse_manifest(new_text, ManifestKind.VERSION)
     except ManifestError as error:
@@ -195,19 +195,39 @@ def pin_hash(version_dir: Path, record: ChecksumRecord) -> PinResult:
     return result
 
 
-# --- supporting helpers ---
+def replace_source_keys(text: str, values: Mapping[str, str]) -> str:
+    """Return *text* with the keys of *values* set in its ``[source]`` table, everything else kept as written.
 
+    The edit is made line by line, so the caller parses the result and compares it with what it expects.
 
-def _insert(text: str, observed: str) -> str:
-    """Insert the two keys after the ``[source]`` header, replacing a key that is already there."""
+    Parameters
+    ----------
+    text : str
+        The content of a ``pkg.toml``.
+    values : mapping
+        Key to value, the value spelled as TOML. A key that is already in the table is replaced.
+
+    Returns
+    -------
+    str
+        The edited text, in the file's own line ending; the keys come first in the table.
+
+    Raises
+    ------
+    PinError
+        If the text has no ``[source]`` table header.
+    """
     # Locate the ``[source]`` table: from its header to the next header or the end of the file.
     lines = text.splitlines(keepends=True)
     newline = "\r\n" if "\r\n" in text else "\n"
     start = next((index for index, line in enumerate(lines) if _SOURCE_HEADER.match(line.rstrip("\r\n"))), None)
     if start is None:
-        raise PinError("pkg.toml has no [source] table of its own; add sha256 by hand")
+        raise PinError("pkg.toml has no [source] table of its own; edit it by hand")
     end = next((index for index in range(start + 1, len(lines)) if _ANY_HEADER.match(lines[index])), len(lines))
-    # Drop any old hash keys and put the two pinned keys first in the table, in the file's own line ending.
-    kept = [line for line in lines[start + 1:end] if not any(pattern.match(line) for pattern in _KEY.values())]
-    added = [f'sha256 = "{observed}"{newline}', f'sha256_from = "manual"{newline}']
-    return "".join(lines[:start + 1] + added + kept + lines[end:])
+
+    # Drop the old lines of these keys and put the new ones first in the table.
+    old = re.compile(rf"^[ \t]*({'|'.join(map(re.escape, values))})[ \t]*=", re.IGNORECASE)
+    kept = [line for line in lines[start + 1:end] if not old.match(line)]
+    added = [f"{key} = {value}{newline}" for key, value in values.items()]
+    header = lines[start] if lines[start].endswith("\n") else lines[start] + newline
+    return "".join([*lines[:start], header, *added, *kept, *lines[end:]])

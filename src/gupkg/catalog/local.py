@@ -41,6 +41,7 @@ from ..model.state import (
     VersionState,
 )
 from ..model.version import (
+    ARCHIVE_NAME,
     CURRENT_DIR_NAME,
     MANIFEST_NAME,
     TRACKER_DIR_NAME,
@@ -49,6 +50,7 @@ from ..model.version import (
 )
 from ..pkgcheck import check_directory
 from ..system.port import System
+from .packagefiles import read_package_files
 
 # The marker file that turns a folder into a grouping folder.
 GROUP_MARKER = "gupkg-dir.toml"
@@ -474,7 +476,7 @@ def scan_package(path: Path, system: System) -> LocalState:
 
     # Oldest first, by the version ordering of 0.17.
     versions.sort(key=cmp_to_key(lambda left, right: compare_versions(left.name, right.name)))
-    return LocalState(path, tuple(versions), tracker, read_current(path, system))
+    return LocalState(path, tuple(versions), tracker, read_current(path, system), read_package_files(path))
 
 
 def manifest_text_hash(manifest: Path) -> str | None:
@@ -505,7 +507,7 @@ def _link_problems(directory: Path, names: tuple[str, ...]) -> list[str]:
 def _scan_version(directory: Path) -> VersionState:
     """Validate one version directory; a link inside it is a problem and is never read."""
     # Links among the files gupkg reads are problems; only a link-free directory is checked further.
-    problems = _link_problems(directory, (MANIFEST_NAME, "App", "App.info", "pkg.local"))
+    problems = _link_problems(directory, (MANIFEST_NAME, "App", ARCHIVE_NAME, "App.files", "App.info", "pkg.local"))
     manifest = None
     if not problems:
         try:
@@ -516,7 +518,7 @@ def _scan_version(directory: Path) -> VersionState:
             problems = list(report.errors)
             manifest = report.manifest
 
-    # Pinned means the manifest parsed; populated means ``App`` holds something.
+    # Pinned means the manifest parsed; populated means ``App`` holds something; packed that ``App.7z`` has its files.
     return VersionState(
         directory.name,
         directory,
@@ -525,6 +527,7 @@ def _scan_version(directory: Path) -> VersionState:
         problems=tuple(problems),
         manifest=manifest,
         pkg_toml_sha256=None if is_reparse_point(directory / MANIFEST_NAME) else manifest_text_hash(directory / MANIFEST_NAME),
+        packed=not is_reparse_point(directory / ARCHIVE_NAME) and (directory / ARCHIVE_NAME).is_file(),
     )
 
 

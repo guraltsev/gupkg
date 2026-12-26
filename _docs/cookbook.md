@@ -143,7 +143,9 @@ gupkg switch <name> <older-version>
 ```
 
 `switch` activates another local version and repairs the integration for it. Old
-versions are kept until `gupkg cleanup`. The version you switch away from stays `available`.
+versions are kept until `gupkg cleanup`. The version you switch away from stays, and
+`gupkg update` does not go back to it: it waits for something newer. `gupkg update <name>@<version>`
+takes it again. If the older version is packed (`App.7z`), `switch` unpacks it first.
 
 ## Repair a machine
 
@@ -190,6 +192,52 @@ the same program with the same arguments make one shortcut (the first found); th
 be writable by your account, because
 gupkg keeps its state in `<root>\.gupkg`.
 
+## Keep old versions, but small
+
+```bat
+gupkg pkg pack gimp                    :: every old version: App becomes App.7z; hours for a large game
+gupkg pkg pack gimp@3.0                :: only this one
+gupkg pkg pack --all                   :: the old versions of every package
+gupkg switch gimp 3.0                  :: go back: unpacks it, needs no network, then deletes the archive
+```
+
+To keep a copy on another drive, copy the packed version folder to `E:\Backup\gimp\3.0`; `gupkg install E:\Backup\gimp\3.0` installs it from there.
+
+Close the old version first. If it still runs, the archive is made and its `App` stays; `gupkg cleanup gimp` deletes that later.
+Going back and then forward again means packing again.
+
+## Move saves and settings out of a program's folder
+
+```bat
+gupkg verify Teardown                  :: play once, then look: what it lists as added or changed is probably data
+gupkg pkg persist Teardown saves options.xml
+```
+
+They are now in `<package>\data`, every version uses them, and `verify` is quiet. If it lists something you changed on purpose, such
+as a mod, use `gupkg pkg accept Teardown` instead.
+
+## Pack games into archives and install them from there
+
+```bat
+gupkg --root C:\Games settings set store.paths "['D:\GameStore', 'E:\Archive']"   :: once: where packed games are kept, in order
+cd C:\Games\Teardown\v1.0
+gupkg pkg pack -o D:\GameStore                          :: hours for a large game; App is not deleted
+rmdir /s /q App                                         :: optional: free the space
+gupkg --root C:\Games install Teardown@v1.0             :: bring it back
+gupkg --root C:\Games install Teardown                  :: on another machine whose root has the same stores: the newest version
+gupkg --root C:\Games update Teardown                   :: go to a newer version that is in a store
+```
+
+Close the game and its launcher first: a file that is locked or changes meanwhile fails the command, and nothing is kept.
+Compressing with the 2048 MB dictionary needs about 21 GB of memory (a smaller one is used on a machine with less), and unpacking
+needs up to the size of the dictionary.
+
+- To release a new version of a game to your other machines, adopt it as a new version folder, pack it, and run `gupkg update` there.
+- `-o F:\Stick` packs into a folder that is not a store. `gupkg install F:\Stick\Teardown\v1.0` installs from it.
+- Saves, settings and mods that change in `App` after packing are not in the archive. Copy them before you delete `App`.
+- A store may be moved or copied as a whole; correct `store.paths` and nothing else.
+- To pack again, move the old archive and the version folder in the store away first; nothing there is overwritten.
+
 ## Pin a hash after an unverified install
 
 ```bat
@@ -215,7 +263,9 @@ gupkg cleanup                          :: the run's root: non-current Apps, rece
 gupkg cleanup --bundled                :: also drop bundled gupkg copies in version directories (where `gupkg-location` or `PATH` would find another gupkg)
 ```
 
-Recoverable `App` folders are dropped; shipped ones and the active one never are.
+Recoverable `App` folders are dropped; shipped ones and the active one never are, nor one whose files changed, that is in use, or
+whose download has no checksum in `pkg.toml` (the vendor may have replaced the file). Pack those: `gupkg pkg pack <name>`. Of a version with both `App` and `App.7z` the one
+that is not needed goes, once both are known to be good.
 `[cleanup] auto = true` in the settings makes `gupkg-manager update --all` clean up
 afterwards.
 

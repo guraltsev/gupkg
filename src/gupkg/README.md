@@ -16,7 +16,7 @@ is `model` <- `catalog`, `services` <- `engine` <- `cli`, and nothing below
   `viewdata.py` builds the typed documents of `list`, `info` and `registry status`
   (the dataclasses of `report/documents.py`; the UI programs read `list`, `info` and `registry status` in-process as those same typed objects, read the `--plan` document with `read_plan`, and still parse result documents with their own handling: `read_results` has no UI consumer yet),
   `settingsedit.py` writes one settings file, `authoring.py` is `pkg new`, `pkg
-  export` and `pkg bundle`, and `report/results.py` builds the result, plan and
+  export` and `pkg bundle`, `packing.py` is `pkg pack -o`, and `report/results.py` builds the result, plan and
   error documents (the public machine contract, `"api": 3`) and the text of
   `list`, `info` and `--plan`.
 - `core.py`: `ConfigValidationError`, `read_toml_file` and the atomic writers.
@@ -25,7 +25,7 @@ is `model` <- `catalog`, `services` <- `engine` <- `cli`, and nothing below
   the checksum rules (`checksum.py`: the known hashes of one version, `checksum-changed`) and the plan and result types (`plan.py`).
 - `catalog/`: discovery and joins over the run's root and its registry caches; the
   only place package state is derived (`catalog.py`), the install record
-  (`record.py`) and the registry cache (`registry.py`).
+  (`record.py`), the package's own `persist.toml` and `hold.toml` (`packagefiles.py`) and the registry cache (`registry.py`).
 - `report/`: what a run reports. `events.py` defines the frozen event
   dataclasses (the JSON contract of the `.jsonl` logs and the events file), the
   active reporter in a `ContextVar`, `emit()` and the `phase`/`package_scope`
@@ -47,7 +47,9 @@ is `model` <- `catalog`, `services` <- `engine` <- `cli`, and nothing below
   `planner.py` turns a package view into a plan, `executor.py` runs it,
   `appbuild.py` populates `App` atomically, `effects.py` applies, removes and
   verifies shortcuts, shims, environment values and `PATH` entries, `health.py`
-  is what `verify` reports, `lookup.py` is the look of `update` (run the recipe,
+  is what `verify` reports, `filelog.py` keeps `App.files` and compares `App` with it, `packed.py` packs and unpacks
+  `App.7z` and is the only code that deletes the files of a version that stays (`discard.py` does it safely),
+  `keeping.py` is `pkg pack`, `pkg accept` and `pkg persist`, `lookup.py` is the look of `update` (run the recipe,
   write and prepare the vendor's newer version; `--check-only` and
   `--download-only` stop here) and `lifecycle.py` has the entry points (`install`,
   `update`, `switch`, `uninstall`, `cleanup`, `verify`, `repair`, `link`,

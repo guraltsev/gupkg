@@ -239,6 +239,8 @@ class WindowsSystem(WindowsLinks):
         Delete one ``.lnk`` file; an absent file is not an error.
     is_elevated
         Return whether this process may hold an elevated token; unreadable signals count as elevated.
+    physical_memory
+        Return the size of the machine's physical memory in bytes.
     scratch_directory
         Create a private temporary folder, yield it, and delete it (and whatever is left in it) on exit.
     process_id
@@ -509,6 +511,27 @@ class WindowsSystem(WindowsLinks):
         """
         with tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True) as folder:
             yield Path(folder)
+
+    def physical_memory(self) -> int:
+        """Return the bytes of physical memory that Windows can use.
+
+        Returns
+        -------
+        int
+            The memory in bytes.
+
+        Raises
+        ------
+        OSError
+            If Windows does not report it.
+        """
+        # GlobalMemoryStatusEx fills the structure only when its first field holds the structure's size.
+        status = _MemoryStatus()
+        status.dwLength = ctypes.sizeof(status)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return status.ullTotalPhys
 
     def process_id(self) -> int:
         """Return the id of this process.
@@ -1529,6 +1552,17 @@ def _response_parts(response: Any, requested: str) -> tuple[int, str, dict[str, 
         key = name.lower()
         collected[key] = f"{collected[key]}, {value}" if key in collected else value
     return int(status), requested, collected
+
+
+class _MemoryStatus(ctypes.Structure):
+    """Mirror the Windows structure ``MEMORYSTATUSEX``."""
+
+    _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD)] + [
+        (name, ctypes.c_ulonglong) for name in (
+            "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+            "ullAvailExtendedVirtual",
+        )
+    ]
 
 
 class _JobBasicLimits(ctypes.Structure):
