@@ -10,6 +10,7 @@ for administrator rights (manual).
 
 from __future__ import annotations
 
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -18,17 +19,26 @@ import pytest
 
 from gupkg.model.version import compare_versions
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
 import install_local  # noqa: E402
 
 
 @pytest.mark.unit
 def test_the_local_version_follows_the_existing_ones_and_gives_way_to_the_next_release() -> None:
     """Nothing installed is overwritten, and ``gupkg self update`` goes on to the next published version."""
-    version = install_local.next_version("1.1.23", ["1.1.22.local.9", "1.1.23", "1.1.23.local.1", "current"])
+    version = install_local.next_version("1.1.23", ["1.1.22.9", "1.1.23", "1.1.23.1", "current"])
 
-    assert version == "1.1.23.local.2"
+    assert version == "1.1.23.2"
     assert compare_versions("1.1.23", version) < 0 < compare_versions("1.1.24", version)
+
+
+@pytest.mark.unit
+def test_the_update_recipe_of_gupkg_can_read_a_local_version() -> None:
+    """The recipe compares the major number of the running version; one that it cannot read ends every later ``gupkg self update``."""
+    version = install_local.next_version("1.1.23", [])
+
+    assert runpy.run_path(str(ROOT / "src" / "pkg.local" / "releases.py"))["version_key"](version)[0] == 1
 
 
 @pytest.mark.process
@@ -50,13 +60,13 @@ def test_the_copy_holds_the_working_tree_and_declares_the_local_version(tmp_path
     (package / "deleted.py").unlink()
 
     # Act.
-    install_local.copy_source(root, tmp_path / "copy", "1.2.3.local.1")
+    install_local.copy_source(root, tmp_path / "copy", "1.2.3.1")
 
     # Assert.
     copied = tmp_path / "copy" / "src" / "gupkg"
     assert sorted(item.name for item in copied.iterdir()) == ["_version.py", "added.py", "edited.py"]
     assert (copied / "edited.py").read_text(encoding="utf-8") == "new"
-    assert '__version__ = "1.2.3.local.1"' in (copied / "_version.py").read_text(encoding="utf-8")
+    assert '__version__ = "1.2.3.1"' in (copied / "_version.py").read_text(encoding="utf-8")
 
 
 @pytest.mark.process

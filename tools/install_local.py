@@ -3,8 +3,8 @@
 Usage and API
 -------------
 ``python tools/install_local.py [--scope system|user] [--build-only]`` (or ``_scripts\\install-local.cmd``). The version is the
-declared one with a local number, such as ``1.1.23.local.2``: it is newer than 1.1.23 and older than 1.1.24, so the next release
-replaces it. ``gupkg switch gupkg VERSION`` goes back to any version that is still in the root.
+declared one with a fourth number, such as ``1.1.23.2``: it is newer than 1.1.23 and older than 1.1.24, so the next release
+replaces it. It has only numbers, because the update recipe in an existing root reads the running version as numbers. ``gupkg switch gupkg VERSION`` goes back to any version that is still in the root.
 
 Implementation Approach
 -----------------------
@@ -97,12 +97,12 @@ def next_version(declared: str, taken: Iterable[str]) -> str:
 
     Examples
     --------
-    >>> next_version("1.2.0", ["1.2.0", "1.2.0.local.2", "1.1.0.local.7"])
-    '1.2.0.local.3'
+    >>> next_version("1.2.0", ["1.2.0", "1.2.0.2", "1.1.0.7"])
+    '1.2.0.3'
     """
-    pattern = re.compile(re.escape(declared) + r"\.local\.([0-9]+)")
+    pattern = re.compile(re.escape(declared) + r"\.([0-9]+)")
     numbers = [int(match[1]) for match in map(pattern.fullmatch, taken) if match]
-    return f"{declared}.local.{max(numbers, default=0) + 1}"
+    return f"{declared}.{max(numbers, default=0) + 1}"
 
 
 def copy_source(root: Path, target: Path, version: str) -> None:
