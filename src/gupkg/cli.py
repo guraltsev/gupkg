@@ -619,7 +619,7 @@ def _session(run: _Run, command: str, stop_path: Path | None) -> RunSession:
         events_name=getattr(args, "events_file", None),
         keep_runs=settings["logs.keep_runs"],
         keep_days=settings["logs.keep_days"],
-        fallback_base=running_gupkg_logs_base(),
+        fallback_base=running_gupkg_logs_base(root=run.scope.root),
         settings_layers=[item.name for item in run.layers if item.status == "applied"],
         stop_file=str(stop_path) if stop_path is not None else None,
     )

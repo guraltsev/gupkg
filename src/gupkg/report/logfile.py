@@ -115,18 +115,20 @@ def validate_log_file_name(name: str) -> str:
     return name
 
 
-def running_gupkg_logs_base(package_directory: Path | None = None) -> Path | None:
+def running_gupkg_logs_base(package_directory: Path | None = None, *, root: Path | None = None) -> Path | None:
     """Return the folder whose ``.gupkg\\logs`` receives logs of a run that acts on no package.
 
     A bundled gupkg (``<root>\\<package>\\<version>\\gupkg\\gupkg\\...``) logs into its own
     package's folder. An installed gupkg (``<root>\\gupkg\\<version>\\App\\gupkg\\...``)
-    logs into its root's data directory. Any other layout, such as a source
+    logs into the data directory of *root*, which need not be the root it is installed in. Any other layout, such as a source
     checkout, has no place to log, and ``None`` is returned.
 
     Parameters
     ----------
     package_directory : Path, optional
         Directory of the running ``gupkg`` Python package; defaults to this one.
+    root : Path, optional
+        The root the run acts on; without it, the root an installed gupkg is installed in.
 
     Returns
     -------
@@ -138,9 +140,9 @@ def running_gupkg_logs_base(package_directory: Path | None = None) -> Path | Non
     tree = package_dir.parent
     version_dir = tree.parent
 
-    # An installed gupkg runs from the package's App folder: root = three levels up.
+    # An installed gupkg runs from the package's App folder: its own root is three levels up.
     if tree.name.lower() == "app" and (version_dir / "pkg.toml").is_file():
-        return version_dir.parent.parent
+        return root if root is not None else version_dir.parent.parent
 
     # A bundled gupkg sits in the version directory's ``gupkg`` folder: its package is two levels up.
     if tree.name.lower() == "gupkg" and (version_dir / "pkg.toml").is_file():

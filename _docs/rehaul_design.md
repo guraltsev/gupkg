@@ -2101,7 +2101,7 @@ Rendering rules (issue 039; `gupkg.report.layout` lays out the lines for the CLI
 | a package's part of a run | `<root>\<name>\.gupkg\logs\` of that package (D26) |
 | the run as a whole: global information, with links to the package logs | `<root>\.gupkg\logs\` of the root it acts on: `C:\opt\.gupkg\logs\` (admin-only) for system mode, `<user root>\.gupkg\logs\` (default `%USERPROFILE%\opt\.gupkg\logs\`) for user mode |
 | a bundled gupkg's run that involves no package (`search`, `registry status`) | the logs of the package the bundled copy belongs to |
-| an installed gupkg's run that acts on no root | the data directory of the running gupkg's own root |
+| an installed gupkg's run that ends before any package starts (an unknown name) | `<root>\.gupkg\logs\` of the root it acts on, which need not be the root gupkg is installed in |
 
 - **Two files per run and location.** Each location gets
   `<UTC yyyymmddThhmmssZ>-<command>.log` (plain text, flushed per line, no

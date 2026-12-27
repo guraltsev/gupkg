@@ -12,6 +12,7 @@ import json
 import re
 import tomllib
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -473,13 +474,32 @@ def test_a_bundled_gupkg_run_with_no_package_logs_into_its_own_package(tmp_path:
 
     # A real run that names no package (an install of a path that is no package) logs in the bundle's package.
     world = CliWorld(tmp_path / "machine")
-    monkeypatch.setattr(cli, "running_gupkg_logs_base", lambda: package)
+    monkeypatch.setattr(cli, "running_gupkg_logs_base", lambda *, root: package)
     result = world.cli("install", str(tmp_path / "no-such-package"))
 
     assert result.code == 2
     [log] = _run_files(package, ".log")
     assert log.name.endswith("-install.log") and "ERROR:" in log.read_text(encoding="utf-8")
     assert result.out.rstrip().splitlines()[-1].strip() == f"Run log: {log}"
+
+
+def test_an_installed_gupkg_logs_a_run_that_found_no_package_in_the_root_it_acts_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gupkg installed in the system root that works on another root logs there, not in the root it is installed in (a normal run may not write that)."""
+    own_root = tmp_path / "system"
+    installed = own_root / "gupkg" / "1.0.0" / "App" / "gupkg"
+    installed.mkdir(parents=True)
+    (own_root / "gupkg" / "1.0.0" / "pkg.toml").write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "running_gupkg_logs_base", partial(running_gupkg_logs_base, installed))
+    world = CliWorld(tmp_path / "machine")
+
+    result = world.cli("uninstall", "no-such-package")
+
+    assert result.code == 2
+    [log] = _run_files(world.user, ".log")
+    assert "ERROR:" in log.read_text(encoding="utf-8") and str(log) in result.out
+    assert not (own_root / ".gupkg").exists()
 
 
 # ---------------------------------------------------------------------------
