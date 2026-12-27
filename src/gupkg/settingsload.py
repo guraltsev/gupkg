@@ -49,6 +49,8 @@ SETTINGS_FILE_NAME = "settings.toml"
 # Labels reported as ``RootChoice.source``: what named the root of the run.
 # The root came from the ``--root`` option.
 SOURCE_ROOT_OPTION = "--root"
+# The root is the sandbox's own folder of the mode, ``DIR\\root\\<mode>`` of ``--sandbox DIR``.
+SOURCE_SANDBOX = "--sandbox"
 # The root is the one that the run's path targets stand in (``gupkg.scope`` finds it).
 SOURCE_TARGET = "the root the target is in"
 # The root is the one the installed system gupkg lives in.
@@ -183,12 +185,15 @@ def resolve_root(
     cli_layer: Mapping[str, Any] | None,
     env: Mapping[str, str],
     system: System,
+    sandbox: Path | None = None,
 ) -> RootChoice:
     """Return the root of a run in *mode*: the first source of its fallback chain that applies (design 6.1, D48).
 
     System mode: ``--root``, the installed system gupkg's root, ``[roots].system`` of ``$App\\settings.toml``, ``C:\\opt``.
     User mode: ``--root``, ``[roots].user`` of ``--settings``, the root the running gupkg is installed in (when it is not
     admin-only), ``[roots].user`` of ``$App\\settings.toml``, ``%USERPROFILE%\\opt``.
+    A sandbox run uses only the sources of its command line (``--root``, ``--settings``) and then ``DIR\\root\\<mode>`` of
+    ``--sandbox DIR``: every later source names a real root.
 
     Parameters
     ----------
@@ -205,6 +210,8 @@ def resolve_root(
         The environment, used to expand ``%NAME%``.
     system : System
         The boundary that says whether a folder is admin-only.
+    sandbox : Path, optional
+        ``--sandbox DIR``.
 
     Returns
     -------
@@ -236,14 +243,18 @@ def resolve_root(
 
     # Mode-specific sources come next: the installed system root, or --settings and the user install root.
     if mode == Mode.SYSTEM:
-        if installed_root is not None and _admin_only(Path(installed_root), system):
+        if sandbox is None and installed_root is not None and _admin_only(Path(installed_root), system):
             return RootChoice(Path(installed_root), SOURCE_INSTALLED_SYSTEM)
     else:
         found = _configured_root(cli_layer, mode, env, SOURCE_SETTINGS_OPTION)
         if found is not None:
             return RootChoice(found, SOURCE_SETTINGS_OPTION)
-        if installed_root is not None and not _admin_only(Path(installed_root), system):
+        if sandbox is None and installed_root is not None and not _admin_only(Path(installed_root), system):
             return RootChoice(Path(installed_root), SOURCE_INSTALLED_USER)
+
+    # A sandbox has its own root per mode, so a rehearsal never falls back to a real one.
+    if sandbox is not None:
+        return RootChoice(Path(sandbox).absolute() / "root" / str(mode), SOURCE_SANDBOX)
 
     # Fall back to the running gupkg's own settings, then to the built-in default for the mode.
     found = _configured_root(app_layer, mode, env, SOURCE_APP)

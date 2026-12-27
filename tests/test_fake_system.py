@@ -245,8 +245,10 @@ def test_sandbox_install_leaves_the_real_machine_alone_and_records_what_it_would
     # Assert: the real machine was not touched, and the sandbox state records what would have happened.
     captured = capsys.readouterr()
     state = json.loads((sandbox / "system.json").read_text(encoding="utf-8"))
-    app = str(machine.user_root / "tool" / "current" / "App")
+    app = str(sandbox / "root" / "user" / "tool" / "current" / "App")
     assert code == 0, captured.out + captured.err
+    # Without --root the package goes into the sandbox's own root, not into the root of the machine's settings.
+    assert Path(app).is_dir() and not (machine.user_root / "tool").exists()
     assert state["env"]["user"]["TOOL_HOME"]["value"] == app
     assert app in state["env"]["user"]["Path"]["value"]
     assert {entry["name"] for entry in state["registry_log"] if entry["operation"] == "read"} == {"Path"}
@@ -273,16 +275,18 @@ def test_sandbox_install_follows_the_elevated_flag_in_system_json(
     # Act: install as an ordinary user.
     normal = sandboxed(machine, sandbox, "install", str(version), "--yes")
     assert normal == 0, capsys.readouterr()
-    assert not (machine.system_root / "tool").exists() and (machine.user_root / "tool" / "current").exists()
+    roots = sandbox / "root"
+    assert not (roots / "system" / "tool").exists() and (roots / "user" / "tool" / "current").exists()
 
     # Elevate the sandbox in its state file, then install again.
     (sandbox / "system.json").write_text('{"elevated": true}\n', encoding="utf-8")
     code = sandboxed(machine, sandbox, "install", str(version), "--yes")
 
-    # Assert: the second install used the system root and the system variables.
+    # Assert: the second install used the sandbox's system root and the system variables, and neither root of the machine.
     state = json.loads((sandbox / "system.json").read_text(encoding="utf-8"))
     assert code == 0, capsys.readouterr()
-    assert "TOOL_HOME" in state["env"]["system"] and (machine.system_root / "tool" / "current").exists()
+    assert "TOOL_HOME" in state["env"]["system"] and (roots / "system" / "tool" / "current").exists()
+    assert not (machine.system_root / "tool").exists() and not (machine.user_root / "tool").exists()
     assert (sandbox / "bin" / "system" / "tool.exe").is_file()
 
 

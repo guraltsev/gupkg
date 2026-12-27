@@ -44,7 +44,7 @@ Dependency rules:
   records and elevation state in memory, uses real temporary folders for files and serves URLs from a fixture map.
 - **Plans are data.** Planner tests assert on `InstallPlan`; executor tests run a plan against `FakeSystem` and assert on files,
   environment, shortcut records and receipts. Nothing patches module attributes.
-- **Sandbox mode.** `gupkg --sandbox DIR ...` runs the real command line with `FakeSystem` persisted under `DIR`; manual checks and `pkg check
+- **Sandbox mode.** `gupkg --sandbox DIR ...` runs the real command line with `FakeSystem` persisted under `DIR`, on the root `DIR\root\<mode>` unless the command names another; manual checks and `pkg check
   --install` use it.
 - **Fixtures** (archives, HTTP pages, trackers) are built or written for the test and kept small; no test uses the network and no test
   copies another repository's data. The packages of the real registry are tested in the registry repository (`gupkg-registry`); its

@@ -175,7 +175,7 @@ def add_root_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--root", type=Path, metavar="DIR", help="the root of this run (the first source of the root chain; system mode needs an admin-only root; relayed to gupkg)")
     parser.add_argument(
         "--sandbox", type=Path, metavar="DIR",
-        help="act on a pretend machine kept in DIR instead of the real one (relayed to gupkg; files and downloads stay real)",
+        help="act on a pretend machine kept in DIR instead of the real one (relayed to gupkg; files and downloads stay real, in DIR\\root unless another root is named)",
     )
 
 
@@ -237,7 +237,7 @@ def build_environment(
         raise StartupError(str(error)) from error
     # Load the settings of the run's scope.
     try:
-        settings = load_ui_settings(settings_path=settings_path, root_option=root_option, targets=targets, env=environment, location=where, system=machine)
+        settings = load_ui_settings(settings_path=settings_path, root_option=root_option, targets=targets, env=environment, location=where, system=machine, sandbox=sandbox)
     except ModeRefused as error:
         raise StartupError(str(error)) from error
     except (SettingsError, OSError, ValueError) as error:

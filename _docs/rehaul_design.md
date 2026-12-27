@@ -591,6 +591,9 @@ This section is the model of issue 035. The owner confirmed D47–D55 on 2026-10
     - **The mode still decides:** a system run accepts only an admin-only root, a user run only one that is not. Any other root is refused with
       exit code 2 and is not passed over, because `install` would then copy the package into the run's own root.
     - `gupkg-tui PATH` follows the same rule and passes the root it found as `--root` to every `gupkg` it starts.
+  - **A sandbox run has its own root.** With `--sandbox DIR` the rows that no command line names (system rows 2 to 4, user rows 3 to 5) are
+    replaced by `DIR\root\<mode>`, because each of them is a real root and a rehearsal must not change one by default. `--root`, `[roots].user`
+    of `--settings` and a path target still name the root, which is how to rehearse on an existing root. The source is printed as `--sandbox`.
   - **User row 3** (owner's answer Q11): a gupkg installed in `E:\opt` or `D:\tools\opt` manages that root when started from there, without `--root`. A standard user who runs the system gupkg's program does not get `C:\opt` from this row, because that root is admin-only, so no system data is read.
   - **One fallback of the earlier design is dropped.** The system root's `settings.toml` no longer moves the user root, because reading it from a user run is exactly the cross-mode read that D50 forbids.
   - **`[roots]` is never read from a root's own `.gupkg\settings.toml`.** A root cannot name itself, so such a key there is a settings error.
@@ -2226,7 +2229,8 @@ same frame for one package:
 - **Sandbox mode.** `gupkg --sandbox DIR …` runs the real CLI with
   `FakeSystem` persisted under `DIR`. That lets a whole install, update or
   uninstall be exercised on a real machine with no registry, Start Menu or
-  PATH changes. Manual smoke tests and package authors (`gupkg pkg check
+  PATH changes. Files are real, so the root is `DIR\root\<mode>` unless the
+  command names another one (section 6.1). Manual smoke tests and package authors (`gupkg pkg check
   --install`) use it.
 - **Fixtures for services.** Archive fixtures are built at test time: zip, 7z,
   and nested archives. HTTP fixtures are recorded pages for the providers.

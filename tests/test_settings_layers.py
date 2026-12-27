@@ -110,12 +110,31 @@ def roots_data(**roots: Path | str) -> dict:
 
 
 def choose(world: World, mode: str, *, option: Path | None = None, installed: Path | None = None,
-           app: dict | None = None, cli: dict | None = None, untrusted: bool = False):
+           app: dict | None = None, cli: dict | None = None, untrusted: bool = False, sandbox: Path | None = None):
     """Call ``resolve_root`` with what the test sets; the rest is absent."""
     return resolve_root(
         mode, root_option=option, installed_root=installed, app_layer=app, cli_layer=cli,
-        env=world.env, system=world.fake(untrusted=untrusted),
+        env=world.env, system=world.fake(untrusted=untrusted), sandbox=sandbox,
     )
+
+
+@pytest.mark.parametrize("mode", [pytest.param("system", id="system"), pytest.param("user", id="user")])
+def test_a_sandbox_replaces_every_root_the_command_line_did_not_name(settings_world: World, mode: str) -> None:
+    """Under ``--sandbox DIR`` the root is ``DIR\\root\\<mode>``: the installed root, ``$App\\settings.toml`` and the built-in default are real roots and are not used."""
+    base = settings_world.base
+    chosen = choose(settings_world, mode, installed=base / "r3", app=roots_data(system=base / "r4", user=base / "r4"), untrusted=mode == "user", sandbox=base / "sb")
+
+    assert (chosen.path, chosen.source) == (base / "sb" / "root" / mode, "--sandbox")
+
+
+def test_a_root_named_on_the_command_line_beats_the_sandboxs_own(settings_world: World) -> None:
+    """``--root``, and ``[roots].user`` of ``--settings``, name the root of a sandbox run: that is how to rehearse on an existing root."""
+    base = settings_world.base
+    by_option = choose(settings_world, "user", option=base / "r1", sandbox=base / "sb")
+    by_settings = choose(settings_world, "user", cli=roots_data(user=base / "r2"), sandbox=base / "sb")
+
+    assert (by_option.path, by_option.source) == (base / "r1", "--root")
+    assert (by_settings.path, by_settings.source) == (base / "r2", "--settings")
 
 
 def test_system_row_1_root_option_wins(settings_world: World) -> None:

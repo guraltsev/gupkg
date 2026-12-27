@@ -9,13 +9,10 @@ tree. Each numbered entry says why it is manual. The entries are grouped by the 
 
 `gupkg --sandbox DIR COMMAND ...` runs the real command line against a pretend machine kept in `DIR`: environment values, `PATH`,
 shortcuts and elevation are recorded in `DIR` (`system.json` and `.lnk.json` files) instead of the registry and the Start Menu, while
-files and downloads are real. Put the package roots under the sandbox too, with `--settings DIR\settings.toml` naming them:
+files and downloads are real. The packages go into the sandbox's own root, `DIR\root\user` (`DIR\root\system` in system mode):
 
 ```bat
-mkdir %TEMP%\s
-gupkg --sandbox %TEMP%\s settings init
-:: edit %TEMP%\s\settings.toml: [roots] user = '%TEMP%\s\opt' (and system)
-gupkg --sandbox %TEMP%\s --settings %TEMP%\s\settings.toml install <package>
+gupkg --sandbox %TEMP%\s install <package>
 type %TEMP%\s\system.json
 ```
 

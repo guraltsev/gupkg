@@ -84,6 +84,7 @@ def load_ui_settings(
     env: Mapping[str, str] | None = None,
     location: RunningGupkg | None = None,
     system: System | None = None,
+    sandbox: Path | None = None,
 ) -> UiSettings:
     """Load the effective settings the way the CLI of the same gupkg does.
 
@@ -101,6 +102,8 @@ def load_ui_settings(
         Where this gupkg lives (for ``$App\\settings.toml`` and the installed system root); found by default.
     system : System, optional
         The machine boundary that judges folders; the real one by default.
+    sandbox : Path, optional
+        ``--sandbox DIR``: without a root on the command line the scope is on the sandbox's own root.
 
     Returns
     -------
@@ -118,7 +121,9 @@ def load_ui_settings(
     machine = system or WindowsSystem()
     environment = dict(os.environ if env is None else env)
 
-    scope = build_scope(system=machine, env=environment, location=where, root_option=root_option, settings_path=settings_path, targets=targets)
+    scope = build_scope(
+        system=machine, env=environment, location=where, root_option=root_option, settings_path=settings_path, targets=targets, sandbox=sandbox,
+    )
     return UiSettings(scope.settings, environment, scope)
 
 

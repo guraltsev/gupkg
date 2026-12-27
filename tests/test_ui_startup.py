@@ -77,6 +77,17 @@ def test_root_names_the_root_of_the_run_and_is_relayed_to_every_call(tmp_path: P
     assert env.client.root_options == ("--root", str(chosen))
 
 
+def test_a_sandboxed_program_shows_the_root_that_its_gupkg_calls_work_on(tmp_path: Path) -> None:
+    """``--sandbox DIR`` without a root: the program's own scope is on the sandbox's root, as the scope of every ``gupkg`` call it starts is."""
+    machine = Machine(tmp_path, installed=True)
+    machine.write_app_settings()
+    sandbox = tmp_path / "sandbox"
+
+    env = build_environment(argparse.Namespace(sandbox=sandbox), location=machine.location, system=machine.fake, env=machine.env, command=("gupkg",))
+
+    assert env.scope.root == sandbox / "root" / "user" and env.client.root_options == ("--sandbox", str(sandbox))
+
+
 def test_the_package_view_opened_on_a_folder_works_on_the_root_that_folder_stands_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``gupkg-tui PATH``, which is what a package's ``manage.cmd`` runs, needs no ``--root``: the scope is on the folder's root and every ``gupkg`` call is told so."""
     games = tmp_path / "Games"

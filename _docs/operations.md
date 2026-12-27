@@ -65,7 +65,7 @@ exist. The root of the run comes from `--root DIR` first (in system mode it must
 they are paths (a folder that holds `.gupkg`; refused when the mode may not use it), then from a fixed chain per mode
 (system: the root of the installed system gupkg, `[roots].system` of `$App\settings.toml`, `C:\opt`; user: `[roots].user` of
 `--settings`, the root this gupkg is installed in when it is not admin-only, `[roots].user` of `$App\settings.toml`,
-`%USERPROFILE%\opt`); the Resolve phase prints the root and what named it. Commands: `gupkg settings show` (every effective value and the layer
+`%USERPROFILE%\opt`); a [sandbox run](#sandbox-runs) uses its own root in place of that chain. The Resolve phase prints the root and what named it. Commands: `gupkg settings show` (every effective value and the layer
 it came from), `settings path` (the file of each layer), `settings init` and `settings set KEY VALUE` (write layer 3, the run's
 root; the schema checks a value before it is written). An older file is refused with a message that says what to change.
 
@@ -269,10 +269,25 @@ write a log is one warning and never fails the operation.
 
 `gupkg --sandbox DIR COMMAND ...` runs the real command line against a pretend machine kept in `DIR`: environment values,
 `PATH`, shortcuts and elevation are recorded in `DIR` (`system.json` and `.lnk.json` records) instead of the registry and the
-Start Menu, while files and downloads are real. Use it to rehearse an install, an update or an uninstall on a real machine
-without touching it, and for the smoke tests in [`tests/manual_smoke.md`](../tests/manual_smoke.md). `gupkg pkg check PATH
---install` uses the same machinery with a throw-away root. A sandbox whose `system.json` says `"elevated": true` makes the run a system-mode run, which refuses
-`--settings`.
+Start Menu, while files and downloads are real. Packages, the registry cache and the logs go into the sandbox's own root,
+`DIR\root\user` (`DIR\root\system` in system mode), so a rehearsal of an install, an update or an uninstall leaves your real
+roots alone:
+
+```bat
+gupkg --sandbox %TEMP%\s install pandoc       :: into %TEMP%\s\root\user\pandoc
+gupkg --sandbox %TEMP%\s uninstall pandoc
+```
+
+A new sandbox is empty: it does not see the packages of your real root. The run works on another root only when the command names
+it, with `--root DIR`, with `[roots].user` of a `--settings` file, or with a target that is a path into that root. **The files of
+that root then really change**, while its shortcuts, environment values and `PATH` entries are only recorded in the sandbox, so
+rehearse on a copy of a root that you use. `gupkg --sandbox DIR self update` and `self repair` are refused in an installed gupkg,
+because it is not in the sandbox's root.
+
+`gupkg-tui` and `gupkg-manager` take `--sandbox DIR` with the same rule. The smoke tests in
+[`tests/manual_smoke.md`](../tests/manual_smoke.md) use it, and `gupkg pkg check PATH --install` uses the same machinery with a
+throw-away root. A sandbox whose `system.json` says `"elevated": true` makes the run a system-mode run, which refuses `--settings`.
+To remove a sandbox, delete `DIR`.
 
 ## Self-health and recovery
 

@@ -103,6 +103,7 @@ def build_scope_and_layers(
     settings_path: Path | None = None,
     targets: Iterable[str] = (),
     read_text: Callable[[Path], str | None] = read_text_file,
+    sandbox: Path | None = None,
 ) -> tuple[Scope, tuple[LayerReport, ...]]:
     """Build the scope of this process and return it with the report of every settings layer.
 
@@ -122,6 +123,8 @@ def build_scope_and_layers(
         The packages the run names. Without ``--root``, paths that all stand in one root select that root; targets in different roots are refused.
     read_text : callable, optional
         Returns a file's text, or ``None`` when it does not exist; tests record what is read.
+    sandbox : Path, optional
+        ``--sandbox DIR``: without a root on the command line the run works on the sandbox's own root (``resolve_root``).
 
     Returns
     -------
@@ -149,7 +152,7 @@ def build_scope_and_layers(
     )
     choice = resolve_root(
         mode, root_option=root_option, installed_root=installed_root, app_layer=app_layer, cli_layer=cli_layer,
-        env=env, system=system,
+        env=env, system=system, sandbox=sandbox,
     )
     if root_option is None:
         choice = _root_of_targets(targets, choice, mode, system) or choice
@@ -172,6 +175,7 @@ def build_scope(
     settings_path: Path | None = None,
     targets: Iterable[str] = (),
     read_text: Callable[[Path], str | None] = read_text_file,
+    sandbox: Path | None = None,
 ) -> Scope:
     """Build the scope of this process: the mode of its token, its root and its settings.
 
@@ -191,6 +195,8 @@ def build_scope(
         The packages the run names. Without ``--root``, paths that all stand in one root select that root; targets in different roots are refused.
     read_text : callable, optional
         Returns a file's text, or ``None`` when it does not exist.
+    sandbox : Path, optional
+        ``--sandbox DIR``: without a root on the command line the run works on the sandbox's own root (``resolve_root``).
 
     Returns
     -------
@@ -212,7 +218,7 @@ def build_scope(
     """
     return build_scope_and_layers(
         system=system, env=env, location=location, root_option=root_option, settings_path=settings_path, targets=targets,
-        read_text=read_text,
+        read_text=read_text, sandbox=sandbox,
     )[0]
 
 

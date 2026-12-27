@@ -285,6 +285,7 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
         if _needs_scope(args):
             scope, layers = build_scope_and_layers(
                 system=machine, env=env, location=where, root_option=args.root, settings_path=args.settings, targets=targets,
+                sandbox=args.sandbox,
             )
     except (OSError, ValueError) as error:
         return _usage_error(tokens, f"cannot set up the run{f' in --sandbox {args.sandbox}' if args.sandbox is not None else ''}: {error}")
@@ -1716,7 +1717,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sandbox", type=Path, metavar="DIR",
         help="run against a pretend machine kept in DIR: environment variables, PATH, shortcuts and elevation are recorded "
-             "in DIR instead of the registry and Start Menu; files and downloads are real",
+             "in DIR instead of the registry and Start Menu; files and downloads are real, and packages go into DIR\\root unless "
+             "--root, --settings or a target's path names another root",
     )
     # Every command is a sub-parser; the grammar below is the single place where commands and options are declared.
     commands = parser.add_subparsers(dest="command", metavar="<command>", parser_class=_Parser)

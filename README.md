@@ -274,7 +274,8 @@ holds `.gupkg`), so `gupkg info D:\Games\mygame` and a package's own `manage.cmd
 refused, and so are targets in different roots: run gupkg once for each root. The root otherwise comes from a fixed chain, first match wins: in system
 mode the root of the installed system gupkg, `[roots].system` of `$App\settings.toml`, `C:\opt`; in user mode `[roots].user` of
 `--settings PATH`, the root the running gupkg is installed in (when that root is not admin-only), `[roots].user` of
-`$App\settings.toml`, `%USERPROFILE%\opt`. A root's own `settings.toml` never names a root. The Resolve phase prints the root and
+`$App\settings.toml`, `%USERPROFILE%\opt`. With `--sandbox DIR` a root that the command does not name is `DIR\root\user` or
+`DIR\root\system`, never a real one ([sandbox runs](_docs/operations.md#sandbox-runs)). A root's own `settings.toml` never names a root. The Resolve phase prints the root and
 where it came from. A run reads and writes only its own root: nothing under the other mode's root is read, and a path into it
 is refused as "not inside this scope's root".
 
