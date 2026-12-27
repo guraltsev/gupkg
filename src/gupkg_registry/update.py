@@ -419,7 +419,7 @@ def _pin_version(
         sandbox.mkdir(parents=True, exist_ok=True)
         scope = _scope(system, root)
         run = _Run(root, system, sandbox, _client(scope, sandbox, environ), settings, scope)
-        digest = _fetch_and_prove(run, name, version, manifest, None)
+        digest = _fetch_and_prove(run, name, version, manifest, None, directory)
         pinned = dataclasses.replace(
             manifest, source=dataclasses.replace(manifest.source, sha256=digest, sha256_from=REGISTRY_SHA256_FROM)
         )
@@ -436,13 +436,14 @@ def _pin_version(
     return Outcome(name, "pinned", version, f"sha256 {digest} computed by the registry tool: review it", True, directory)
 
 
-def _fetch_and_prove(run: _Run, name: str, version: str, manifest, expected: str | None) -> str | None:
+def _fetch_and_prove(run: _Run, name: str, version: str, manifest, expected: str | None, hooks: Path) -> str | None:
     """Download and unpack *manifest*'s source in the sandbox; return the hash the version should carry.
 
     With *expected* (a discovered checksum) the download is verified against it. Without one, the
     download is allowed over ``https://`` only and the observed hash is returned. For a git source
     nothing is downloaded: the pinned commit is the anchor and ``None`` is returned. A source that runs a vendor installer
-    (``[source.installer]``) is downloaded and hashed but not unpacked or run.
+    (``[source.installer]``) is downloaded and hashed but not unpacked or run. *hooks* is the folder that holds the package's
+    ``pkg.local``: the version directory, or the tracker while the new version has no directory yet.
     """
     # Unpack into a throwaway stage inside the sandbox; it is removed whatever happens.
     stage = run.sandbox / "stage" / f"{name}-{version}-{uuid.uuid4().hex[:8]}"
@@ -451,7 +452,7 @@ def _fetch_and_prove(run: _Run, name: str, version: str, manifest, expected: str
         # Build the hook context, then take the git path (nothing to download) if the source is git.
         context = HookContext(
             package=name, version=version, system=run.system, scope=run.scope, http=run.client,
-            paths=HookPaths(run.root / name, run.root / name / version, stage / "App", None, stage / "work", run.sandbox / "cache"),
+            paths=HookPaths(run.root / name, hooks, stage / "App", None, stage / "work", run.sandbox / "cache"),
             options={}, captures={}, reporter=HookReporter(),
         )
         source = manifest.source
@@ -501,7 +502,7 @@ def _update_package(run: _Run, package: Path) -> Outcome:
 
     # Download and prove it installs; a discovered checksum is verified, otherwise the tool computes one.
     expected = pinned.source.sha256
-    digest = _fetch_and_prove(run, name, result.version, pinned, expected)
+    digest = _fetch_and_prove(run, name, result.version, pinned, expected, tracker)
     computed = pinned.source.git is None and expected is None
     if digest is not None:
         pinned = dataclasses.replace(

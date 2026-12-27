@@ -273,6 +273,28 @@ def test_support_files_are_copied_but_no_update_check_code_launcher_or_backup(tm
     assert (version / "manage.cmd").read_bytes() == launcher_text("tui").encode("ascii")
 
 
+def test_a_package_with_a_prepare_hook_is_proved_with_the_trackers_hook(tmp_path: Path) -> None:
+    """The proof runs before the version directory exists, so the hook comes from the tracker, which is what the version copies."""
+    root = registry_of(tmp_path, extra={
+        "tool/_check_updates/pkg.toml": (
+            'format = 2\ndescription = "d"\nmodes = ["system", "user"]\n[track]\nprovider = "page"\n'
+            'check_url = "https://example.org/dl"\nmatch = \'tool-(?P<version>\\d+\\.\\d+)\\.zip\'\n'
+            '[source]\ndownload_url = "https://example.org/tool-${version}.zip"\n'
+            '[[prepare]]\nmodule = "pkg.local/add.py"\n[[prepare]]\nrename = { from = "added.txt", to = "proved.txt" }\n'
+        ),
+        "tool/_check_updates/pkg.local/add.py": (
+            "PKG_MODULE_API = 2\n\n\ndef prepare(ctx):\n    (ctx.paths.app / 'added.txt').write_text('x')\n"
+        ),
+    })
+    system = machine(tmp_path, artifacts={"https://example.org/tool-1.5.zip": zip_bytes(tmp_path, "t.zip", {"a.exe": "a"})})
+    system.urls["https://example.org/dl"] = FakeHttp("<a>tool-1.5.zip</a>")
+
+    outcome = run_update(root, system, tmp_path, "tool").outcomes[0]
+
+    assert outcome.status == "added", outcome.message
+    assert (root / "tool" / "1.5" / "pkg.local" / "add.py").is_file()
+
+
 def test_a_tracker_that_does_not_validate_is_reported_and_skipped(tmp_path: Path) -> None:
     """A tracker with an error is a failed outcome for its package, with the checker's message."""
     root = registry_of(tmp_path, extra={"broken/_check_updates/pkg.toml": 'format = 2\n[track]\nprovider = "nope"\n'})
