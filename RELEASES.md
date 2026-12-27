@@ -99,6 +99,7 @@ row.
 
 | Version | Commit | Date | SHA-256 | Notes |
 |---|---|---|---|---|
+| 1.1.24 | `bbfd1bbb843fbe4147339f00ca950e1b3bb5d981` | 2026-12-26 | 62159772e84e88476af670d2670b4f1704184919574181f63ab749bbf8a410a2 | gupkg 1.1.24 |
 | 1.1.23 | `03a01112760416f8fb793a7a4d839f6f1ba0b965` | 2026-12-26 | c3d9243de68aee6152e23102d9b973ea8e51947266f59a72ae17e11bdeb1df51 | gupkg verify --fix brings packages installed by an older gupkg up to date; harmless differences are notes; an unreadable pkg.toml is reported; suggested commands quote names with spaces; cleanup prunes logs in grouping folders |
 | 1.1.22 | `671920bc66a6accd2c358ad4d27bc78b738fa2b9` | 2026-12-26 | 1b4674954dbcbae36fa84301089e29ce8cd7b0d29c49d2425bacdb25b13b179e | Folder sources and gupkg source, --from, --refresh-definition, file logs; verify reports effects that were not applied; cleanup --plan lists what goes; update without a recipe takes registry versions |
 | 1.1.21 | `8951f00bb777bdded4bc8da3b6dcaa75fcc98feb` | 2026-12-26 | 368e1cb011e04c58348272539034479bb454cf576ddb1bc700c5db03010ff2bb | Pack old versions, file logs, persist; fix --refresh resetting settings |
