@@ -359,7 +359,7 @@ def advice(name: str, version: str) -> str:
         One sentence for each cause.
     """
     return (
-        f"If the program keeps data there: `gupkg pkg persist {command_name(name)} PATH` (in the system root, accept it instead). If you changed it on purpose: `gupkg pkg accept {command_name(name, version)}`. "
+        f"If the program keeps data there: `gupkg pkg persist {command_name(name)} PATH`. If you changed it on purpose: `gupkg pkg accept {command_name(name, version)}`. "
         f"If it is damaged: `gupkg install {command_name(name, version)} --refresh`"
     )
 

@@ -113,7 +113,7 @@ def validate_registry(root: Path) -> ValidationReport:
         # The tracker must validate, declare its modes and carry only its own launcher.
         if (tracker / MANIFEST_NAME).is_file():
             label = f"{name}/{TRACKER_DIR_NAME}"
-            problems.extend(_report_problems(label, check_directory(tracker)))
+            problems.extend(_report_problems(label, check_directory(tracker, strict=True)))
             mode_problem = _modes_problem(label, tracker)
             problems.extend([mode_problem] if mode_problem else [])
             problems.extend(f"{label}/{n}: a tracker never installs, so it carries no {n}" for n in (*LAUNCHER_NAMES, *RETIRED_LAUNCHER_NAMES) if (tracker / n).exists())
@@ -125,7 +125,7 @@ def validate_registry(root: Path) -> ValidationReport:
             versions += 1
             key = f"{name}/{child.name}"
             seen_versions.add(key)
-            report = check_directory(child)
+            report = check_directory(child, strict=True)
             problems.extend(_report_problems(key, report))
             mode_problem = _modes_problem(key, child)
             problems.extend([mode_problem] if mode_problem else [])

@@ -16,7 +16,7 @@ and ``manifest_to_toml`` turn a manifest back into plain data and TOML text.
 
 Implementation Approach
 -----------------------
-Parsing is strict. Every table rejects unknown keys with a "did you mean" hint
+Parsing is strict. Every table rejects unknown keys (outside ``_TOLERANT_TABLES``, or with ``strict``) with a "did you mean" hint
 and every problem is collected before the error is raised. A version directory
 describes exactly one source of its own ``App`` and carries no update discovery:
 ``[track]`` and ``${version}`` style templates are valid only in a tracker.
@@ -289,6 +289,10 @@ def is_reserved_env_name(name: str) -> bool:
     return folded in RESERVED_ENV_NAMES or folded.startswith("processor_")
 
 
+# The tables ("" is the top level) in which a reader may ignore a key that a newer gupkg added. What is downloaded, checked, run or
+# discovered is never read halfway: an unknown key there is always an error. A package that cannot work without a newer gupkg says so
+# with ``requires_gupkg``.
+_TOLERANT_TABLES = ("", "portable", "shortcut", "env", "path", "shim")
 # The keys each table of a ``pkg.toml`` accepts; any other key is reported with a hint.
 _TOP_KEYS = (
     "format", "description", "project_url", "modes", "requires", "requires_gupkg", "record_manifest",
@@ -963,6 +967,8 @@ class Manifest:
         The directories added to ``PATH``.
     shims : tuple[Shim, ...]
         The commands placed in the ``bin`` directory.
+    unknown : tuple[str, ...]
+        What was ignored, because only a newer gupkg may know it.
     is_portable : bool
         Return whether the package is portable (``modes = ["portable"]``): it installs in the user
         root only.
@@ -983,6 +989,7 @@ class Manifest:
     envs: tuple[EnvVar, ...] = ()
     paths: tuple[str, ...] = ()
     shims: tuple[Shim, ...] = ()
+    unknown: tuple[str, ...] = ()
 
     @property
     def is_portable(self) -> bool:
@@ -1069,10 +1076,11 @@ class TrackResult:
 class _Collector:
     """Collect the problems of one parse together with the manifest kind."""
 
-    def __init__(self, kind: ManifestKind) -> None:
-        """Start with no problems for a manifest of *kind*."""
-        self.kind = kind
+    def __init__(self, kind: ManifestKind, strict: bool) -> None:
+        """Start with no problems for a manifest of *kind*; *strict* makes every unknown key one."""
+        self.kind, self.strict = kind, strict
         self.problems: list[str] = []
+        self.unknown: list[str] = []
 
     def error(self, where: str, message: str) -> None:
         """Record one problem found at *where*.
@@ -1137,7 +1145,7 @@ class _Collector:
         return rows
 
     def keys(self, table: Mapping[str, Any], allowed: tuple[str, ...], where: str) -> None:
-        """Reject keys that are not in *allowed*, with a hint for near misses.
+        """Reject, or in a tolerant table only note, keys that are not in *allowed*, with a hint for near misses.
 
         Parameters
         ----------
@@ -1153,7 +1161,8 @@ class _Collector:
                 continue
             hint = _hint(str(key), allowed)
             prefix = f"{where}: " if where else ""
-            self.problems.append(f"{prefix}unknown key '{key}'{hint}")
+            found = self.problems if self.strict or where.partition("[")[0] not in _TOLERANT_TABLES else self.unknown
+            found.append(f"{prefix}unknown key '{key}'{hint}")
 
     def string(self, table: Mapping[str, Any], key: str, where: str, *, required: bool = False,
                empty: bool = False) -> str | None:
@@ -1365,7 +1374,7 @@ def _check_variables(collector: _Collector, text: str, where: str, *, installer:
         collector.error(where, f"unknown variable ${name}{_hint(name, known)}")
 
 
-def parse_manifest(text: str, kind: ManifestKind = ManifestKind.VERSION) -> Manifest:
+def parse_manifest(text: str, kind: ManifestKind = ManifestKind.VERSION, *, strict: bool = False) -> Manifest:
     """Parse and validate the text of a ``pkg.toml``.
 
     Parameters
@@ -1375,6 +1384,9 @@ def parse_manifest(text: str, kind: ManifestKind = ManifestKind.VERSION) -> Mani
     kind : ManifestKind, optional
         ``VERSION`` for a version directory (default) or ``TRACKER`` for
         ``_check_updates``.
+    strict : bool, optional
+        Refuse every unknown key, as an author wants it; otherwise one that a newer gupkg may have added is ignored and
+        named in ``Manifest.unknown``.
 
     Returns
     -------
@@ -1425,10 +1437,10 @@ def parse_manifest(text: str, kind: ManifestKind = ManifestKind.VERSION) -> Mani
         data = tomllib.loads(text.lstrip("﻿"))
     except tomllib.TOMLDecodeError as exc:
         raise ManifestError(f"Not valid TOML: {exc}") from exc
-    return parse_manifest_data(data, kind)
+    return parse_manifest_data(data, kind, strict=strict)
 
 
-def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKind.VERSION) -> Manifest:
+def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKind.VERSION, *, strict: bool = False) -> Manifest:
     """Validate an already parsed ``pkg.toml`` document.
 
     Parameters
@@ -1437,6 +1449,8 @@ def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKi
         The parsed TOML tree.
     kind : ManifestKind, optional
         ``VERSION`` (default) or ``TRACKER``.
+    strict : bool, optional
+        As for ``parse_manifest``.
 
     Returns
     -------
@@ -1464,7 +1478,7 @@ def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKi
         ...
     gupkg.model.manifest.ManifestError: Unsupported pkg.toml format (missing): this gupkg reads only format 2; set format = 2.
     """
-    collector = _Collector(kind)
+    collector = _Collector(kind, strict)
 
     # An unknown format is refused before anything else is read: the rest of the
     # file means nothing to this reader.
@@ -1552,6 +1566,7 @@ def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKi
         envs=envs,
         paths=paths,
         shims=shims,
+        unknown=tuple(collector.unknown),
     )
 
 
@@ -1572,7 +1587,7 @@ def _parse_modes(collector: _Collector, data: Mapping[str, Any]) -> tuple[str, .
     if len(set(value)) != len(value):
         collector.error("modes", "lists a mode twice")
     if PORTABLE in value and len(set(value)) > 1 and not bad:
-        collector.error("modes", 'a package is portable or not; publish a separate "<name>-portable" package')
+        collector.error("modes", '"portable" (user mode only) stands alone; a package for other modes keeps data with a [portable] table and those modes')
     return tuple(value) if not bad else DEFAULT_MODES
 
 
@@ -1951,8 +1966,8 @@ def _parse_prepare_step(collector: _Collector, name: str, value: Any, where: str
 
 
 def _parse_portable(collector: _Collector, raw: Any, modes: tuple[str, ...]) -> Portable | None:
-    """Parse ``[portable]`` (``persist`` and ``markers``), required when ``modes = ["portable"]`` and allowed when ``modes = ["system"]``."""
-    # The table is required for a portable package. A system-only one may have it: only administrators can write its ``data``.
+    """Parse ``[portable]`` (``persist`` and ``markers``), required when ``modes = ["portable"]``."""
+    # The table is required for a portable package and possible for any other: ``data`` is as protected as the root it is in.
     is_portable = modes == (PORTABLE,)
     if raw is None:
         if is_portable:
@@ -1962,8 +1977,6 @@ def _parse_portable(collector: _Collector, raw: Any, modes: tuple[str, ...]) -> 
     if table is None:
         return None
     collector.keys(table, ("persist", "markers"), "portable")
-    if not is_portable and modes != ("system",):
-        collector.error("portable", 'needs modes = ["portable"], or modes = ["system"] for a program that always runs as administrator')
     # The persisted paths must stay inside App.
     persist = tuple(
         item for item in (_relative_path(collector, value, "portable.persist")

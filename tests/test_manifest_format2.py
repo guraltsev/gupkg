@@ -99,7 +99,7 @@ def version_manifest(body: str = "", header: str = 'format = 2\n'):
 def problems(text: str, kind: ManifestKind = ManifestKind.VERSION) -> list[str]:
     """Return the problems ``parse_manifest`` reports for *text*, failing when there are none."""
     with pytest.raises(ManifestError) as caught:
-        parse_manifest(text, kind)
+        parse_manifest(text, kind, strict=True)
     return list(caught.value.problems)
 
 
@@ -563,16 +563,15 @@ def test_portable_mixed_with_another_mode_is_invalid(modes: str) -> None:
     """A package is portable or not: ``portable`` next to ``system`` or ``user`` is one problem that names the way out."""
     found = problems(f"format = 2\nmodes = {modes}\n[portable]\npersist = [\"config\"]\n")
 
-    assert 'modes: a package is portable or not; publish a separate "<name>-portable" package' in found
+    assert any(item.startswith('modes: "portable" (user mode only) stands alone') for item in found)
 
 
-def test_the_portable_table_is_required_for_a_portable_package_and_allowed_only_there() -> None:
-    """``modes = ["portable"]`` needs ``[portable]``; elsewhere the table is an error, except in a system-only package."""
+def test_the_portable_table_is_required_for_a_portable_package_and_possible_for_any_other() -> None:
+    """``modes = ["portable"]`` needs ``[portable]``; a package with other modes may have the table."""
     table = '[portable]\npersist = ["config"]\n'
-    assert version_manifest('modes = ["system"]\n' + table).portable.persist == ("config",)
-    assert any("portable" in item and "needs" in item for item in problems('format = 2\nmodes = ["user"]\n' + table))
+    for modes in ("", 'modes = ["system"]\n', 'modes = ["user"]\n'):
+        assert version_manifest(modes + table).portable.persist == ("config",)
     assert any("portable" in item and "required" in item for item in problems('format = 2\nmodes = ["portable"]\n'))
-    assert any("portable" in item and "needs" in item for item in problems('format = 2\n[portable]\npersist = ["config"]\n'))
 
 
 @pytest.mark.parametrize("key", ["args", "env", "prepare"])
@@ -909,6 +908,28 @@ def test_shim_and_shortcut_names_are_capped_at_255(table: str) -> None:
 
 # Minimal manifest header that the append cases extend.
 HEAD = 'format = 2\n[source]\ndownload_url = "https://x.test/a.zip"\n'
+
+
+@pytest.mark.parametrize(("text", "ignored"), [
+    pytest.param("[future]\nx = 1\n", "unknown key 'future'", id="table"),
+    pytest.param('[[shortcut]]\nname = "T"\ntarget = "$App/t.exe"\nhotkey = "F1"\n', "shortcut[0]: unknown key 'hotkey'", id="shortcut"),
+    pytest.param('[portable]\npersist = ["a"]\nshared = true\n', "portable: unknown key 'shared'", id="portable"),
+])
+def test_a_key_of_a_newer_gupkg_is_ignored_and_named_but_an_author_sees_an_error(text: str, ignored: str) -> None:
+    """Who installs a package is not stopped by a key that a newer gupkg added; ``pkg check`` still finds a misspelled one."""
+    manifest = parse_manifest(HEAD + text)
+
+    assert len(manifest.unknown) == 1 and manifest.unknown[0].startswith(ignored)
+    assert problems(HEAD + text)[0].startswith(ignored)
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param('[source]\nsha265 = "x"\n', id="hash"), pytest.param('[[prepare]]\nremove = ["a"]\nonly = "b"\n', id="step"),
+])
+def test_an_unknown_key_about_the_files_of_the_program_is_always_an_error(text: str) -> None:
+    """A misspelled hash or an unknown step is never skipped, whoever reads the file."""
+    with pytest.raises(ManifestError, match="unknown key"):
+        parse_manifest("format = 2\n" + text)
 
 
 def test_a_nonportable_table_is_reported_like_any_other_unknown_key() -> None:

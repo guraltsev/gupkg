@@ -80,7 +80,8 @@ def without_hash(text: str) -> str:
     pytest.param(lambda text: text, "healthy", "outdated", id="launchers"),
     pytest.param(without_hash, "healthy", "outdated", id="no-hash"),
     pytest.param(lambda text: text.replace(SHIM, ""), "healthy", "outdated", id="corrected-shim"),
-    pytest.param(lambda text: text + '\n[user]\nprepare = [["remove", "x"]]\n', "unhealthy", "definition", id="unreadable"),
+    pytest.param(lambda text: text + '\n[user]\nprepare = [["remove", "x"]]\n', "healthy", "outdated", id="unknown-table"),
+    pytest.param(lambda text: text.replace("[source]", 'record_manifest = "x"\n\n[source]', 1), "unhealthy", "definition", id="unreadable"),
 ])
 def test_files_of_an_older_gupkg_are_replaced_by_verify_fix(world: World, change, status: str, kind: str) -> None:
     """Outdated files are noted (a problem only when gupkg cannot read them); --fix takes the registry's, applies them and keeps the old ones."""

@@ -384,14 +384,15 @@ def test_a_persist_that_cannot_be_done_leaves_the_data_where_it_was(
 
 
 @pytest.mark.unit
-def test_persist_is_refused_in_the_system_root(elevated_world: World) -> None:
-    """Data in the system root would be shared by users who may not write there."""
+def test_persist_works_in_the_system_root(elevated_world: World) -> None:
+    """A program that runs as administrator keeps its data beside itself in the system root too."""
     elevated_world.publish("game", "1.0", mode="system")
     assert do(elevated_world, "install", "game").ok
 
     result = do(elevated_world, "persist", "game", paths=("app.exe",))
 
-    assert not result.ok and "user root" in result.error["message"]
+    assert result.ok and (elevated_world.root("system") / "game" / "data" / "app.exe").is_file()
+    assert do(elevated_world, "verify", "game").ok
 
 
 @pytest.mark.unit

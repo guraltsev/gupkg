@@ -211,9 +211,29 @@ def diagnose(
             found = _app_problems(view, state, full)
             (notes if found and found[0].kind == "no-log" else problems).extend(found)
     if state is not None:
+        if manifest is not None and manifest.unknown:
+            notes.append(Problem("unknown-keys", unknown_keys(view.name, version, manifest)))
         found = _definition_problems(view, state)
         (notes if found and found[0].kind == "outdated" else problems).extend(found)
     return Diagnosis(True, tuple(problems), tuple(notes), frozenset(drifted))
+
+
+def unknown_keys(name: str, version: str, manifest: Manifest) -> str:
+    """Return the sentence about the keys of a definition that this gupkg ignores.
+
+    Parameters
+    ----------
+    name, version : str
+        The package and the version.
+    manifest : Manifest
+        Its definition, with ``unknown`` keys.
+
+    Returns
+    -------
+    str
+        The sentence.
+    """
+    return f"{name} {version}: this gupkg ignores parts of {MANIFEST_NAME} that it does not know ({'; '.join(manifest.unknown)}); a newer gupkg may use them"
 
 
 def install_notes(view: PackageView) -> tuple[list[Problem], dict | None]:
@@ -404,7 +424,7 @@ def _same_program_files(view: PackageView, state: VersionState, reference: Path)
         return same and not (view.path / DATA_DIR_NAME).exists()
     mine: Manifest = parse_manifest(ours)
     hashed = replace(mine.source, sha256=wanted.source.sha256, sha256_from=wanted.source.sha256_from)
-    mine = replace(mine, source=hashed, **{name: getattr(wanted, name) for name in CORRECTABLE})
+    mine = replace(mine, source=hashed, unknown=wanted.unknown, **{name: getattr(wanted, name) for name in CORRECTABLE})
 
     # A definition that only began to keep data describes the same files: the next change of version saves them from this App.
     keeps_more = mine.portable is None and wanted.portable is not None and not wanted.portable.markers

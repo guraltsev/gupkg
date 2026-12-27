@@ -100,7 +100,7 @@ from .executor import (
     sync_registry_tracker,
 )
 from .filelog import LOG_NAME, FileLogError, compare_published, read_published, scan_app, skipped_paths
-from .health import Diagnosis, diagnose, outdated_files
+from .health import Diagnosis, diagnose, outdated_files, unknown_keys
 from .keeping import accept_files, copy_versions, pack_versions, persist_paths
 from .locks import PackageBusy, package_lock
 from .planner import (
@@ -1162,12 +1162,16 @@ def _prepare_install(
         url_from=url_from, drifted=drifted, allow_installer=bool(resolved.settings["hooks.allow_vendor_installers"]),
         owners=owners,
     )
+    ignored = [unknown_keys(view.name, candidate.version, manifest)] if manifest.unknown else []
+    if execute:
+        for text in ignored:
+            emit(Warning(text))
     # Hand the executor the plan, the facts it needs and the tracker action.
     tracker = catalog.tracker_sync(view) if view.registry is not None else None
     return ExecutionInput(
         install_plan, context, view, chosen, request, resolved.settings, tracker, distribution, registry.fingerprint,
         registry.name, registry.path, precopied=precopied,
-        warnings=[*resolved.warnings, *store_notes], replacing=replacing,
+        warnings=[*resolved.warnings, *store_notes, *ignored], replacing=replacing,
     )
 
 

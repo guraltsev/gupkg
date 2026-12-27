@@ -130,6 +130,16 @@ def test_verify_reports_what_the_install_could_not_do_and_fix_does_it(
     assert world.one("verify", "tool").status == "healthy"
 
 
+def test_a_package_with_a_key_of_a_newer_gupkg_installs_and_says_what_is_ignored(world: World) -> None:
+    """An unknown table does not make the package unusable: the install warns, and verify notes it and calls the package healthy."""
+    world.publish("tool", "1.0.0", tables=FULL + "\n[future]\nx = 1\n")
+
+    installed, verified = world.one("install", "tool"), world.one("verify", "tool")
+
+    assert installed.ok and any("'future'" in item for item in installed.warnings)
+    assert verified.status == "healthy" and "unknown-keys" in [item["kind"] for item in verified.details["notes"]]
+
+
 def test_install_again_repairs_drift(world_with_tool_installed: World) -> None:
     """The install of an installed package re-applies a recorded effect that is missing from the machine."""
     shim = world_with_tool_installed.fake.scope_folders(Mode.USER).bin_dir / "tool.exe"

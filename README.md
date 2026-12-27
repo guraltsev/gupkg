@@ -430,7 +430,7 @@ the adopt document with `--no-install`. Under `--sandbox` the fake machine canno
 difference is reported by `verify` as a fault, with three ways out:
 
 - The program keeps data there: `gupkg pkg persist NAME PATH...` moves the files or folders to `<package>\data`, for this and
-  every later version. A folder becomes a link; a file is copied, and saved again when its version is left. User root only.
+  every later version. A folder becomes a link; a file is copied, and saved again when its version is left.
 - You changed it on purpose (a mod, a patch): `gupkg pkg accept NAME[@VERSION]` takes the files as they are now as the right ones.
 - It is damaged: `gupkg install NAME --refresh` installs the program again. Files that differed are kept in
   `<package>\.gupkg\replaced`.
@@ -575,7 +575,10 @@ Details that scripts and maintainers may rely on:
 
 ## `pkg.toml` reference (format 2)
 
-Every `pkg.toml` starts with `format = 2`. The format is strict: an unknown key, a key from the 0.17 format, or a second
+Every `pkg.toml` starts with `format = 2`. Who installs a package is not stopped by an unknown top-level key, or one in
+`[portable]`, `[[shortcut]]`, `[[env]]`, `[[path]]` or `[[shim]]`: gupkg ignores it with a warning, because a newer gupkg may have added it. A
+package that needs it says so with `requires_gupkg`. For authors (`gupkg pkg check`), and everywhere in `[source]`, `[track]` and
+`[[prepare]]`, the format is strict: an unknown key, a key from the 0.17 format, or a second
 `[source]` is an error that names the key. A version directory and a tracker use the same format; a tracker additionally
 has `[track]`. All keys are `snake_case`. `gupkg pkg check PATH` validates a version directory, a tracker or a whole
 package folder and reports every problem at once.
@@ -705,10 +708,10 @@ module = "pkg.local/fix.py"                                 # escape hatch (hook
   `--overwrite=orphaned-bin-files` (shims and wrappers in `bin`) or `--overwrite=orphaned-shortcuts`, or both separated by a comma.
 - **`modes`** says where the package may be installed: `["system", "user"]` (the default), `["system"]` or `["user"]`, or
   `["portable"]` for a portable package, which installs for a single user only. A list that mixes `portable` with `system` or
-  `user` is invalid: publish a separate `<name>-portable` package. A package whose `modes` lack the mode of the run is
+  `user` is invalid: a package for those modes keeps data by having a `[portable]` table. In the system root only an administrator
+  can change that data, so this suits a program that always runs as administrator. A package whose `modes` lack the mode of the run is
   refused before any work.
-- **`[portable]`** (required when `modes = ["portable"]`; allowed also when `modes = ["system"]`, for a program that always runs as
-  administrator, because only administrators can write to the `data` folder of the system root): `persist` (paths kept in `<package>\data`
+- **`[portable]`** (required when `modes = ["portable"]`, possible with any `modes`): `persist` (paths kept in `<package>\data`
   and linked into every version's `App`) and `markers` (files that switch the program to portable mode). There are no
   per-mode step tables: the install-time steps of every package are its `[[prepare]]` rows
   (`remove`, `rename`, `copy`, `write`, `module`).

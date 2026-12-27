@@ -1165,7 +1165,7 @@ def _pkg_check(run: _Run) -> int:
         folders = sorted(item for item in path.iterdir() if item.is_dir() and (item / "pkg.toml").is_file())
 
     # Check every folder and build one row per report for the document.
-    reports = [check_directory(folder) for folder in folders]
+    reports = [check_directory(folder, strict=True) for folder in folders]
     rows = [
         {"path": str(item.path), "kind": item.kind.value if item.kind is not None else None, "ok": item.ok,
          "errors": list(item.errors), "warnings": list(item.warnings)}

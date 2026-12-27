@@ -23,6 +23,7 @@ gupkg self status               :: is gupkg's own installation healthy?
 | --- | --- |
 | `Unsupported pkg.toml format ('missing'): this gupkg reads only format 2; set format = 2.` | The file has no `format = 2` (a 0.17 file has none, or `format = 1`). 1.0 reads only format 2. |
 | `Unsupported pkg.toml format (3): this package needs a newer gupkg ...` (exit 6) | The package is written for a newer gupkg than the one running. A package launcher then runs its bundled gupkg; otherwise update gupkg with `gupkg self update`. The same exit code is used for an unmet `requires_gupkg`. |
+| `this gupkg ignores parts of pkg.toml that it does not know` | A note, not a fault: the package was written for a newer gupkg, or has a misspelled key. It works without that part; `gupkg self update` may add it. |
 | `Unknown key 'x' in ...` | A typo, or a 0.17 spelling (`[origin]`, `[update]`, `[[bin]]`, `[[environment]]`, `targetPath`, `homepage`, `only_portable`). There are no aliases; the message names the key. |
 | `version is not allowed: the version is the name of the version directory and the name is the package folder` | `pkg.toml` holds `version`, `localVersion` or `name`. Delete the line; the folder name is the identity. |
 | `declares more than one [source]` / `[[origin.versions]]` | A version has exactly one `[source]`. Another version is another folder with its own `pkg.toml`. |

@@ -78,7 +78,7 @@ class CheckReport:
         return not self.errors
 
 
-def check_directory(path: Path, *, package: str | None = None) -> CheckReport:
+def check_directory(path: Path, *, package: str | None = None, strict: bool = False) -> CheckReport:
     """Validate a version directory or a ``_check_updates`` directory.
 
     Parameters
@@ -88,6 +88,8 @@ def check_directory(path: Path, *, package: str | None = None) -> CheckReport:
     package : str, optional
         The name of the package the directory belongs to, when it is checked somewhere else than its final place (a staging
         folder); by default the name of the folder above *path*.
+    strict : bool
+        Report every unknown key as an error, for who writes the package; otherwise one that a newer gupkg may know is a warning.
 
     Returns
     -------
@@ -115,9 +117,11 @@ def check_directory(path: Path, *, package: str | None = None) -> CheckReport:
     except OSError as exc:
         return CheckReport(path, kind, errors=(*errors, f"Cannot read {manifest_path}: {exc}"))
     try:
-        manifest = parse_manifest(text, kind)
+        manifest = parse_manifest(text, kind, strict=strict)
     except ManifestError as exc:
         return CheckReport(path, kind, errors=(*errors, *exc.problems))
+
+    warnings.extend(f"{item}: ignored by this gupkg" for item in manifest.unknown)
 
     # The files the manifest names must exist and must stay inside this directory.
     named = list(manifest.referenced_hooks())

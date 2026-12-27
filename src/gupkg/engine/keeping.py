@@ -223,7 +223,7 @@ def persist_paths(engine: Engine, view: PackageView, paths: Sequence[str], mode:
     paths : sequence of str
         Files or folders below ``App``.
     mode : Mode
-        The mode of the run; only the user root is supported.
+        The mode of the run. In the system root ``data`` can be changed only by administrators, like the program itself.
 
     Returns
     -------
@@ -233,15 +233,12 @@ def persist_paths(engine: Engine, view: PackageView, paths: Sequence[str], mode:
     Raises
     ------
     PlanError
-        If the run is in system mode or the package is not installed.
+        If the package is not installed.
     PortableError
         If a path does not exist, leaves ``App``, or ``data`` already holds something else there. What was done for the paths before it stays.
     AppInUse
         If a program uses a file below a path.
     """
-    # In the system root every user would write into one folder that only an administrator may change.
-    if mode is Mode.SYSTEM:
-        raise PlanError("persisted data in the system root would be shared by all users, who may not write there; install the package in the user root")
     state, kept = _with_app(view, None), view.local.kept
     known = kept.persisted(state.manifest)
     done = list(kept.persist)
