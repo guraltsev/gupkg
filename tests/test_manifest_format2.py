@@ -552,7 +552,7 @@ def test_record_manifest_defaults_to_true() -> None:
 def test_modes_default_and_validation() -> None:
     """`modes` defaults to system and user, and rejects unknown, empty and repeated modes."""
     assert version_manifest().modes == ("system", "user")
-    assert version_manifest('modes = ["portable"]\n[portable]\npersist = ["config"]\n').modes == ("portable",)
+    assert version_manifest('modes = ["portable"]\n[portable]\npersist = ["config"]\n').modes == ("user",)
     assert version_manifest('modes = ["user"]\n').modes == ("user",)
     for bad in ('modes = []', 'modes = ["mars"]', 'modes = ["user", "user"]', 'modes = "user"'):
         assert problems(f"format = 2\n{bad}\n")
@@ -560,18 +560,29 @@ def test_modes_default_and_validation() -> None:
 
 @pytest.mark.parametrize("modes", ['["system", "user", "portable"]', '["user", "portable"]', '["system", "portable"]'])
 def test_portable_mixed_with_another_mode_is_invalid(modes: str) -> None:
-    """A package is portable or not: ``portable`` next to ``system`` or ``user`` is one problem that names the way out."""
+    """``portable`` is no place: next to ``system`` or ``user`` it is one problem that names the way out."""
     found = problems(f"format = 2\nmodes = {modes}\n[portable]\npersist = [\"config\"]\n")
 
-    assert any(item.startswith('modes: "portable" (user mode only) stands alone') for item in found)
+    assert any(item.startswith('modes: "portable" does not say where') for item in found)
 
 
 def test_the_portable_table_is_required_for_a_portable_package_and_possible_for_any_other() -> None:
     """``modes = ["portable"]`` needs ``[portable]``; a package with other modes may have the table."""
     table = '[portable]\npersist = ["config"]\n'
     for modes in ("", 'modes = ["system"]\n', 'modes = ["user"]\n'):
-        assert version_manifest(modes + table).portable.persist == ("config",)
+        found = version_manifest(modes + table)
+        assert found.portable.persist == ("config",) and found.is_portable
+    assert not version_manifest().is_portable
+    assert version_manifest('modes = ["portable"]\n' + table) == version_manifest('modes = ["user"]\n' + table)
     assert any("portable" in item and "required" in item for item in problems('format = 2\nmodes = ["portable"]\n'))
+
+
+def test_a_persist_pattern_may_stand_only_in_the_last_part_and_never_for_everything() -> None:
+    """``*.ini`` and ``conf/*.ini`` are accepted; a pattern for a folder, and one that would take the whole program for data, are not."""
+    good = '["*.ini", "conf/job?.dcp"]'
+    assert version_manifest(f"[portable]\npersist = {good}\n").portable.persist == ("*.ini", "conf/job?.dcp")
+    for bad in ("*", "*.*", "conf/*", "*/a.ini"):
+        assert any("portable.persist" in item for item in problems(f'format = 2\n[portable]\npersist = ["{bad}"]\n')), bad
 
 
 @pytest.mark.parametrize("key", ["args", "env", "prepare"])

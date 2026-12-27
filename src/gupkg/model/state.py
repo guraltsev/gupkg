@@ -28,7 +28,7 @@ a registry version always wins over it, because a copy never overwrites (design 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cmp_to_key
 from pathlib import Path
@@ -404,6 +404,55 @@ def plain_path(path: str) -> str:
     'saves/slot 1'
     """
     return "/".join(part for part in path.replace("\\", "/").split("/") if part not in ("", "."))
+
+
+def path_matcher(paths: Sequence[str]) -> Callable[[str], bool]:
+    """Return a function that tells whether a relative path is one of *paths* or lies below one.
+
+    Parameters
+    ----------
+    paths : sequence of str
+        Relative paths. In the last part ``*`` stands for any characters and ``?`` for one.
+
+    Returns
+    -------
+    callable
+        Takes a relative path with ``/``; letter case is ignored, as Windows does.
+
+    Examples
+    --------
+    >>> is_data = path_matcher(["config", "*.dcp"])
+    >>> is_data("config/a.ini"), is_data("My.DCP"), is_data("sub/my.dcp"), is_data("app.exe")
+    (True, True, False, False)
+    """
+    plain = [plain_path(path).casefold() for path in paths if path.strip()]
+    exact = tuple(path for path in plain if not is_pattern(path))
+    # Windows allows [ and ] in names, so only * and ? are special.
+    texts = [re.escape(path).replace(r"\*", "[^/]*").replace(r"\?", "[^/]") for path in plain if is_pattern(path)]
+    pattern = re.compile(f"(?:{'|'.join(texts)})(?:/.*)?", re.DOTALL) if texts else None
+
+    def _matches(path: str) -> bool:
+        """Compare one path with the exact paths first, then with the patterns."""
+        folded = path.casefold()
+        return any(folded == item or folded.startswith(item + "/") for item in exact) or bool(pattern and pattern.fullmatch(folded))
+
+    return _matches
+
+
+def is_pattern(path: str) -> bool:
+    """Return whether *path* has a ``*`` or ``?``, which no Windows file name can have.
+
+    Parameters
+    ----------
+    path : str
+        The path.
+
+    Returns
+    -------
+    bool
+        Whether it stands for several files.
+    """
+    return "*" in path or "?" in path
 
 
 class PackageFilesError(ValueError):

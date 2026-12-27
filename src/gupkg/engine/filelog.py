@@ -33,9 +33,9 @@ from pathlib import Path
 from ..core import write_bytes_atomic
 from ..model.checksum import ChecksumInvalid, normalize_sha256
 from ..model.manifest import Manifest
-from ..model.state import PackageFiles, plain_path
+from ..model.state import PackageFiles, path_matcher, plain_path
 from ..services.safepath import is_reparse_point
-from .fingerprint import LINK_MARK, aggregate_digest, diff_app
+from .fingerprint import LINK_MARK, WorkProgress, aggregate_digest, diff_app
 from .receipts import read_receipt
 
 # The name of the log inside a version folder.
@@ -163,7 +163,7 @@ def is_disposable(version: str) -> bool:
     return version.casefold().endswith(_SELF_UPDATING_SUFFIX)
 
 
-def scan_app(app: Path, skip: Sequence[str] = ()) -> dict[str, FileRecord]:
+def scan_app(app: Path, skip: Sequence[str] = (), *, task: str = "reading files") -> dict[str, FileRecord]:
     """Read every file of *app* and return its record by relative path.
 
     Parameters
@@ -172,6 +172,8 @@ def scan_app(app: Path, skip: Sequence[str] = ()) -> dict[str, FileRecord]:
         The ``App`` folder.
     skip : sequence of str
         Paths that are left out, with everything below them.
+    task : str
+        What the progress of a long reading is called.
 
     Returns
     -------
@@ -183,7 +185,10 @@ def scan_app(app: Path, skip: Sequence[str] = ()) -> dict[str, FileRecord]:
     OSError
         If a folder cannot be listed or a file cannot be read.
     """
-    found = {relative: _read(path, is_link) for relative, path, is_link in _walk(app, skip)}
+    listed = list(_walk(app, skip))
+    progress = WorkProgress(task, sum(size for *_, size in listed))
+    found = {relative: _read(path, is_link, progress) for relative, path, is_link, _ in listed}
+    progress.finish()
     return dict(sorted(found.items(), key=lambda item: item[0].casefold()))
 
 
@@ -213,8 +218,8 @@ def compare_app(app: Path, log: Mapping[str, FileRecord], skip: Sequence[str] = 
     """
     is_skipped = _skipper(skip)
     expected = {path.casefold(): (path, record) for path, record in log.items() if not is_skipped(path)}
-    modified, extra = [], []
-    for relative, path, is_link in _walk(app, skip):
+    modified, extra, unread = [], [], []
+    for relative, path, is_link, size in _walk(app, skip):
         known = expected.pop(relative.casefold(), None)
         if known is None:
             extra.append(relative)
@@ -226,8 +231,14 @@ def compare_app(app: Path, log: Mapping[str, FileRecord], skip: Sequence[str] = 
             status = os.stat(path)
             if (status.st_size, status.st_mtime_ns) == (record.size, record.mtime_ns):
                 continue
-        if _read(path, is_link).sha256 != record.sha256:
+        unread.append((relative, path, is_link, size, record.sha256))
+
+    # Only these files have to be read, so their size is the whole work.
+    progress = WorkProgress("checking files", sum(item[3] for item in unread))
+    for relative, path, is_link, _, sha256 in unread:
+        if _read(path, is_link, progress).sha256 != sha256:
             modified.append(relative)
+    progress.finish()
     missing = [path for path, _ in expected.values()]
     return Difference(*(tuple(sorted(names, key=str.casefold)) for names in (modified, missing, extra)))
 
@@ -425,7 +436,7 @@ def _parse(text: str) -> dict[str, FileRecord]:
     return found
 
 
-def _read(path: Path, is_link: bool) -> FileRecord:
+def _read(path: Path, is_link: bool, progress: WorkProgress) -> FileRecord:
     """Return the record of one file; both checksums come from one reading."""
     if is_link:
         return FileRecord(LINK_MARK, 0, 0, 0)
@@ -434,28 +445,31 @@ def _read(path: Path, is_link: bool) -> FileRecord:
         while chunk := handle.read(_CHUNK):
             digest.update(chunk)
             crc, size = zlib.crc32(chunk, crc), size + len(chunk)
+            progress.add(len(chunk))
         mtime = os.fstat(handle.fileno()).st_mtime_ns
     return FileRecord(digest.hexdigest(), crc, size, mtime)
 
 
 def _skipper(skip: Sequence[str]) -> Callable[[str], bool]:
     """Return a function that tells whether a relative path is one of *skip* or lies below one."""
-    prefixes = tuple(item.replace("\\", "/").strip("/").casefold() for item in skip if item.strip())
-    return lambda path: any(path.casefold() == item or path.casefold().startswith(item + "/") for item in prefixes)
+    return path_matcher(skip)
 
 
-def _walk(app: Path, skip: Sequence[str]) -> Iterator[tuple[str, Path, bool]]:
-    """Yield ``(relative path with /, path, is a link)`` of every file and link below *app* that *skip* does not name."""
+def _walk(app: Path, skip: Sequence[str]) -> Iterator[tuple[str, Path, bool, int]]:
+    """Yield ``(relative path with /, path, is a link, size)`` of every file and link below *app* that *skip* does not name."""
     is_skipped = _skipper(skip)
     stack = [Path(app)]
+    progress = WorkProgress("listing files", unit="files")
     while stack:
         for entry in list(os.scandir(stack.pop())):
             path = Path(entry.path)
             relative = path.relative_to(app).as_posix()
+            progress.add(1)
             if is_skipped(relative):
                 continue
             is_link = is_reparse_point(path)
             if not is_link and entry.is_dir(follow_symlinks=False):
                 stack.append(path)
             else:
-                yield relative, path, is_link
+                yield relative, path, is_link, 0 if is_link else entry.stat(follow_symlinks=False).st_size
+    progress.finish()

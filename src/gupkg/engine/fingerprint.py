@@ -23,16 +23,71 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from ..catalog.local import is_reparse_point
+from ..model.state import path_matcher
+from ..report.events import Progress, emit
 
 # What a link or junction is recorded as: its name only, never its target or its contents.
 LINK_MARK = "<link>"
 
 # The chunk size used to hash large files.
 _CHUNK = 1024 * 1024
+# Work that ends within this many seconds shows no progress; longer work reports it this often.
+SILENT_SECONDS = 0.5
+INTERVAL_SECONDS = 0.2
+
+
+class WorkProgress:
+    """Report how far a long walk over files is, so that reading a large ``App`` never looks like a program that hangs.
+
+    Parameters
+    ----------
+    task : str
+        What is being done, as it is shown.
+    total : int, optional
+        The whole amount; ``None`` while it is unknown.
+    unit : str
+        ``B`` for bytes, otherwise the name of the counted unit.
+
+    Methods
+    -------
+    add
+        Count an amount as done, and report it now and then.
+    finish
+        End the report.
+    """
+
+    def __init__(self, task: str, total: int | None = None, unit: str = "B") -> None:
+        self._task, self._total, self._unit = task, total, unit
+        self._done, self._shown = 0, False
+        self._next = time.monotonic() + SILENT_SECONDS
+
+    def add(self, amount: int) -> None:
+        """Count an amount as done, and report it when the last report is old enough.
+
+        Parameters
+        ----------
+        amount : int
+            How much was done since the last call.
+        """
+        self._done += amount
+        now = time.monotonic()
+        if now < self._next:
+            return
+        # A file may have grown since it was listed; only ``finish`` reports the total, because that ends the report.
+        done = self._done if self._total is None else min(self._done, max(self._total - 1, 0))
+        emit(Progress(self._task, done, self._total, self._unit))
+        self._shown, self._next = True, now + INTERVAL_SECONDS
+
+    def finish(self) -> None:
+        """End the report; work that was never reported stays silent."""
+        if self._shown:
+            total = max(self._done if self._total is None else self._total, 1)
+            emit(Progress(self._task, total, total, self._unit))
 
 
 def app_files(app: Path) -> dict[str, str]:
@@ -54,8 +109,11 @@ def app_files(app: Path) -> dict[str, str]:
         If a file cannot be read.
     """
     found: dict[str, str] = {}
-    for relative, path, is_link in _walk(app):
-        found[relative] = LINK_MARK if is_link else _file_digest(path)
+    listed = list(_walk(app))
+    progress = WorkProgress("checking files", sum(size for *_, size in listed))
+    for relative, path, is_link, _ in listed:
+        found[relative] = LINK_MARK if is_link else _file_digest(path, progress)
+    progress.finish()
     return dict(sorted(found.items(), key=lambda item: item[0].casefold()))
 
 
@@ -110,13 +168,7 @@ def diff_app(app: Path, recorded: Mapping[str, str], skip: Collection[str] = ())
     tuple of list
         ``(modified, missing, extra)`` relative paths, sorted.
     """
-    # Normalise the skipped paths to case-folded ``/`` prefixes so folders and files match alike.
-    prefixes = [item.replace("\\", "/").strip("/").casefold() for item in skip if item.strip()]
-
-    def _is_skipped(path: str) -> bool:
-        """Return whether *path* is a skipped item or lies below one."""
-        folded = path.casefold()
-        return any(folded == prefix or folded.startswith(prefix + "/") for prefix in prefixes)
+    _is_skipped = path_matcher(tuple(skip))
 
     # Compare by case-folded name, as Windows does, after dropping the skipped state paths from both sides.
     now = {key: value for key, value in app_files(app).items() if not _is_skipped(key)}
@@ -134,19 +186,21 @@ def diff_app(app: Path, recorded: Mapping[str, str], skip: Collection[str] = ())
 # --- supporting helpers ---
 
 
-def _file_digest(path: Path) -> str:
+def _file_digest(path: Path, progress: WorkProgress) -> str:
     """Return the SHA-256 of the file *path*, read in chunks."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(_CHUNK), b""):
             digest.update(chunk)
+            progress.add(len(chunk))
     return digest.hexdigest()
 
 
 def _walk(root: Path):
-    """Yield ``(relative posix path, absolute path, is_link)`` for every file and link below *root*, links not entered."""
+    """Yield ``(relative posix path, absolute path, is_link, size)`` for every file and link below *root*, links not entered."""
     # Depth-first walk with an explicit stack; an unreadable folder is passed over rather than failing the whole walk.
     stack = [Path(root)]
+    progress = WorkProgress("listing files", unit="files")
     while stack:
         folder = stack.pop()
         try:
@@ -158,9 +212,11 @@ def _walk(root: Path):
         for entry in entries:
             path = Path(entry.path)
             relative = path.relative_to(root).as_posix()
+            progress.add(1)
             if is_reparse_point(path):
-                yield relative, path, True
+                yield relative, path, True, 0
             elif entry.is_dir(follow_symlinks=False):
                 stack.append(path)
             else:
-                yield relative, path, False
+                yield relative, path, False, entry.stat(follow_symlinks=False).st_size
+    progress.finish()

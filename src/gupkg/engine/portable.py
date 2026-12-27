@@ -12,6 +12,7 @@ Usage and API
 ``hand_back(system, app, data_dir, persist)`` copies persisted state out of the outgoing ``App`` into ``data``;
 ``hand_over(system, app, data_dir, persist)`` links or copies it into the incoming ``App``;
 ``copy_whole(source, target)`` copies a file or folder so that *target* is complete or absent;
+``named_items(persist, *folders)`` replaces patterns such as ``*.dcp`` by the names that match;
 ``create_markers(app, manifest)`` creates the ``[portable] markers`` of a portable package in a staged ``App``. ``PortableError`` reports a persisted path that would leave ``App`` or ``data``.
 
 Implementation Approach
@@ -34,6 +35,7 @@ from pathlib import Path
 from ..catalog.local import canonical_path, is_inside, is_reparse_point
 from ..core import write_bytes_atomic
 from ..model.manifest import Manifest
+from ..model.state import is_pattern, path_matcher, plain_path
 from ..services.safepath import remove_tree
 from ..system.port import System
 
@@ -73,7 +75,7 @@ def hand_back(system: System, app: Path, data_dir: Path, persist: Sequence[str])
     """
     # Handle each persisted item: skip what is absent or already a junction, otherwise save it.
     saved: list[str] = []
-    for item in persist:
+    for item in named_items(persist, app):
         source = _confined(app, item)
         target = _confined(data_dir, item)
         if not os.path.lexists(source) or is_reparse_point(source):
@@ -160,7 +162,7 @@ def hand_over(system: System, app: Path, data_dir: Path, persist: Sequence[str],
         If an item would leave ``App`` or ``data``.
     """
     handled: list[str] = []
-    for item in persist:
+    for item in named_items(persist, app, data_dir):
         link = _confined(app, item)
         saved = _confined(data_dir, item)
 
@@ -190,6 +192,38 @@ def hand_over(system: System, app: Path, data_dir: Path, persist: Sequence[str],
             write_bytes_atomic(link, saved.read_bytes())
         handled.append(item)
     return handled
+
+
+def named_items(persist: Sequence[str], *folders: Path) -> list[str]:
+    """Return *persist* with every pattern replaced by the files and folders in *folders* that it matches.
+
+    Parameters
+    ----------
+    persist : sequence of str
+        The ``[portable] persist`` items; the last part of one may have ``*`` and ``?``.
+    *folders : Path
+        ``App``, ``data`` or both.
+
+    Returns
+    -------
+    list of str
+        Relative paths, each once. An item that is no pattern stays, whether it exists or not.
+
+    Raises
+    ------
+    PortableError
+        If a pattern would leave a folder.
+    """
+    found = {item.casefold(): item for item in persist if not is_pattern(item)}
+    for item in filter(is_pattern, persist):
+        matches, parent = path_matcher([item]), plain_path(item).rpartition("/")[0]
+        for base in folders:
+            folder = _confined(base, item).parent
+            for name in sorted(os.listdir(folder)) if folder.is_dir() else ():
+                path = f"{parent}/{name}" if parent else name
+                if matches(path):
+                    found.setdefault(path.casefold(), path)
+    return list(found.values())
 
 
 def create_markers(app: Path, manifest: Manifest) -> list[str]:

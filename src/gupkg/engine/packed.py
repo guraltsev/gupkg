@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..catalog.local import DATA_DIR_NAME
-from ..model.state import PackageFiles, VersionState
+from ..model.state import PackageFiles, VersionState, path_matcher
 from ..model.version import ARCHIVE_NAME, command_name
 from ..report.events import Progress, Step, Warning, emit, phase
 from ..services.safepath import UnsafePath, check_member_set, is_reparse_point, remove_tree
@@ -50,7 +50,7 @@ from .filelog import (
     skipped_paths,
     write_log,
 )
-from .portable import create_markers, hand_back, scratch_name
+from .portable import create_markers, hand_back, named_items, scratch_name
 from .receipts import read_receipt, update_receipt
 
 # The largest dictionary, in MiB: the bigger it is, the farther apart repeated data is still found.
@@ -437,7 +437,7 @@ def list_app(app: Path, skip: Sequence[str] = ()) -> dict[str, tuple[int, int]]:
     """
     if is_reparse_point(app):
         raise PackError(f"{app} is a link; only a real folder is packed")
-    left_out = {os.path.normcase(os.path.join(app, item)) for item in skip}
+    is_left_out = path_matcher(skip)
     files: dict[str, tuple[int, int]] = {}
     names: list[str] = []
 
@@ -448,8 +448,8 @@ def list_app(app: Path, skip: Sequence[str] = ()) -> dict[str, tuple[int, int]]:
 
     try:
         for current, folders, found in os.walk(app, onerror=_fail):
-            folders[:] = [item for item in folders if os.path.normcase(os.path.join(current, item)) not in left_out]
-            found = [item for item in found if os.path.normcase(os.path.join(current, item)) not in left_out]
+            folders[:] = [item for item in folders if not is_left_out(Path(current, item).relative_to(app).as_posix())]
+            found = [item for item in found if not is_left_out(Path(current, item).relative_to(app).as_posix())]
             for item in [*folders, *found]:
                 path = Path(current, item)
                 if is_reparse_point(path):
@@ -505,7 +505,8 @@ def _delete_app(engine: Engine, package_path: Path, state: VersionState, kept: P
     What ``data`` has is newer: it was saved when the version was left.
     """
     app, data = state.path / "App", package_path / "data"
-    hand_back(engine.system, app, data, [item for item in kept.persisted(state.manifest) if not os.path.lexists(data / item)])
+    items = named_items(kept.persisted(state.manifest), app)
+    hand_back(engine.system, app, data, [item for item in items if not os.path.lexists(data / item)])
     discard(app, work_root, engine.replace)
 
 

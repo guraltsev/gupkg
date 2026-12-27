@@ -20,7 +20,6 @@ from pathlib import Path
 import pytest
 
 from gupkg.model.scope import (
-    PORTABLE_REFUSAL,
     SYSTEM_ONLY_REFUSAL,
     USER_ONLY_REFUSAL,
     ModeRefused,
@@ -180,10 +179,8 @@ def test_the_resolve_text_names_the_mode_the_root_and_its_source(tmp_path: Path)
         pytest.param(Mode.SYSTEM, ("system", "user"), None, id="both-in-system"),
         pytest.param(Mode.USER, ("user",), None, id="user-only-in-user"),
         pytest.param(Mode.SYSTEM, ("system",), None, id="system-only-in-system"),
-        pytest.param(Mode.USER, ("portable",), None, id="portable-in-user"),
         pytest.param(Mode.USER, ("system",), SYSTEM_ONLY_REFUSAL, id="system-only-in-user"),
         pytest.param(Mode.SYSTEM, ("user",), USER_ONLY_REFUSAL, id="user-only-in-system"),
-        pytest.param(Mode.SYSTEM, ("portable",), PORTABLE_REFUSAL, id="portable-in-system"),
     ],
 )
 def test_a_package_is_checked_against_the_mode_of_the_scope(tmp_path: Path, mode: Mode, supported: tuple[str, ...], message: str | None) -> None:

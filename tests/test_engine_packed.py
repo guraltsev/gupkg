@@ -21,11 +21,12 @@ from pathlib import Path
 
 import pytest
 
-from gupkg.engine import lifecycle
+from gupkg.engine import fingerprint, lifecycle
 from gupkg.engine.filelog import FileLogError, compare_app, read_log, scan_app, write_log
 from gupkg.engine.fingerprint import aggregate_digest, app_files
 from gupkg.engine.receipts import update_receipt
 from gupkg.model.plan import PackageResult, Request
+from gupkg.report.events import Progress, use_reporter
 from tests.support.engine import World, current
 
 
@@ -324,6 +325,57 @@ def test_a_refresh_keeps_the_files_that_only_the_old_app_had(world: World) -> No
 
 
 # ---------------------------------------------------------------------------
+# Progress of reading a large App
+# ---------------------------------------------------------------------------
+
+
+class _Seen:
+    """Collect the progress events of a run."""
+
+    def __init__(self) -> None:
+        self.events: list[Progress] = []
+
+    def handle(self, event: object) -> None:
+        """Remember *event* when it is progress."""
+        if isinstance(event, Progress):
+            self.events.append(event)
+
+
+@pytest.mark.unit
+def test_reading_a_large_app_reports_what_is_done_and_how_far_it_is(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first install of a shipped App and a full verify count files, then bytes, and each report ends exactly once."""
+    monkeypatch.setattr(fingerprint, "SILENT_SECONDS", 0.0)
+    monkeypatch.setattr(fingerprint, "INTERVAL_SECONDS", 0.0)
+    world.publish_shipped("game", "1.0", files={"game.exe": "MZ", "data/a.pak": "a" * 100})
+
+    for operation, options, task in (("install", {}, "recording checksums"), ("verify", {"full": True}, "checking files")):
+        seen = _Seen()
+        with use_reporter(seen):
+            assert do(world, operation, "game", **options).ok
+
+        assert {"listing files", task} <= {event.task for event in seen.events}
+        reading = [event for event in seen.events if event.task == task]
+        assert reading[0].done < 102 and [event.done for event in reading if event.done >= event.total] == [102]
+
+
+@pytest.mark.unit
+def test_short_work_is_silent_and_a_file_that_grew_does_not_end_the_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing is shown for work of a moment; more than the expected bytes never look like the end before the end."""
+    seen = _Seen()
+    with use_reporter(seen):
+        quick = fingerprint.WorkProgress("quick", 10)
+        quick.add(10)
+        quick.finish()
+        monkeypatch.setattr(fingerprint, "SILENT_SECONDS", 0.0)
+        monkeypatch.setattr(fingerprint, "INTERVAL_SECONDS", 0.0)
+        grown = fingerprint.WorkProgress("grown", 10)
+        grown.add(25)
+        grown.finish()
+
+    assert [(event.task, event.done, event.total) for event in seen.events] == [("grown", 9, 10), ("grown", 10, 10)]
+
+
+# ---------------------------------------------------------------------------
 # Data that a program keeps in App
 # ---------------------------------------------------------------------------
 
@@ -381,6 +433,20 @@ def test_a_persist_that_cannot_be_done_leaves_the_data_where_it_was(
     assert not result.ok and message in result.error["message"]
     assert (package / "1.0" / "App" / "saves" / "a.sav").read_text(encoding="utf-8") == "a"
     assert not (package / ".gupkg" / "persist.toml").exists() and do(world, "verify", "game").ok
+
+
+@pytest.mark.process
+def test_packing_leaves_out_what_a_pattern_names_and_keeps_the_newer_data(world: World) -> None:
+    """The profiles of an old version are not packed, and the older one in its ``App`` does not replace the one in ``data``."""
+    package = two_versions(world, members={"app.exe": "MZ"}, tables='[portable]\npersist = ["*.dcp"]\n')
+    (package / "1.0" / "App" / "job.dcp").write_text("old", encoding="utf-8")
+    write(package / "data" / "job.dcp", "newest")
+
+    assert do(world, "pack", "tool").ok
+
+    assert forms(package / "1.0") == "App.7z" and (package / "data" / "job.dcp").read_text(encoding="utf-8") == "newest"
+    assert do(world, "switch", "tool", version="1.0").ok
+    assert (package / "1.0" / "App" / "job.dcp").read_text(encoding="utf-8") == "newest"
 
 
 @pytest.mark.unit

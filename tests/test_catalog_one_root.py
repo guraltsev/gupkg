@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from gupkg.catalog.catalog import ListFilter, NotFound
-from gupkg.model.scope import PORTABLE_REFUSAL, SYSTEM_ONLY_REFUSAL, USER_ONLY_REFUSAL
+from gupkg.model.scope import SYSTEM_ONLY_REFUSAL, USER_ONLY_REFUSAL
 from gupkg.model.state import InstallRecord
 from gupkg.system.fake import FakeSystem
 from tests.support.catalog import activate, build_registry, make_catalog, version_text, write_record, write_version
@@ -180,7 +180,7 @@ def test_list_available_marks_what_the_system_mode_cannot_install(tmp_path: Path
     views = {view.name: view for view in catalog.list(ListFilter(include_available=True)).views}
 
     assert (views["mine"].restriction, views["mine"].restriction_reason) == ("user only", USER_ONLY_REFUSAL)
-    assert (views["port"].restriction, views["port"].restriction_reason) == ("user only", PORTABLE_REFUSAL)
+    assert (views["port"].restriction, views["port"].restriction_reason) == ("user only", USER_ONLY_REFUSAL)
     assert views["tool"].restriction is None
 
 

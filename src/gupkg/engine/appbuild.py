@@ -303,7 +303,7 @@ def populate_version(
                     emit(Step(line, "info"))
 
             # Log every file (decision D41) before data is connected, which is no part of the program.
-            files = scan_app(staged, no_program)
+            files = scan_app(staged, no_program, task="recording checksums")
             if connect is not None:
                 connect(staged)
             emit(Step("the finished App is moved into place", "ok"))

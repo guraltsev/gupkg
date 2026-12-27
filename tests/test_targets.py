@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from gupkg.catalog.catalog import CatalogError, NotFound, parse_selector
-from gupkg.model.scope import PORTABLE_REFUSAL, SYSTEM_ONLY_REFUSAL, USER_ONLY_REFUSAL, ModeRefused
+from gupkg.model.scope import SYSTEM_ONLY_REFUSAL, USER_ONLY_REFUSAL, ModeRefused
 from gupkg.system.port import Mode
 from gupkg.targets import TargetRequest, resolve_target
 from tests.support.catalog import build_registry, version_text
@@ -75,7 +75,7 @@ def test_a_path_inside_the_scopes_root_resolves_that_package(tmp_path: Path, ele
 
 
 def test_a_portable_package_resolves_in_a_normal_process_and_is_refused_in_an_elevated_one(tmp_path: Path) -> None:
-    """A portable package installs for a single user: a system (elevated) run is refused with the portable message."""
+    """The older ``modes = ["portable"]`` means a single user: a system (elevated) run is refused with that message."""
     machine = Machine(tmp_path)
     registry_package(machine, modes='["portable"]')
     assert resolve(machine, "tool").scope.mode is Mode.USER
@@ -85,7 +85,7 @@ def test_a_portable_package_resolves_in_a_normal_process_and_is_refused_in_an_el
     with pytest.raises(ModeRefused) as raised:
         resolve(elevated, "tool")
 
-    assert str(raised.value) == PORTABLE_REFUSAL
+    assert str(raised.value) == USER_ONLY_REFUSAL
 
 
 def test_an_elevated_process_refuses_a_user_only_package(tmp_path: Path) -> None:

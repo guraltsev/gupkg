@@ -135,8 +135,8 @@ application whose files are already there, and `verify` finds what drifted.
   shell is `system` (all users, `C:\opt`), any other shell is `user` (`%USERPROFILE%\opt`). There is no mode option and no
   setting that selects one, and gupkg never starts an elevated copy of itself: to manage system packages, start gupkg or
   `gupkg-manager` from an administrator shell (or the Start Menu entry "gupkg manager (administrator)"). `--root DIR`
-  chooses another root of the same mode. A package says which modes it allows (`modes`); a **portable** package
-  (`modes = ["portable"]`, state kept in the package folder) is its own package and installs for a single user only.
+  chooses another root of the same mode. A package says which modes it allows (`modes`). That a package is **portable**
+  is another matter: it keeps its settings beside itself, and gupkg keeps them across updates (`[portable]`), in either mode.
 - **Format 2 `pkg.toml`.** One `[source]` per version, a separate `[track]` table in a tracker folder, built-in services
   instead of scripts (version discovery, unpacking, checksum discovery, post-unpack steps), and `snake_case` everywhere.
 - **One `update`.** `update NAME` asks the package's vendor (through its recipe, the tracker), writes the new version as a
@@ -516,7 +516,7 @@ gupkg update  ·  system root C:\opt  ·  elevated
 crystaldiskinfo
   Track     ✗  failed
   ERROR: the update recipe C:\opt\crystaldiskinfo\_check_updates\pkg.toml is not valid for gupkg 1.2.0:
-      modes: a package is portable or not; publish a separate "<name>-portable" package
+      modes: unknown mode 'users'; did you mean 'user'?
     hint: fix C:\opt\crystaldiskinfo\_check_updates\pkg.toml (`gupkg pkg check ...` lists its problems); or replace it
           with the recipe of registry main: `gupkg update crystaldiskinfo --refresh-recipe` (the old one is saved)
   ✗  crystaldiskinfo failed
@@ -590,7 +590,7 @@ The version is the folder name and the package name is the package folder's name
 format = 2
 description = "Fast text search"                       # information only
 project_url = "https://github.com/BurntSushi/ripgrep"  # information only, never fetched
-modes = ["system", "user"]                             # the modes it may be installed in (default: both), or ["portable"]
+modes = ["system", "user"]                             # the modes it may be installed in (default: both)
 requires_gupkg = ">=1.0"                               # minimum gupkg; an older one exits with code 6
 record_manifest = true                                 # read by gupkg up to 1.1; newer ones always write App.files
 
@@ -706,13 +706,14 @@ module = "pkg.local/fix.py"                                 # escape hatch (hook
   definition with a different name. A file or shortcut that already exists where a package would write one, and that no
   installed package owns, is refused too (`file-exists`): move it away, or run the command again with
   `--overwrite=orphaned-bin-files` (shims and wrappers in `bin`) or `--overwrite=orphaned-shortcuts`, or both separated by a comma.
-- **`modes`** says where the package may be installed: `["system", "user"]` (the default), `["system"]` or `["user"]`, or
-  `["portable"]` for a portable package, which installs for a single user only. A list that mixes `portable` with `system` or
-  `user` is invalid: a package for those modes keeps data by having a `[portable]` table. In the system root only an administrator
-  can change that data, so this suits a program that always runs as administrator. A package whose `modes` lack the mode of the run is
-  refused before any work.
-- **`[portable]`** (required when `modes = ["portable"]`, possible with any `modes`): `persist` (paths kept in `<package>\data`
-  and linked into every version's `App`) and `markers` (files that switch the program to portable mode). There are no
+- **`modes`** says where the package may be installed: `["system", "user"]` (the default), `["system"]` or `["user"]`.
+  A package whose `modes` lack the mode of the run is refused before any work.
+- **`[portable]`** makes a package portable: the program keeps its settings beside itself, and gupkg keeps them across updates. It
+  says nothing about where the package installs. `persist` lists the files and folders that are kept in `<package>\data` and put into
+  every version's `App`; the last part of a path may have `*` and `?`, as in `"*.ini"`, which also covers files that the program
+  creates later. `markers` are files that switch the program to portable mode. In the system root only an administrator can change the
+  data, so there it suits a program that always runs as administrator. The older `modes = ["portable"]` is still read: it means
+  `modes = ["user"]` and requires this table. There are no
   per-mode step tables: the install-time steps of every package are its `[[prepare]]` rows
   (`remove`, `rename`, `copy`, `write`, `module`).
 

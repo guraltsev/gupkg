@@ -117,7 +117,7 @@ def format_progress(event: Progress) -> str:
     # Byte transfers read as sizes; any other unit is shown as plain counts.
     show = format_bytes if event.unit == "B" else (lambda n: f"{n} {event.unit}")
     if event.total is None:
-        return f"{event.task}: {show(event.done)} received"
+        return f"{event.task}: {show(event.done)}" + (" received" if event.unit == "B" else "")
     percentage = min(event.done / event.total * 100, 100) if event.total else 100
     return f"{event.task}: {show(event.done)} / {show(event.total)} ({percentage:.0f}%)"
 

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from gupkg.model.scope import PORTABLE_REFUSAL, SYSTEM_ONLY_REFUSAL, USER_ONLY_REFUSAL
+from gupkg.model.scope import SYSTEM_ONLY_REFUSAL, USER_ONLY_REFUSAL
 from gupkg.services.safepath import remove_tree
 from gupkg.system.port import Mode
 from tests.support.engine import World, pkg_text
@@ -154,14 +154,13 @@ def assert_nothing_was_created(world: World, mode: str) -> None:
 
 
 def test_a_portable_package_in_system_mode_is_refused_before_any_file_is_created(tmp_path: Path, elevated_world: World) -> None:
-    """The portable package of the user test, in an elevated (system) run, is refused with the portable message and creates nothing."""
+    """The portable package of the user test, in an elevated (system) run, is refused with the single-user message and creates nothing."""
     publish_in_registry(elevated_world, tmp_path, top=PORTABLE_TOP, tables='[portable]\npersist = ["config"]\n', mode="system")
     elevated_world.fake.fetch_log.clear()
 
     result = elevated_world.one("install", "tool")
 
-    assert not result.ok and result.exit_code == 2 and result.error["message"] == PORTABLE_REFUSAL
-    assert PORTABLE_REFUSAL == "This is a portable package: it installs only for a single user. Run gupkg without administrator rights."
+    assert not result.ok and result.exit_code == 2 and result.error["message"] == USER_ONLY_REFUSAL
     assert_nothing_was_created(elevated_world, "system")
 
 
@@ -180,6 +179,23 @@ def test_a_system_only_package_keeps_its_data_across_an_update(elevated_world: W
 
     assert (package / "1.1" / "App" / "settings.ini").read_text(encoding="utf-8") == "mine"
     assert (package / "data" / "settings.ini").read_text(encoding="utf-8") == "mine"
+
+
+def test_a_persist_pattern_keeps_files_that_the_program_creates_later(elevated_world: World) -> None:
+    """``persist = ["*.dcp"]``: a profile made after the install is no changed file, survives an update, and the program's own files do not."""
+    tables = '[portable]\npersist = ["*.dcp"]\n'
+    elevated_world.publish("tool", "1.0", mode="system", members=MEMBERS, top='modes = ["system"]\n', tables=tables)
+    assert elevated_world.one("install", "tool").ok
+    package = elevated_world.root("system") / "tool"
+    (package / "current" / "App" / "New Job.DCP").write_text("mine", encoding="utf-8")
+
+    assert elevated_world.one("verify", "tool").status == "healthy"
+    elevated_world.publish("tool", "1.1", mode="system", members=MEMBERS, top='modes = ["system"]\n', tables=tables)
+    assert elevated_world.one("update", "tool").version == "1.1"
+
+    assert (package / "1.1" / "App" / "New Job.DCP").read_text(encoding="utf-8") == "mine"
+    assert [item.name for item in (package / "data").iterdir()] == ["New Job.DCP"]
+    assert elevated_world.one("verify", "tool").status == "healthy"
 
 
 def test_a_system_only_package_in_user_mode_is_refused_before_any_file_is_created(world: World, tmp_path: Path) -> None:

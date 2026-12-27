@@ -31,7 +31,7 @@ from typing import Any
 from ..tomlio import dumps_tables
 from .manifest import (
     _CHECKSUM_KEYS, _PREPARE_KEYS, _SHIM_KEYS, _SHORTCUT_KEYS, _SOURCE_KEYS, _TOP_KEYS, _TRACK_COMMON, _TRACK_PROVIDERS,
-    PORTABLE, SHA256_FROM, SOURCE_KINDS, TRACKER_DIR_NAME,
+    SHA256_FROM, SOURCE_KINDS, TRACKER_DIR_NAME,
 )
 
 # Every table of format 2, in the order the file lists them: (dotted name or "" for the top level, whether it is an array
@@ -42,8 +42,7 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
         ("description", '"Fast text search"', "What the program is, shown in lists. Information only."),
         ("project_url", '"https://example.org"', "The project's home page, for people. gupkg never fetches it."),
         ("modes", '["system", "user"]',
-         'Where the package may be installed: "system" and/or "user" (default both), or ["portable"] alone for a\n'
-         "portable package (user mode only; it needs [portable])."),
+         'Where the package may be installed: "system" (all users) and/or "user" (one user); default both.'),
         ("requires", '["other-package"]', "Other packages this one needs. Information only: gupkg installs nothing for it."),
         ("requires_gupkg", '">=1.0"', "The oldest gupkg that may install the package; an older one refuses it (exit code 6)."),
         ("record_manifest", "false",
@@ -161,8 +160,8 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
         ("write", '{ path = "portable.ini", content = "" }', "Write a file with this content."),
         ("module", '"pkg.local/fix.py"', "Run this package-local Python hook."),
     )),
-    ("portable", False, f'Required when modes = ["{PORTABLE}"]. In the system root only an administrator can change this data.', (
-        ("persist", '["config"]', "Paths kept in <package>\\data and linked into every version's App, so they outlive updates."),
+    ("portable", False, "A program that keeps its settings beside itself: with this table they outlive updates.", (
+        ("persist", '["config"]', 'Files and folders kept in <package>\\data and put into every version. The last part may have * and ?: "*.ini".'),
         ("markers", '["portable.txt"]', "Files that switch the program into portable mode: a path, or { path, content }."),
     )),
     ("shortcut", True, "A Start Menu shortcut; one row per shortcut.", (

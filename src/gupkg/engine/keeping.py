@@ -21,7 +21,7 @@ from pathlib import Path
 from ..catalog.local import DATA_DIR_NAME, canonical_path
 from ..catalog.packagefiles import write_persist
 from ..model.plan import EXIT_FAILED, PackageResult
-from ..model.state import PackageView, VersionState
+from ..model.state import PackageView, VersionState, path_matcher
 from ..model.scope import Scope
 from ..model.version import ARCHIVE_NAME, command_name, is_version_name
 from ..report.console import format_bytes
@@ -201,7 +201,7 @@ def accept_files(engine: Engine, view: PackageView, version: str | None, mode: M
         If the version has no ``App``, or none is named and none is active.
     """
     state = _with_app(view, version)
-    files = scan_app(state.path / "App", skipped_paths(state.manifest, view.local.kept))
+    files = scan_app(state.path / "App", skipped_paths(state.manifest, view.local.kept), task="recording checksums")
     write_log(state.path, files)
     note = f"the {len(files)} files of {state.name} are now the reference"
     emit(Step(note, "ok"))
@@ -250,7 +250,7 @@ def persist_paths(engine: Engine, view: PackageView, paths: Sequence[str], mode:
             raise PortableError(f"'{given}' must be a file or folder below App: {error}") from error
         folded = path.casefold()
         others = [item.replace("\\", "/").casefold() for item in (*known, *done)]
-        if any(folded == item or folded.startswith(item + "/") for item in others):
+        if path_matcher(others)(path):
             emit(Step(f"{path} is persisted already", "info"))
             continue
         if inner := [item for item in others if item.startswith(folded + "/")]:

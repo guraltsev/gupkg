@@ -952,7 +952,7 @@ def _write_receipt(
         skip = skipped_paths(run.chosen.manifest, run.view.kept)
         log, why = settled_log(plan.package_path, plan.version or "", skip)
         if log is None and why == NO_LOG and "app" not in (read_receipt(plan.package_path, plan.version or "").data or {}):
-            write_log(version_dir, scan_app(version_dir / "App", skip))
+            write_log(version_dir, scan_app(version_dir / "App", skip, task="recording checksums"))
 
     # The checksum facts come from the population, else from the verification of the copied version.
     checksum = populated.checksum if populated is not None and populated.checksum is not None else origin.record

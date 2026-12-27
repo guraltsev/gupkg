@@ -58,7 +58,7 @@ from .version import TRACKER_DIR_NAME, compare_versions, is_version_name
 FORMAT = 2
 # The install modes a package may list.
 MODES = ("system", "user")
-# A package is portable when its ``modes`` is exactly ``["portable"]``: it installs in the user root only (issue 035 4.6).
+# The older spelling of ``modes = ["user"]`` for a package with a ``[portable]`` table; it is read as that.
 PORTABLE = "portable"
 # The modes of a package that does not state ``modes``.
 DEFAULT_MODES = ("system", "user")
@@ -930,8 +930,7 @@ class Manifest:
     Methods
     -------
     supports
-        Return whether the package may be installed in *mode*: it is in ``modes``, or the package is
-        portable and the mode is ``user``.
+        Return whether the package may be installed in *mode*: it is in ``modes``.
     referenced_hooks
         Return the ``pkg.local`` files that ``[source]`` and ``[[prepare]]`` reference.
 
@@ -970,8 +969,8 @@ class Manifest:
     unknown : tuple[str, ...]
         What was ignored, because only a newer gupkg may know it.
     is_portable : bool
-        Return whether the package is portable (``modes = ["portable"]``): it installs in the user
-        root only.
+        Return whether the package is portable: it keeps its own data in the package folder
+        (``[portable]``), in any mode.
     """
 
     kind: ManifestKind
@@ -993,11 +992,11 @@ class Manifest:
 
     @property
     def is_portable(self) -> bool:
-        """Return whether the package is portable (``modes = ["portable"]``): it installs in the user root only."""
-        return self.modes == (PORTABLE,)
+        """Return whether the package is portable: it keeps its own data in the package folder (``[portable]``), in any mode."""
+        return self.portable is not None
 
     def supports(self, mode: str) -> bool:
-        """Return whether the package may be installed in *mode*: it is in ``modes``, or the package is portable and the mode is ``user``.
+        """Return whether the package may be installed in *mode*: it is in ``modes``.
 
         Parameters
         ----------
@@ -1009,7 +1008,7 @@ class Manifest:
         bool
             ``True`` when the package supports *mode*.
         """
-        return mode == "user" if self.is_portable else mode in self.modes
+        return mode in self.modes
 
     def referenced_hooks(self) -> tuple[str, ...]:
         """Return the ``pkg.local`` files that ``[source]`` and ``[[prepare]]`` reference.
@@ -1521,7 +1520,7 @@ def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKi
     source = _parse_source(collector, data.get("source"))
     track = _parse_track(collector, data.get("track"))
     prepare = _parse_prepare(collector, data.get("prepare"))
-    portable = _parse_portable(collector, data.get("portable"), modes)
+    portable = _parse_portable(collector, data.get("portable"), required=data.get("modes") == [PORTABLE])
     shortcuts = _parse_shortcuts(collector, data.get("shortcut"), modes)
     envs = _parse_envs(collector, data.get("env"))
     paths = _parse_paths(collector, data.get("path"), modes)
@@ -1571,23 +1570,25 @@ def parse_manifest_data(data: Mapping[str, Any], kind: ManifestKind = ManifestKi
 
 
 def _parse_modes(collector: _Collector, data: Mapping[str, Any]) -> tuple[str, ...]:
-    """Parse ``modes``: ``system`` and/or ``user`` (default both), or ``["portable"]`` alone (a portable package, user only)."""
+    """Parse ``modes``: ``system`` and/or ``user`` (default both). The older ``["portable"]`` is returned as ``("user",)``."""
     if "modes" not in data:
         return DEFAULT_MODES
     # The value must be a non-empty array of known, distinct modes; ``portable`` may not be mixed with the others.
     value = data["modes"]
     known = (*MODES, PORTABLE)
     if not isinstance(value, list) or not value or any(not isinstance(item, str) for item in value):
-        collector.error("modes", f"must be a non-empty array of {', '.join(known)}")
+        collector.error("modes", f"must be a non-empty array of {', '.join(MODES)}")
         return DEFAULT_MODES
     bad = [item for item in value if item not in known]
     for item in bad:
-        collector.error("modes", f"unknown mode '{item}'{_hint(item, known)}")
+        collector.error("modes", f"unknown mode '{item}'{_hint(item, MODES)}")
     # Duplicates and mixing ``portable`` with other modes are reported; unknown modes fall back to the default.
     if len(set(value)) != len(value):
         collector.error("modes", "lists a mode twice")
     if PORTABLE in value and len(set(value)) > 1 and not bad:
-        collector.error("modes", '"portable" (user mode only) stands alone; a package for other modes keeps data with a [portable] table and those modes')
+        collector.error("modes", '"portable" does not say where a package installs: list only "system" and "user"; the [portable] table makes it portable')
+    if value == [PORTABLE]:
+        return ("user",)
     return tuple(value) if not bad else DEFAULT_MODES
 
 
@@ -1965,12 +1966,11 @@ def _parse_prepare_step(collector: _Collector, name: str, value: Any, where: str
     return PrepareWrite(path, content) if path is not None else None
 
 
-def _parse_portable(collector: _Collector, raw: Any, modes: tuple[str, ...]) -> Portable | None:
-    """Parse ``[portable]`` (``persist`` and ``markers``), required when ``modes = ["portable"]``."""
-    # The table is required for a portable package and possible for any other: ``data`` is as protected as the root it is in.
-    is_portable = modes == (PORTABLE,)
+def _parse_portable(collector: _Collector, raw: Any, *, required: bool) -> Portable | None:
+    """Parse ``[portable]`` (``persist`` and ``markers``), which makes a package portable; ``modes = ["portable"]`` requires it."""
+    # Any mode may have the table: ``data`` is as protected as the root it is in.
     if raw is None:
-        if is_portable:
+        if required:
             collector.error("portable", 'is required when modes is ["portable"]')
         return None
     table = collector.table(raw, "portable")
@@ -1982,6 +1982,11 @@ def _parse_portable(collector: _Collector, raw: Any, modes: tuple[str, ...]) -> 
         item for item in (_relative_path(collector, value, "portable.persist")
                           for value in collector.strings(table, "persist", "portable")) if item is not None
     )
+    # A pattern names files of one folder; one without any other character would take the whole program for data.
+    for item in persist:
+        folder, _, last = item.replace("\\", "/").rpartition("/")
+        if set("*?") & set(folder) or (set("*?") & set(last) and not last.strip("*?.")):
+            collector.error("portable.persist", f"{item!r}: * and ? may stand only in the last part, next to other characters, as in '*.ini'")
     # Each marker is a path or a ``{ path, content }`` table.
     markers: list[Marker] = []
     raw_markers = table.get("markers", [])
@@ -2007,7 +2012,7 @@ def _parse_portable(collector: _Collector, raw: Any, modes: tuple[str, ...]) -> 
 
 
 def _parse_shortcuts(collector: _Collector, raw: Any, package_modes: tuple[str, ...]) -> tuple[Shortcut, ...]:
-    """Parse ``[[shortcut]]``, whose optional ``modes`` must be a non-empty subset of the package's (never ``portable``)."""
+    """Parse ``[[shortcut]]``, whose optional ``modes`` must be a non-empty subset of the package's."""
     # Read the required name and target, then the optional text keys, admin flag and modes.
     rows = []
     for index, row in collector.rows(raw, "shortcut"):
@@ -2043,10 +2048,10 @@ def _parse_shortcut_modes(
     if not isinstance(value, list) or not value or any(not isinstance(item, str) for item in value):
         collector.error(f"{where}.modes", f"must be a non-empty array of {', '.join(MODES)}")
         return None
-    # Every listed mode must be one of the package's own (and never ``portable``), each only once.
+    # Every listed mode must be one of the package's own, each only once.
     ok = True
     for item in value:
-        if item not in package_modes or item == PORTABLE:
+        if item not in package_modes:
             collector.error(f"{where}.modes", f"'{item}' is not one of the package's modes ({', '.join(package_modes)})")
             ok = False
     if len(set(value)) != len(value):

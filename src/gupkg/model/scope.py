@@ -37,7 +37,6 @@ from pathlib import Path
 
 from ..selfmgmt.elevation import UntrustedLocationError, untrusted_message
 from ..system.port import Mode, System
-from .manifest import PORTABLE
 from .settings import LAYER_DEFAULTS, Settings, SettingsError, expand_env
 
 # Exit codes of design 10.1 that mode handling can return.
@@ -59,8 +58,6 @@ SYSTEM_ONLY_REFUSAL = (
 )
 # The refusal of a user-only package run in system mode.
 USER_ONLY_REFUSAL = "This package installs only for a single user. Run gupkg without administrator rights."
-# The refusal of a portable package run in system mode.
-PORTABLE_REFUSAL = "This is a portable package: it installs only for a single user. Run gupkg without administrator rights."
 
 
 class ModeRefused(ValueError):
@@ -333,8 +330,7 @@ def check_supported(
     scope : Scope
         The scope of the run.
     supported : sequence of str
-        The ``modes`` of the package: ``system`` and/or ``user``, or ``["portable"]`` (a portable package installs
-        for a single user only).
+        The ``modes`` of the package: ``system`` and/or ``user``.
     command, name : str, optional
         The command word and the package name, put into the hint of the system-only refusal in place of
         ``<command> <name>``.
@@ -347,12 +343,7 @@ def check_supported(
     ModeRefused
         If the package cannot be installed in the mode; the message says how to run gupkg instead.
     """
-    # A portable package needs user mode; any other package needs its mode in the list.
     mode = scope.mode
-    if PORTABLE in supported:
-        if mode is not Mode.USER:
-            raise ModeRefused(PORTABLE_REFUSAL)
-        return
     if mode.value in supported:
         return
     # The mode is refused: in user mode the package is system-only, otherwise it is user-only.

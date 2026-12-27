@@ -235,7 +235,7 @@ def progress_line(task: Any, done: Any, total: Any, unit: Any) -> str:
 
     # With a known total, draw the bar and the percentage.
     if not total_n:
-        return f"{label}: {show(done_n)} received"
+        return f"{label}: {show(done_n)}" + (" received" if unit == "B" else "")
     share = min(done_n / total_n, 1.0)
     filled = round(share * BAR_WIDTH)
     return f"{label}  [{'█' * filled}{'░' * (BAR_WIDTH - filled)}]  {show(done_n)} / {show(total_n)}  {share * 100:.0f}%"
