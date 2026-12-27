@@ -1987,7 +1987,8 @@ outside the stage or a Windows device name (`con`, `nul`, `com1`, also inside th
 installer starts; a quoted `/D=` is refused (NSIS reads it unquoted and last). The validator accepts `[source.installer]` only with
 `kind = "exe"` (or none) and no unpack option (`strip`, `subdir`, `nested`, `extract`, `verify_manifest`): they would be
 silently ignored. After it ran, the
-version's `require` paths must exist, and the staged `App` may hold no link or junction. A failing,
+version's `require` paths must exist, and the staged `App` may hold no link or junction, with one exception: a symbolic
+link to a file of the same `App` (AutoHotkey's setup makes one) is replaced by a copy of that file. A failing,
 timed-out or refused installer removes the staging folder: nothing is activated. Under a sandbox an
 installer runs only through an explicit process double; without one the result is `needs-real-run`. The risk:
 an installer is vendor code that runs with the rights of the gupkg that started it (the administrator's in an

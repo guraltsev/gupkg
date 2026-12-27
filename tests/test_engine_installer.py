@@ -207,6 +207,57 @@ def test_an_installer_that_leaves_a_link_in_the_app_is_refused(world: World) -> 
     assert outside.is_dir()
 
 
+def symlink_or_skip(target: str, link: Path) -> None:
+    """Create a real symbolic link to a file, or skip where this account may not create one."""
+    try:
+        os.symlink(target, link)
+    except OSError:
+        pytest.skip("this account cannot create symbolic links")
+
+
+@pytest.mark.process
+def test_a_link_to_a_file_of_the_same_app_becomes_a_copy(world: World) -> None:
+    """AutoHotkey's setup links `v2/AutoHotkey.exe` to `AutoHotkey64.exe` next to it: the App gets a plain copy and installs."""
+    double = publish_installer(world, double=InstallerDouble({"gimp.exe": "g", "v2/AutoHotkey64.exe": "ahk\n"}))
+
+    def link_leaving(call) -> ProcessResult:
+        """Install the files, then add the relative link the real setup adds."""
+        result = double(call)
+        symlink_or_skip("AutoHotkey64.exe", Path(call.argv[2][len("/DIR="):]) / "v2" / "AutoHotkey.exe")
+        return result
+
+    world.fake.processes[SETUP.lower()] = link_leaving
+
+    result = world.one("install", "gimp")
+
+    assert result.ok, result.error
+    folder = world.user / "gimp" / "1.0.0" / "App" / "v2"
+    assert not (folder / "AutoHotkey.exe").is_symlink()
+    assert (folder / "AutoHotkey.exe").read_bytes() == (folder / "AutoHotkey64.exe").read_bytes()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("target", ["outside", "missing.exe", "itself.exe"], ids=["outside", "dangling", "loop"])
+def test_a_link_that_is_not_to_a_file_of_the_app_is_refused(world: World, target: str) -> None:
+    """A link out of the App, a dangling one and a loop still refuse the whole App, and an outside file is left alone."""
+    outside = world.base / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    double = publish_installer(world)
+
+    def link_leaving(call) -> ProcessResult:
+        """Install the files, then add the bad link."""
+        result = double(call)
+        symlink_or_skip(str(outside) if target == "outside" else target, Path(call.argv[2][len("/DIR="):]) / "itself.exe")
+        return result
+
+    world.fake.processes[SETUP.lower()] = link_leaving
+
+    result = world.one("install", "gimp")
+
+    assert not result.ok and "left a link" in result.error["message"]
+    assert not (world.user / "gimp" / "1.0.0" / "App").exists() and outside.read_text(encoding="utf-8") == "secret"
+
+
 def test_with_the_setting_false_nothing_is_downloaded_or_run(world: World) -> None:
     """hooks.allow_vendor_installers = false: the plan refuses before a byte is requested and the installer never starts."""
     world.write_app_settings(tables="[hooks]\nallow_vendor_installers = false\n")

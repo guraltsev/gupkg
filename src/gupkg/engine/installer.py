@@ -21,8 +21,9 @@ copied to the work folder under its published name, hashed once more there, and 
 only, ``TEMP`` inside the work folder), no standard input, a hard timeout and its output as events. A
 destination argument such as ``/DIR=`` must lie inside the stage: an absolute path elsewhere, a ``..`` segment, a UNC
 path or a relative path with separators is refused before anything starts. After the run, ``require`` is judged,
-and the staged folder must hold no link or junction (an installer could point one outside). A failure removes the whole
-staging folder (the caller does), so nothing is left and nothing is activated.
+and the staged folder must hold no link or junction (an installer could point one outside). The one exception is a symbolic
+link to a file of the same ``App`` (AutoHotkey's setup makes one): it is replaced by a copy of that file. A failure removes
+the whole staging folder (the caller does), so nothing is left and nothing is activated.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
-from ..catalog.local import is_reparse_point
+from ..catalog.local import is_inside, is_reparse_point
 from ..report.events import Step, Warning, emit, subprocess_lines
 from ..services.artifact import FetchedArtifact, reverify
 from ..services.unpack.transform import require_paths
@@ -160,7 +161,7 @@ def run_installer(
     ------
     InstallerError
         If the file is not an ``.exe``, changed after verification, an argument leaves the stage, the installer fails
-        or times out, or the staged ``App`` holds a link.
+        or times out, or the staged ``App`` holds a link that is not to a file of the same ``App``.
     ChecksumMismatch
         If the cached file changed after it was verified.
     UnpackError
@@ -219,10 +220,10 @@ def run_installer(
     if result.returncode != 0:
         raise InstallerError(f"The vendor installer of {name} {version} exited with status {result.returncode}")
 
-    # The result is judged after the installer ran: it must hold what the package requires and no link.
+    # The result is judged after the installer ran: it must hold what the package requires and no link out of it.
     if not stage.is_dir():
         raise InstallerError(f"The vendor installer of {name} {version} did not create {stage}")
-    _refuse_links(stage)
+    _settle_links(stage)
     if require:
         require_paths(stage, tuple(require))
     return arguments
@@ -237,13 +238,25 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _refuse_links(stage: Path) -> None:
-    """Refuse a staged ``App`` that holds a link or junction (the installer could have pointed one anywhere)."""
+def _settle_links(stage: Path) -> None:
+    """Replace each symbolic link to a file of the staged ``App`` by a copy of the file, and refuse every other link.
+
+    A junction, a link to a folder, a dangling link and a link that leaves *stage* are refused: the installer could have
+    pointed one anywhere.
+    """
     for folder, directories, files in os.walk(stage):
         for entry in (*directories, *files):
             path = Path(folder) / entry
-            if is_reparse_point(path):
-                raise InstallerError(f"The vendor installer left a link at {path}; an App with links is not accepted")
+            if not is_reparse_point(path):
+                continue
+            # A link resolves to its final target, so a chain that ends outside the stage is refused too.
+            target = Path(os.path.realpath(path))
+            if not (path.is_symlink() and is_inside(target, stage) and target.is_file() and not is_reparse_point(target)):
+                raise InstallerError(
+                    f"The vendor installer left a link at {path}; only a link to a file of the same App is accepted"
+                )
+            path.unlink()
+            shutil.copy2(target, path)
 
 
 # --- supporting helpers ---
