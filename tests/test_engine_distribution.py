@@ -118,6 +118,29 @@ def test_a_definition_of_other_program_files_is_not_replaced(world: World, chang
     assert (version / "pkg.toml").read_bytes() == old
 
 
+def test_a_package_that_begins_to_keep_data_is_taken_over_by_verify_fix(elevated_world: World) -> None:
+    """The registry's definition now keeps a settings file that the program had changed: --fix takes it, the file stays and no longer counts as damage."""
+    # Arrange: an install of the definition without [portable], whose program changed its settings.
+    world, package = elevated_world, elevated_world.root("system") / "tool"
+    new = 'modes = ["system"]\n'
+    table = '[portable]\npersist = ["app.ini"]\n\n'
+    published = world.publish("tool", "1.0.0", root=world.base / "registry-src", members={"app.exe": "x", "app.ini": "default"}, top=new, tables=table + SHIM)
+    write_launchers(published)
+    world.registry({"tool": {"versions": {"1.0.0": published}}}, mode="system", published_raw={"tool/1.0.0": fingerprint_directory(published)})
+    text = (published / "pkg.toml").read_text(encoding="utf-8")
+    assert world.one("install", "tool").ok
+    (package / "1.0.0" / "pkg.toml").write_text(text.replace(new, "").replace(table, ""), encoding="utf-8")
+    update_receipt(package, "1.0.0", {"definition": {}})
+    (package / "1.0.0" / "App" / "app.ini").write_text("my own settings", encoding="utf-8")
+    assert world.one("verify", "tool").status == "unhealthy"
+
+    fixed = world.one("verify", "tool", fix=True)
+
+    assert fixed.ok and fixed.status == "healthy"
+    assert (package / "1.0.0" / "pkg.toml").read_text(encoding="utf-8") == text
+    assert (package / "1.0.0" / "App" / "app.ini").read_text(encoding="utf-8") == "my own settings"
+
+
 def test_a_definition_that_was_edited_here_is_not_replaced(world: World) -> None:
     """When gupkg recorded what it wrote and the file differs from that, the edit is the user's: --fix leaves it."""
     version = installed_by_an_older_gupkg(world, lambda text: text.replace(SHIM, ""))

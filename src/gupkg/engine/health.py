@@ -404,7 +404,13 @@ def _same_program_files(view: PackageView, state: VersionState, reference: Path)
         return same and not (view.path / DATA_DIR_NAME).exists()
     mine: Manifest = parse_manifest(ours)
     hashed = replace(mine.source, sha256=wanted.source.sha256, sha256_from=wanted.source.sha256_from)
-    return replace(mine, source=hashed, **{name: getattr(wanted, name) for name in CORRECTABLE}) == wanted
+    mine = replace(mine, source=hashed, **{name: getattr(wanted, name) for name in CORRECTABLE})
+
+    # A definition that only began to keep data describes the same files: the next change of version saves them from this App.
+    keeps_more = mine.portable is None and wanted.portable is not None and not wanted.portable.markers
+    if keeps_more and view.record is not None and view.record.mode is not None and wanted.supports(view.record.mode):
+        mine = replace(mine, modes=wanted.modes, portable=wanted.portable)
+    return mine == wanted
 
 
 # --- supporting helpers ---

@@ -707,7 +707,8 @@ module = "pkg.local/fix.py"                                 # escape hatch (hook
   `["portable"]` for a portable package, which installs for a single user only. A list that mixes `portable` with `system` or
   `user` is invalid: publish a separate `<name>-portable` package. A package whose `modes` lack the mode of the run is
   refused before any work.
-- **`[portable]`** (required when `modes = ["portable"]`, and allowed only then): `persist` (paths kept in `<package>\data`
+- **`[portable]`** (required when `modes = ["portable"]`; allowed also when `modes = ["system"]`, for a program that always runs as
+  administrator, because only administrators can write to the `data` folder of the system root): `persist` (paths kept in `<package>\data`
   and linked into every version's `App`) and `markers` (files that switch the program to portable mode). There are no
   per-mode step tables: the install-time steps of every package are its `[[prepare]]` rows
   (`remove`, `rename`, `copy`, `write`, `module`).

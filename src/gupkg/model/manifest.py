@@ -1951,21 +1951,19 @@ def _parse_prepare_step(collector: _Collector, name: str, value: Any, where: str
 
 
 def _parse_portable(collector: _Collector, raw: Any, modes: tuple[str, ...]) -> Portable | None:
-    """Parse ``[portable]`` (``persist`` and ``markers``), which is required exactly when ``modes = ["portable"]``."""
-    # The table is required for a portable package and refused for any other.
+    """Parse ``[portable]`` (``persist`` and ``markers``), required when ``modes = ["portable"]`` and allowed when ``modes = ["system"]``."""
+    # The table is required for a portable package. A system-only one may have it: only administrators can write its ``data``.
     is_portable = modes == (PORTABLE,)
     if raw is None:
         if is_portable:
             collector.error("portable", 'is required when modes is ["portable"]')
         return None
-    # The table must be a table, and only a portable package may have one.
     table = collector.table(raw, "portable")
     if table is None:
         return None
-    # The table is valid only for a portable package.
     collector.keys(table, ("persist", "markers"), "portable")
-    if not is_portable:
-        collector.error("portable", 'needs modes = ["portable"]')
+    if not is_portable and modes != ("system",):
+        collector.error("portable", 'needs modes = ["portable"], or modes = ["system"] for a program that always runs as administrator')
     # The persisted paths must stay inside App.
     persist = tuple(
         item for item in (_relative_path(collector, value, "portable.persist")

@@ -12,6 +12,7 @@ Real: the engine, the catalog and real folders. Mocked: ``FakeSystem``. Out of s
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,20 @@ def test_a_changed_shortcut_and_a_lost_environment_value_are_drift_too(world_wit
     assert world_with_tool_installed.one("verify", "tool", fix=True).ok
     assert world_with_tool_installed.fake.read_shortcut(link).target_path.endswith("app.exe")
     assert world_with_tool_installed.fake.env_values(Mode.USER)["TOOL_HOME"].value.endswith("App")
+
+
+@pytest.mark.parametrize(("stored", "healthy"), [
+    pytest.param("C:\\WINDOWS\\System32\\powershell.exe", True, id="found-by-windows"),
+    pytest.param("C:\\WINDOWS\\System32\\cmd.exe", False, id="another-program"),
+])
+def test_a_shortcut_to_a_bare_program_name_may_hold_its_full_path(world: World, stored: str, healthy: bool) -> None:
+    """Windows writes the full path of a target such as ``powershell.exe`` into the shortcut; only another program is drift."""
+    world.publish("tool", "1.0.0", tables='[[shortcut]]\nname = "Tool"\ntarget = "powershell.exe"\n')
+    assert world.one("install", "tool").ok
+    link = next(iter(world.fake.shortcuts()))
+    world.fake.write_shortcut(link, replace(world.fake.read_shortcut(link), target_path=stored))
+
+    assert world.one("verify", "tool").ok is healthy
 
 
 @pytest.mark.parametrize(("failing", "before", "after", "words"), [

@@ -165,6 +165,23 @@ def test_a_portable_package_in_system_mode_is_refused_before_any_file_is_created
     assert_nothing_was_created(elevated_world, "system")
 
 
+def test_a_system_only_package_keeps_its_data_across_an_update(elevated_world: World) -> None:
+    """``modes = ["system"]`` with ``[portable]``: the settings of a program that runs as administrator survive an update in the system root."""
+    tables = '[portable]\npersist = ["settings.ini"]\n'
+    for version in ("1.0", "1.1"):
+        elevated_world.publish("tool", version, mode="system", members=MEMBERS, top='modes = ["system"]\n', tables=tables)
+        if version == "1.0":
+            assert elevated_world.one("install", "tool").ok
+            package = elevated_world.root("system") / "tool"
+            (package / "current" / "App" / "settings.ini").write_text("mine", encoding="utf-8")
+            assert elevated_world.one("verify", "tool").status == "healthy"
+
+    assert elevated_world.one("update", "tool").version == "1.1"
+
+    assert (package / "1.1" / "App" / "settings.ini").read_text(encoding="utf-8") == "mine"
+    assert (package / "data" / "settings.ini").read_text(encoding="utf-8") == "mine"
+
+
 def test_a_system_only_package_in_user_mode_is_refused_before_any_file_is_created(world: World, tmp_path: Path) -> None:
     """``modes = ["system"]`` in a normal run: refused with the system-only message that names how to get administrator rights."""
     publish_in_registry(world, tmp_path, top='modes = ["system"]\n')

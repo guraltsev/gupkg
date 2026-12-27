@@ -161,7 +161,7 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
         ("write", '{ path = "portable.ini", content = "" }', "Write a file with this content."),
         ("module", '"pkg.local/fix.py"', "Run this package-local Python hook."),
     )),
-    ("portable", False, f'Portable packages only: required when modes = ["{PORTABLE}"], refused otherwise.', (
+    ("portable", False, f'Required when modes = ["{PORTABLE}"]. Allowed when modes = ["system"], for a program that always runs as administrator. Refused otherwise.', (
         ("persist", '["config"]', "Paths kept in <package>\\data and linked into every version's App, so they outlive updates."),
         ("markers", '["portable.txt"]', "Files that switch the program into portable mode: a path, or { path, content }."),
     )),

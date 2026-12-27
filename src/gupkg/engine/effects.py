@@ -28,6 +28,7 @@ wrote. An environment or ``PATH`` entry is never changed for a mode that does no
 from __future__ import annotations
 
 import hashlib
+import ntpath
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -691,10 +692,13 @@ def shortcut_differences(stored: ShortcutSpec, fields: Mapping[str, Any]) -> lis
     found: list[str] = []
     icon = str(fields.get("icon_location", ""))
     description = str(fields.get("description", ""))
+    # Windows stores a bare program name, such as ``cmd.exe``, with the folder where it found it.
+    target = str(fields["target"])
+    bare = ntpath.basename(target) == target and ntpath.basename(stored.target_path).casefold() == target.casefold()
 
     # Compare each field in turn; paths ignore letter case and the others are exact.
     for label, have, want, compared, is_path in (
-        ("target", stored.target_path, str(fields["target"]), None, True),
+        ("target", stored.target_path, target, stored.target_path if bare else None, True),
         ("arguments", stored.arguments, str(fields.get("arguments", "")), None, False),
         ("working directory", stored.working_directory, str(fields.get("working_dir", "")), None, True),
         ("icon", stored.icon_location, icon, _with_icon_index(icon), True),

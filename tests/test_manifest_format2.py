@@ -567,7 +567,10 @@ def test_portable_mixed_with_another_mode_is_invalid(modes: str) -> None:
 
 
 def test_the_portable_table_is_required_for_a_portable_package_and_allowed_only_there() -> None:
-    """``modes = ["portable"]`` needs ``[portable]``; ``[portable]`` in a package that is not portable is an error."""
+    """``modes = ["portable"]`` needs ``[portable]``; elsewhere the table is an error, except in a system-only package."""
+    table = '[portable]\npersist = ["config"]\n'
+    assert version_manifest('modes = ["system"]\n' + table).portable.persist == ("config",)
+    assert any("portable" in item and "needs" in item for item in problems('format = 2\nmodes = ["user"]\n' + table))
     assert any("portable" in item and "required" in item for item in problems('format = 2\nmodes = ["portable"]\n'))
     assert any("portable" in item and "needs" in item for item in problems('format = 2\n[portable]\npersist = ["config"]\n'))
 
