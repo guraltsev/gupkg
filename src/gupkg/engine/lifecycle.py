@@ -27,6 +27,7 @@ batch never stops half way because of one package.
 from __future__ import annotations
 
 import os
+import shutil
 import traceback
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
@@ -46,7 +47,7 @@ from ..catalog.catalog import (
     NotInstalled,
     manifest_modes,
 )
-from ..catalog.local import DATA_DIR_NAME, is_inside
+from ..catalog.local import DATA_DIR_NAME, GROUP_MARKER, is_inside
 from ..catalog.record import read_install_record, write_install_record
 from ..catalog.registry import cache_state, registry_cache_dir
 from ..distcopy import COPIED, DIVERGED, CopyResult, DistributionRefused, copy_distribution
@@ -77,14 +78,14 @@ from ..model.settings import Settings
 from ..system.port import Mode
 from ..model.state import InstallRecord, Link, PackageView, Root
 from ..core import write_bytes_atomic
-from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, command_name, compare_versions
 from ..targets import ResolvedTarget, TargetRequest, resolve_target
 from ..report.events import Diagnostic, Error, Prompt, Step, Warning, emit, package_scope
-from ..launchers import write_launchers
 from ..report.logfile import expired_logs, prune_logs
-from ..services.safepath import remove_tree
+from ..services.safepath import is_reparse_point, remove_tree
 from .context import Engine
-from .definitions import refresh_definition
+from .definitions import definition_record, definition_state, refresh_definition
+from .discard import replaced_folder
 from .lookup import UNUSABLE_COPY, VENDOR_UNREACHABLE, look_one, plan_first_look, plan_one
 from .sourcing import find_copy
 from .effects import desired_effects, effect_context, find_unowned, verify_each
@@ -99,7 +100,7 @@ from .executor import (
     sync_registry_tracker,
 )
 from .filelog import LOG_NAME, FileLogError, compare_published, read_published, scan_app, skipped_paths
-from .health import Diagnosis, diagnose, stale_launchers
+from .health import Diagnosis, diagnose, outdated_files
 from .keeping import accept_files, copy_versions, pack_versions, persist_paths
 from .locks import PackageBusy, package_lock
 from .planner import (
@@ -641,7 +642,7 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
         view = target.resolved.resolved.view
         if view.installed is not None and not target.resolved.resolved.named_version:
             only = target.resolved.scope.only_source
-            raise PlanError(f"{view.name} is installed; `gupkg update {view.name} --from {only}` takes a newer version from {only}")
+            raise PlanError(f"{view.name} is installed; `gupkg update {command_name(view.name)} --from {only}` takes a newer version from {only}")
     if _is_first_install(target):
         return _install_newest(engine, target)
     if operation == "install" and _names_version(target) and target.resolved.source is None:
@@ -739,7 +740,7 @@ def _view(target: _Target) -> PackageView:
     resolved = target.resolved.resolved
     if resolved is None or resolved.view.local is None:
         name = resolved.view.name if resolved is not None else target.request.selector
-        raise NotInstalled(f"'{name}' is not installed or local; use `gupkg install {name}`")
+        raise NotInstalled(f"'{name}' is not installed or local; use `gupkg install {command_name(name)}`")
     return resolved.view
 
 
@@ -974,11 +975,11 @@ def _require_updatable(target: _Target) -> PackageView:
     if not (request.check_only or request.download_only):
         if view.broken_reasons:
             raise NeedsRepair(
-                f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); run `gupkg verify {view.name} --fix` or "
-                f"`gupkg install {view.name}`"
+                f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); run `gupkg verify {command_name(view.name)} --fix` or "
+                f"`gupkg install {command_name(view.name)}`"
             )
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {view.name}`")
+            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
     return view
 
 
@@ -1197,7 +1198,7 @@ def _choose(engine: Engine | None, target: _Target, view: PackageView, execute: 
     if request.operation == "switch":
         # switch: an installed package and an explicit version.
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {view.name}`")
+            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
         if not request.version:
             raise PlanError("switch needs the version to activate")
         candidate = _pick_named(catalog, view, request.version)
@@ -1213,7 +1214,7 @@ def _choose(engine: Engine | None, target: _Target, view: PackageView, execute: 
     # A repair re-applies the active version.
     elif request.operation == "repair":
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {view.name}`")
+            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
         candidate = Candidate(view.installed.version, "local", view.installed.path)
     # A bare install takes the best known version; a tracker-only registry entry is copied in before stopping.
     elif named:
@@ -1559,10 +1560,15 @@ def plan_cleanup_root(engine: Engine, context: Scope, settings: Settings) -> dic
 
 
 def _log_folders(context: Scope) -> list[Path]:
-    """Return the log folders that exist in a root: its own and those of its packages."""
+    """Return the log folders that exist in a root: its own and those of its packages, also inside grouping folders."""
     folders = [context.log_dir]
-    if context.root.is_dir():
-        folders += [item / DATA_DIR_NAME / "logs" for item in context.root.iterdir() if item.is_dir() and not item.name.startswith(".")]
+    groups = [context.root] if context.root.is_dir() else []
+    while groups:
+        for item in groups.pop().iterdir():
+            if item.is_dir() and not item.name.startswith("."):
+                folders.append(item / DATA_DIR_NAME / "logs")
+                if (item / GROUP_MARKER).is_file() and not is_reparse_point(item):
+                    groups.append(item)
     return [folder for folder in folders if folder.is_dir()]
 
 
@@ -1599,12 +1605,14 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
     # With ``--fix``, run the repair plan for the fixable problems, then diagnose the repaired package again.
     fixed: list[str] = []
     if request.fix and diagnosis.installed and diagnosis.fixable:
-        fixed = [item.message for item in diagnosis.problems if item.fixable]
-        # Launchers of an older gupkg are written again from this gupkg's templates; they need no repair of the integration.
-        if any(item.kind == "launchers" for item in diagnosis.problems):
-            _rewrite_launchers(view)
+        fixed = [item.message for item in (*diagnosis.problems, *diagnosis.notes) if item.fixable]
+        # The registry's launchers and definition come first: the repair below applies what the new definition declares.
+        if _take_registry_files(view, context):
+            target = _reread(target)
+            resolved, view = target.resolved, target.resolved.resolved.view
+            diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners, context=places)
         # The repair runs as a "repair" request sharing the name index; a failed repair is the result.
-        if any(item.fixable and item.kind != "launchers" for item in diagnosis.problems):
+        if any(item.fixable for item in diagnosis.problems):
             # Files that differ are taken from App.7z, which is the only reason they can be fixable.
             damaged = any(item.fixable and item.kind.startswith("app-") for item in diagnosis.problems)
             fixing = _Target(replace(request, operation="repair", fix=False, refresh=damaged), resolved, target.catalog)
@@ -1654,16 +1662,32 @@ def _verify_against(view: PackageView, context: Scope, against: str) -> PackageR
     )
 
 
-def _rewrite_launchers(view: PackageView) -> None:
-    """Write again the launchers of the active version that an older gupkg wrote, when they alone differ from the registry's copy."""
+def _take_registry_files(view: PackageView, context: Scope) -> bool:
+    """Replace what ``outdated_files`` names in the active version by the registry's copy, keep the old files, and return whether any was."""
     state = view.local.version(view.installed.version)
-    published = view.registry.version(view.installed.version) if view.registry is not None else None
-    if state is None or published is None:
-        return
-    names = stale_launchers(state.path, published.path)
-    if names:
-        write_launchers(state.path, names)
-        emit(Step(f"{view.name} {view.installed.version}: wrote {', '.join(names)} again from this gupkg's templates", "ok"))
+    names = outdated_files(view, state) if state is not None else ()
+    if not names:
+        return False
+    # An elevated run takes only a definition that no standard user could have changed.
+    reference = view.registry.version(state.name).path
+    context.require_trusted(reference, "the registry's copy")
+    known = definition_state(view.path, state)
+
+    # Keep every old file, then write the new one; a launcher that no longer exists is only taken away.
+    kept = replaced_folder(view.path, state.name)
+    kept.mkdir(parents=True)
+    for name in names:
+        old, new = state.path / name, reference / name
+        if old.is_file():
+            shutil.copyfile(old, kept / name)
+        if new.is_file():
+            write_bytes_atomic(old, new.read_bytes())
+        else:
+            old.unlink()
+    if known is not None and MANIFEST_NAME in names:
+        update_receipt(view.path, state.name, {"definition": definition_record(known["by"], known["source"], state.path)})
+    emit(Step(f"{view.name} {state.name}: took {', '.join(names)} from registry {view.registry.registry}; the old files are in {kept}", "ok"))
+    return True
 
 
 def _repair(engine: Engine, target: _Target, diagnosis: Diagnosis) -> PackageResult:
@@ -1680,7 +1704,7 @@ def _repair(engine: Engine, target: _Target, diagnosis: Diagnosis) -> PackageRes
     # --fix never replaces a file that no installed package owns: it reports it and names the command that does.
     check_unowned(
         view.name, find_unowned(engine.system, desired, target.names.index().owners("")),
-        command=f"gupkg install {view.name} --overwrite=", verb="repaired",
+        command=f"gupkg install {command_name(view.name)} --overwrite=", verb="repaired",
     )
     # Plan the repair of the active version, explaining the one error that a shipped App can produce.
     try:
@@ -1694,7 +1718,7 @@ def _repair(engine: Engine, target: _Target, diagnosis: Diagnosis) -> PackageRes
         # Only a version whose App ships with it (no download or script) reaches this error, and `install` plans the same way and fails the same.
         raise PlanError(
             f"{APP_MISSING_ERROR.rstrip('.')}: its files ship with the version. Restore the App folder of {view.installed.version} "
-            f"(copy the package files back), or install another version; `gupkg install {view.name}` cannot rebuild a shipped App."
+            f"(copy the package files back), or install another version; `gupkg install {command_name(view.name)}` cannot rebuild a shipped App."
         ) from error
     # Execute the repair plan like an install.
     run = ExecutionInput(

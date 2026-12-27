@@ -49,7 +49,7 @@ from ..model.plan import (
 )
 from ..model.scope import Scope, check_supported
 from ..model.state import Candidate, Effect, PackageView, VersionState
-from ..model.version import ARCHIVE_NAME, compare_versions
+from ..model.version import ARCHIVE_NAME, command_name, compare_versions
 
 # Process exit status that reports a request which cannot be planned.
 EXIT_PLAN = 2
@@ -1057,7 +1057,7 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
             kept.append((state.name, "the populate script's inputs are gone"))
         # The vendor may replace a file without saying so. Without a hash nobody would notice that other files came back.
         elif source.populate == "download" and not (source.sha256 or (source.git is not None and source.git.commit)):
-            kept.append((state.name, f"no checksum says that the vendor still has the same file; `gupkg pkg pack {view.name}` makes it small"))
+            kept.append((state.name, f"no checksum says that the vendor still has the same file; `gupkg pkg pack {command_name(view.name)}` makes it small"))
         # A version newer than current is an update that `update --download-only` prepared.
         elif needs_app(view, state.name):
             kept.append((state.name, "newer than current (an update is ready)"))

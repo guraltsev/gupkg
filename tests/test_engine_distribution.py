@@ -2,8 +2,9 @@
 
 Behaviour covered: a distribution folder with no registry fingerprint is installed and labelled *origin not verified*; with a
 matching fingerprint it is labelled *verified against registry main*; with a mismatching one the install is refused and the
-machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch, except that a launcher written by an older
-gupkg is a fixable ``launchers`` problem that ``verify --fix`` writes again (anything else that differs keeps it a mismatch); the copy
+machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch, except that launchers and a
+``pkg.toml`` of an older gupkg are only noted, and ``verify --fix`` takes the registry's and applies them (not one that was edited here, or that
+describes other program files); a ``pkg.toml`` that this gupkg cannot read is a problem; the copy
 never overwrites a diverging directory; an invalid copied recipe names its file and how to get the registry's again; the Mark of the Web is not copied and the receipt records it; a registry-only package is copied in with its tracker when
 the vendor cannot be asked, and with no pinned version either the install fails and leaves nothing.
 
@@ -20,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from gupkg.catalog.record import read_install_record
-from gupkg.engine.receipts import read_receipt
+from gupkg.engine.receipts import read_receipt, update_receipt
 from gupkg.launchers import write_launchers
 from gupkg.services.fingerprint import fingerprint_directory
 from gupkg.system.port import Mode
@@ -52,23 +53,80 @@ def test_a_distribution_without_a_registry_fingerprint_is_labelled_origin_not_ve
     assert folder.is_dir()
 
 
-def test_launchers_of_an_older_gupkg_are_fixable_and_verify_fix_writes_them_again(world: World) -> None:
-    """When only ``manage.cmd`` differs from a registry copy that carries this gupkg's launcher, verify reports it as fixable and --fix rewrites it."""
-    # Arrange: an install verified against the registry, whose manage.cmd an older gupkg had written.
-    folder = distribution(world)
-    write_launchers(folder)
-    world.registry({"tool": {"versions": {"1.0.0": folder}}}, fingerprints=[("tool", "1.0.0")])
-    assert world.one("install", str(folder)).ok
-    manage = world.user / "tool" / "1.0.0" / "manage.cmd"
-    manage.write_bytes(b"@echo off\r\nrem the launcher of an older gupkg\r\n")
+def installed_by_an_older_gupkg(world: World, change=lambda text: text) -> Path:
+    """Install tool 1.0.0 from the registry, give it the launchers and the ``pkg.toml`` (after *change*) of an older gupkg, and return its folder."""
+    published = world.publish("tool", "1.0.0", root=world.base / "registry-src", tables=SHIM)
+    write_launchers(published)
+    world.registry({"tool": {"versions": {"1.0.0": published}}}, published_raw={"tool/1.0.0": fingerprint_directory(published)})
+    assert world.one("install", "tool").ok
+    package = world.user / "tool"
+    version = package / "1.0.0"
+    (version / "install.cmd").write_bytes(b"@echo off\r\nrem the launcher of an older gupkg\r\n")
+    (version / "manage.cmd").replace(version / "gupkg-tui.cmd")
+    (version / "pkg.toml").write_text(change((version / "pkg.toml").read_text(encoding="utf-8")), encoding="utf-8")
+    update_receipt(package, "1.0.0", {"definition": {}})
+    # That gupkg had applied only what its definition declares.
+    if SHIM not in (version / "pkg.toml").read_text(encoding="utf-8"):
+        assert world.one("install", "tool").ok
+    return version
 
-    # Act: verify, then verify --fix.
+
+def without_hash(text: str) -> str:
+    """Return the definition without its ``sha256`` lines."""
+    return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("sha256"))
+
+
+@pytest.mark.parametrize(("change", "status", "kind"), [
+    pytest.param(lambda text: text, "healthy", "outdated", id="launchers"),
+    pytest.param(without_hash, "healthy", "outdated", id="no-hash"),
+    pytest.param(lambda text: text.replace(SHIM, ""), "healthy", "outdated", id="corrected-shim"),
+    pytest.param(lambda text: text + '\n[user]\nprepare = [["remove", "x"]]\n', "unhealthy", "definition", id="unreadable"),
+])
+def test_files_of_an_older_gupkg_are_replaced_by_verify_fix(world: World, change, status: str, kind: str) -> None:
+    """Outdated files are noted (a problem only when gupkg cannot read them); --fix takes the registry's, applies them and keeps the old ones."""
+    version = installed_by_an_older_gupkg(world, change)
+    old = (version / "pkg.toml").read_bytes()
+
+    # Act: verify, then verify --fix, then verify again.
     found = world.one("verify", "tool")
     fixed = world.one("verify", "tool", fix=True)
+    again = world.one("verify", "tool")
 
-    # Assert: one fixable launcher problem, and after the fix the copy matches the registry again.
-    assert [(item["kind"], item["fixable"]) for item in found.details["problems"]] == [("launchers", True)]
-    assert fixed.ok and fixed.status == "healthy" and manage.read_bytes() == (folder / "manage.cmd").read_bytes()
+    # Assert: one fixable finding; afterwards the folder is the registry's, its shim exists and the old files are kept.
+    findings = [item for item in (*found.details["problems"], *found.details["notes"]) if item["fixable"] and item["kind"] != "not-applied"]
+    assert found.status == status and [item["kind"] for item in findings] == [kind]
+    assert fixed.ok and again.ok and not [item for item in again.details["notes"] if item["kind"] == "outdated"]
+    assert (version / "manage.cmd").is_file() and not (version / "gupkg-tui.cmd").exists()
+    assert (world.fake.scope_folders(Mode.USER).bin_dir / "tool.exe").is_file()
+    kept = [path for path in (world.user / "tool" / ".gupkg" / "replaced").rglob("*") if path.is_file()]
+    assert {"install.cmd", "gupkg-tui.cmd"} <= {path.name for path in kept}
+    assert (version / "pkg.toml").read_bytes() == old or old in [path.read_bytes() for path in kept]
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda text: text.replace("[source]", '[source]\nsubdir = "other"', 1), id="other-files"),
+    pytest.param(lambda text: text.replace('sha256 = "', 'sha256 = "' + "0" * 64 + '"\n# "', 1), id="other-hash"),
+])
+def test_a_definition_of_other_program_files_is_not_replaced(world: World, change) -> None:
+    """A pkg.toml with another source or hash than the registry's stays a mismatch, and --fix leaves it."""
+    version = installed_by_an_older_gupkg(world, change)
+    old = (version / "pkg.toml").read_bytes()
+
+    result = world.one("verify", "tool", fix=True)
+
+    assert "registry-fingerprint" in [item["kind"] for item in result.details["problems"]]
+    assert (version / "pkg.toml").read_bytes() == old
+
+
+def test_a_definition_that_was_edited_here_is_not_replaced(world: World) -> None:
+    """When gupkg recorded what it wrote and the file differs from that, the edit is the user's: --fix leaves it."""
+    version = installed_by_an_older_gupkg(world, lambda text: text.replace(SHIM, ""))
+    update_receipt(world.user / "tool", "1.0.0", {"definition": {"by": "version", "source": "main", "sha256": "0" * 64}})
+    old = (version / "pkg.toml").read_bytes()
+
+    world.one("verify", "tool", fix=True)
+
+    assert (version / "pkg.toml").read_bytes() == old
 
 
 def test_a_version_directory_that_differs_beyond_its_launchers_is_still_a_fingerprint_mismatch(world: World) -> None:

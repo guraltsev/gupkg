@@ -69,7 +69,7 @@ from ..model.plan import PackageResult
 from ..model.scope import Scope
 from ..model.settings import Settings
 from ..model.state import PackageView, VersionState
-from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions, is_own_version
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, command_name, compare_versions, is_own_version
 from ..pkgcheck import check_directory, defines_track
 from ..report.events import Step, Warning, emit, phase
 from ..services.artifact import ArchiveNotFound
@@ -235,7 +235,7 @@ def look_one(
             except ChecksumDiscoveryError:
                 # The vendor's own problem is never hidden (issue 038), but a store may have what the user wants.
                 if stored is not None:
-                    emit(Warning(f"{_source_of(context, stored)} has version {stored.version}; `gupkg install {view.name}@{stored.version}` takes it"))
+                    emit(Warning(f"{_source_of(context, stored)} has version {stored.version}; `gupkg install {command_name(view.name, stored.version)}` takes it"))
                 raise
 
             # What the tracker waived (an optional checksum source that held nothing) was shown by the tracker; it is returned
@@ -464,7 +464,7 @@ def _nothing_new(
         note = f"the vendor's newest is {result.version} (newest here: {comparison.newest_known})"
         # A vendor that withdrew a release or numbers anew offers a lower number, which update never takes by itself.
         if view.kept.left is None and compare_versions(result.version, comparison.newest_known) < 0:
-            note += f"; `gupkg install {view.name}@{result.version}` goes to it anyway"
+            note += f"; `gupkg install {command_name(view.name, result.version)}` goes to it anyway"
     else:
         note = f"the vendor's newest is {result.version}"
     # "Up to date" alone would hide that a newer version is here or offered, but not taken.
@@ -481,13 +481,13 @@ def _nothing_new(
     # A changed copy is taken only by its full number, which the user may not know.
     own = next(iter(catalog.store_candidates(view)), None)
     if own is not None and active is not None and is_own_version(own.version) and compare_versions(own.version, active) > 0:
-        emit(Step(f"{_source_of(context, own)} has {own.version}, a changed copy; `gupkg install {view.name}@{own.version}` takes it", "info"))
+        emit(Step(f"{_source_of(context, own)} has {own.version}, a changed copy; `gupkg install {command_name(view.name, own.version)}` takes it", "info"))
 
     # A correction of the installed version's definition is never applied by itself: it is named, with its command.
     current = view.local.version(active) if active is not None else None
     try:
         if current is not None and current.manifest is not None and offered_definition(view, current, context) is not None:
-            text = (f"the definition of {active} has a correction; `gupkg install {view.name} --refresh-definition` takes it "
+            text = (f"the definition of {active} has a correction; `gupkg install {command_name(view.name)} --refresh-definition` takes it "
                     "(add --discard-edits if you edited pkg.toml)")
             notes = (*notes, text)
             emit(Step(f"{view.name}: {text}", "info"))
@@ -497,8 +497,8 @@ def _nothing_new(
     # A version that may not be downloaded now still has no App: say how to get it.
     if unfinished is not None:
         # A package that is not installed is downloaded by --download-only (a plain update needs it installed) or by install.
-        how = (f"`gupkg update {view.name}` without --check-only downloads it" if view.installed is not None
-               else f"`gupkg update {view.name} --download-only` or `gupkg install {view.name}` downloads it")
+        how = (f"`gupkg update {command_name(view.name)}` without --check-only downloads it" if view.installed is not None
+               else f"`gupkg update {command_name(view.name)} --download-only` or `gupkg install {command_name(view.name)}` downloads it")
         missing = f"version {unfinished.name} has no App; {how}"
         notes = (*notes, missing)
         emit(Warning(f"{view.name}: {missing}"))
@@ -545,7 +545,7 @@ def _local_view(request, resolved: ResolvedTarget) -> PackageView:
     view = resolved.resolved.view if resolved.resolved is not None else None
     if view is None or view.local is None:
         name = view.name if view is not None else request.selector
-        raise NotInstalled(f"'{name}' is not a local package, so there is nothing to update; use `gupkg install {name}`")
+        raise NotInstalled(f"'{name}' is not a local package, so there is nothing to update; use `gupkg install {command_name(name)}`")
     return view
 
 
@@ -577,7 +577,7 @@ def _stale_recipe(view: PackageView, checking: CheckPlan) -> str | None:
 def _refresh_command(view: PackageView) -> str:
     """Return the command that replaces the package's recipe with the registry's."""
     name = f'"{view.name}"' if " " in view.name else view.name
-    return f"gupkg update {name} --refresh-recipe"
+    return f"gupkg update {command_name(name)} --refresh-recipe"
 
 
 def plan_first_look(request, view: PackageView, context: Scope):
@@ -629,7 +629,7 @@ def _refuse_an_empty_root(request, view: PackageView, reason: str) -> None:
     raise NoVersionKnown(
         view.name,
         f"'{view.name}' has no version directory and none was written: {reason}. "
-        f"Try `gupkg update {view.name} --check-only` to see what the vendor offers",
+        f"Try `gupkg update {command_name(view.name)} --check-only` to see what the vendor offers",
     )
 
 

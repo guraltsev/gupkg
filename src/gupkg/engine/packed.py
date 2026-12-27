@@ -29,7 +29,7 @@ from pathlib import Path
 
 from ..catalog.local import DATA_DIR_NAME
 from ..model.state import PackageFiles, VersionState
-from ..model.version import ARCHIVE_NAME
+from ..model.version import ARCHIVE_NAME, command_name
 from ..report.events import Progress, Step, Warning, emit, phase
 from ..services.safepath import UnsafePath, check_member_set, is_reparse_point, remove_tree
 from ..services.unpack import LOCAL_ARCHIVE_LIMITS, UnpackPlan, unpack_artifact
@@ -299,7 +299,7 @@ def settle_copies(
     # Judge App: when the archive goes, App is the last copy, so all of it is read.
     changed = None if just_unpacked else compare_app(app, log, skip, full=needs_app or damage is not None)
     if changed:
-        hint = f"`gupkg verify {name} --fix` restores them from {ARCHIVE_NAME}" if needs_app and damage is None else advice(name, version)
+        hint = f"`gupkg verify {command_name(name)} --fix` restores them from {ARCHIVE_NAME}" if needs_app and damage is None else advice(name, version)
         return Settled(None, f"both App and {ARCHIVE_NAME} are kept, because files of App differ from the installed ones ({changed}); {hint}")
     if damage is not None or needs_app:
         discard(archive, work_root, engine.replace)
@@ -359,8 +359,8 @@ def advice(name: str, version: str) -> str:
         One sentence for each cause.
     """
     return (
-        f"If the program keeps data there: `gupkg pkg persist {name} PATH`. If you changed it on purpose: `gupkg pkg accept {name}@{version}`. "
-        f"If it is damaged: `gupkg install {name}@{version} --refresh`"
+        f"If the program keeps data there: `gupkg pkg persist {command_name(name)} PATH` (in the system root, accept it instead). If you changed it on purpose: `gupkg pkg accept {command_name(name, version)}`. "
+        f"If it is damaged: `gupkg install {command_name(name, version)} --refresh`"
     )
 
 

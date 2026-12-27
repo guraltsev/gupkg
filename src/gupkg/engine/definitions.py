@@ -37,7 +37,7 @@ from .receipts import read_receipt, update_receipt
 # Who wrote a definition: the recipe of a source, for a version of the vendor, or a source that holds the version itself.
 BY_RECIPE, BY_VERSION = "recipe", "version"
 # The parts that do not concern the files of ``App``.
-_CORRECTABLE = ("description", "project_url", "requires", "shortcuts", "envs", "paths", "shims")
+CORRECTABLE = ("description", "project_url", "requires", "shortcuts", "envs", "paths", "shims")
 
 
 def definition_record(by: str, source: str, version_dir: Path) -> dict[str, str]:
@@ -129,7 +129,7 @@ def offered_definition(view: PackageView, state: VersionState, scope: Scope) -> 
         raise PlanError(f"the definition in {path} cannot be used for version {state.name}: {error}") from error
 
     # Take over what does not concern the files, and require that the programs it names are in this App.
-    corrected = replace(state.manifest, **{name: getattr(theirs, name) for name in _CORRECTABLE})
+    corrected = replace(state.manifest, **{name: getattr(theirs, name) for name in CORRECTABLE})
     if corrected == state.manifest:
         return None
     for item in (*corrected.shortcuts, *corrected.shims):

@@ -54,6 +54,8 @@ _OWN_VERSION = ".local."
 _UNSAFE_NAME_CHARACTERS = re.compile(
     r'[<>:"/\\|?*]|[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]'
 )
+# What a command line takes without quotes.
+_PLAIN_ARGUMENT = re.compile(r"[\w.@/+-]+")
 # Unicode categories that make a name invisible or ambiguous: controls, format characters (soft hyphen, word joiner,
 # tag characters, bidirectional marks), line and paragraph separators, private use, surrogates and unassigned code points;
 # and the variation selectors, which change nothing a reader can see.
@@ -432,3 +434,27 @@ def _compare_lists(left: list[int | str], right: list[int | str], *, pad_numeric
             return 1
         return 1 if str(left_value) > str(right_value) else -1
     return 0
+
+
+def command_name(name: str, version: str | None = None) -> str:
+    """Return a package as it is typed in a command that a message suggests, in quotes when it needs them.
+
+    Parameters
+    ----------
+    name : str
+        The package.
+    version : str, optional
+        The version to name with it.
+
+    Returns
+    -------
+    str
+        ``name`` or ``name@version``.
+
+    Examples
+    --------
+    >>> command_name("DB Browser", "1.0")
+    '"DB Browser@1.0"'
+    """
+    text = name if version is None else f"{name}@{version}"
+    return text if _PLAIN_ARGUMENT.fullmatch(text) else f'"{text}"'

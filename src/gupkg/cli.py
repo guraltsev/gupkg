@@ -54,7 +54,7 @@ from .model.plan import EXIT_FAILED, EXIT_INPUT, EXIT_OK, EXIT_USER, OVERWRITE_K
 from .model.scope import ModeRefused, Scope, source_folder
 from .model.state import PackageView
 from .model.settings import LAYER_ROOT, SCHEMA_SOURCES, RegistryEntry, Settings, SettingsError, relative_folder
-from .model.version import compare_versions
+from .model.version import command_name, compare_versions
 from .packing import PackError, pack_version
 from .pinning import PinError, pin_hash
 from .pkgcheck import check_directory
@@ -1347,10 +1347,10 @@ def _pkg_log(run: _Run) -> int:
     skip = skipped_paths(state.manifest, view.local.kept)
     log, why = settled_log(view.path, state.name, skip) if state.populated else (read_log(state.path), "it has no files here")
     if log is None:
-        raise AuthoringError(f"{view.name} {state.name}: {why}; `gupkg pkg accept {view.name}@{state.name}` makes one from its files")
+        raise AuthoringError(f"{view.name} {state.name}: {why}; `gupkg pkg accept {command_name(view.name, state.name)}` makes one from its files")
     differs = compare_app(state.path / "App", log, skip) if state.populated else None
     if differs:
-        raise AuthoringError(f"the App of {view.name} {state.name} differs from its file log ({differs}); see `gupkg verify {view.name}`")
+        raise AuthoringError(f"the App of {view.name} {state.name} differs from its file log ({differs}); see `gupkg verify {command_name(view.name)}`")
 
     # Links have no content to check; an existing file is never overwritten.
     text = "".join(f"{item.sha256} *{path}\n" for path, item in log.items() if item.sha256 != LINK_MARK)

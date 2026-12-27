@@ -249,8 +249,11 @@ record (a missing shortcut, shim or `PATH` entry), an effect that its version de
 or removed (also after you edit `pkg.toml`), an `App` whose files differ from its file log `App.files`, a version that
 differs from its registry fingerprint, and installs that nothing verified. It reads only the files whose size or time changed;
 `--files` reads all. `verify --fix` re-applies the integration, rebuilds a missing `App`, and restores changed files when `App.7z` is still
-there. For other changed files the message names the commands to choose from. When the only difference from the registry is a launcher (`install.cmd`, `manage.cmd`) written by an older gupkg,
-`verify` says so and `verify --fix` writes it again from the running gupkg's templates, without touching the integration. `gupkg-manager verify <names>|--all [--fix]` does the same from the manager. `gupkg list --broken --details` and `gupkg info NAME` show the
+there. For other changed files the message names the commands to choose from. When a version differs from the registry only in files that do not concern the program (launchers of an older gupkg, or a `pkg.toml`
+without the hash or a correction that the registry has now), it is healthy: `verify` notes it, and `verify --fix` takes the registry's files,
+applies what they declare and keeps the old ones in `.gupkg\replaced`. A `pkg.toml` that you edited is never replaced, and one that this gupkg
+cannot read is a problem, which `--fix` repairs in the same way when the registry has the version. So `gupkg verify --fix` without a name brings
+every package that an older gupkg installed up to date. `gupkg-manager verify <names>|--all [--fix]` does the same from the manager. `gupkg list --broken --details` and `gupkg info NAME` show the
 same facts. `gupkg self status` checks gupkg's own tree against its `MANIFEST.sha256`.
 
 ## Logs

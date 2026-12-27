@@ -53,7 +53,7 @@ from ..model.state import (
     VersionState,
     known_candidates,
 )
-from ..model.version import MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions, is_own_version, is_version_name
+from ..model.version import MANIFEST_NAME, TRACKER_DIR_NAME, command_name, compare_versions, is_own_version, is_version_name
 from ..model.plan import normalize_entry
 from ..model.scope import ModeRefused, Scope, check_supported
 from ..selfmgmt.elevation import UntrustedLocationError
@@ -95,7 +95,7 @@ class NoVersionKnown(CatalogError):
     def __init__(self, name: str, message: str | None = None) -> None:
         """Build the message of design 5.3 for package *name*, unless *message* says more."""
         self.name = name
-        super().__init__(message or f"no version known yet; run `gupkg update {name} --download-only`")
+        super().__init__(message or f"no version known yet; run `gupkg update {command_name(name)} --download-only`")
 
 
 class NoValidVersion(CatalogError):
@@ -750,7 +750,7 @@ class Catalog:
             )
         own = self.store_candidates(view)
         if own:
-            raise NotFound(f"the sources have only changed copies of {view.name}, which are taken by their full number: `gupkg install {view.name}@{own[0].version}`")
+            raise NotFound(f"the sources have only changed copies of {view.name}, which are taken by their full number: `gupkg install {command_name(view.name, own[0].version)}`")
         raise NoVersionKnown(view.name)
 
     def update_candidate(self, view: PackageView) -> Candidate | None:
@@ -779,10 +779,10 @@ class Catalog:
         if view.broken_reasons:
             raise NeedsRepair(
                 f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); "
-                f"run `gupkg verify {view.name} --fix` or `gupkg install {view.name}`"
+                f"run `gupkg verify {command_name(view.name)} --fix` or `gupkg install {command_name(view.name)}`"
             )
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {view.name}`")
+            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
 
         # Candidates are newest first and only newer than ``current``, so the first local one is the update, if any.
         found = [item for item in self.candidates(view) if item.source == "local"]
@@ -1023,7 +1023,7 @@ class Catalog:
         only = self.only_source(view)
         if only is None:
             return None
-        ways = f"`gupkg link {view.name} SOURCE` names another one, `gupkg link {view.name}` takes versions from all"
+        ways = f"`gupkg link {command_name(view.name)} SOURCE` names another one, `gupkg link {command_name(view.name)}` takes versions from all"
         if self.is_folder_source(only):
             offline = {self.scope.source_name(item).casefold() for item in self.scope.offline_stores}
             return f"{view.name} takes new versions only from {only}, which is not connected; {ways}" if only.casefold() in offline else None
@@ -1238,7 +1238,13 @@ class Catalog:
         if read.problem:
             problems.append(read.problem)
         elif record is None and local.current.status != "absent":
-            problems.append(f"no install record (made by an older gupkg); reinstall with: gupkg install {name}")
+            # A definition that this gupkg cannot read cannot be installed again: it has to be written anew first.
+            old = local.version(local.current.version) if local.current.status == "valid" else (local.versions[-1] if local.versions else None)
+            way = (
+                f"its pkg.toml cannot be read; write a new one with: gupkg pkg adopt {command_name(str(old.path))} --force"
+                if old is not None and old.manifest is None else f"reinstall with: gupkg install {command_name(name)}"
+            )
+            problems.append(f"no install record (made by an older gupkg); {way}")
 
         # A record made in the other scope means the package was moved.
         if record is not None and record.mode is not None and record.mode != self.scope.mode:

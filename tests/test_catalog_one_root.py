@@ -114,6 +114,29 @@ def test_a_package_with_current_and_no_install_record_is_broken_and_left_alone(s
     assert not (package / ".gupkg").exists()
 
 
+def test_a_suggested_command_quotes_a_name_with_spaces(system, tmp_path: Path) -> None:
+    """The command that a message suggests can be typed as it is, also for a package whose name has spaces."""
+    catalog, roots = make_catalog(system, tmp_path, mode="user")
+    package = roots["user"] / "DB Browser"
+    write_version(package, "1.0", populated=True)
+    system.create_junction(package / "current", package / "1.0")
+
+    assert catalog.describe("DB Browser").broken_reasons[0].endswith('gupkg install "DB Browser"')
+
+
+def test_a_package_whose_definition_is_too_old_is_not_sent_to_install(system, tmp_path: Path) -> None:
+    """``gupkg install`` refuses a ``pkg.toml`` of the old format, so the message names ``pkg adopt``, which writes a new one."""
+    catalog, roots = make_catalog(system, tmp_path, mode="user")
+    package = roots["user"] / "foo"
+    write_version(package, "1.0", populated=True)
+    (package / "1.0" / "pkg.toml").write_text('[[main]]\nname = "foo"\n', encoding="utf-8")
+    system.create_junction(package / "current", package / "1.0")
+
+    reason = catalog.describe("foo").broken_reasons[0]
+
+    assert "gupkg pkg adopt" in reason and str(package / "1.0") in reason and "gupkg install" not in reason
+
+
 def test_a_package_with_versions_only_and_no_record_is_not_broken(system, tmp_path: Path) -> None:
     """Only a folder that claims to be installed (``current``) needs a record: a folder of versions is ``local``."""
     catalog, roots = make_catalog(system, tmp_path, mode="user")

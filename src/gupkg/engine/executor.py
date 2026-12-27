@@ -44,7 +44,7 @@ from ..model.scope import Scope
 from ..model.plan import OVERWRITE_SHORTCUTS, InstallPlan, PackageResult, Request, effect_label
 from ..model.settings import Settings
 from ..model.state import Effect, InstallRecord, Link, PackageView
-from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, compare_versions
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, command_name, compare_versions
 from ..report.events import Step, Warning, emit, phase, release_package_log
 from ..services.safepath import remove_tree
 from .appbuild import Populated, populate_version, registry_known_hash, registry_published_log
@@ -1111,7 +1111,7 @@ def _purge_failure_text(name: str, package_path: Path, error: OSError) -> str:
     advice = "close the program" if getattr(error, "winerror", None) in (32, 33) else "remove the cause"
     return (
         f"{where} {why}. The package is uninstalled: its integration and `current` are removed; its folder {package_path} is "
-        f"still there. To finish, {advice}, then run `gupkg uninstall {name} --purge` again."
+        f"still there. To finish, {advice}, then run `gupkg uninstall {command_name(name)} --purge` again."
     )
 
 

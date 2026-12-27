@@ -23,7 +23,7 @@ from ..catalog.packagefiles import write_persist
 from ..model.plan import EXIT_FAILED, PackageResult
 from ..model.state import PackageView, VersionState
 from ..model.scope import Scope
-from ..model.version import ARCHIVE_NAME, is_version_name
+from ..model.version import ARCHIVE_NAME, command_name, is_version_name
 from ..report.console import format_bytes
 from ..report.events import Step, Warning, emit
 from ..services.http import file_digest
@@ -91,7 +91,7 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, scope:
                 settled = settle_copies(engine, view.path, view.name, state, view.local.kept, needs_app=False)
         except OSError as error:
             settled = None
-            warnings.append(f"{view.name} {state.name} is packed, but its App stays: {error}. `gupkg cleanup {view.name}` deletes it later")
+            warnings.append(f"{view.name} {state.name} is packed, but its App stays: {error}. `gupkg cleanup {command_name(view.name)}` deletes it later")
         if settled is not None and settled.removed != "App":
             warnings.append(f"{view.name} {state.name}: {settled.why}")
         for warning in warnings[-1:]:
@@ -103,7 +103,7 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, scope:
         emit(Step("the packed versions are on the same disk as the program. To keep a copy on another drive:", "info"))
         if not folders:
             emit(Step("    gupkg source add backup E:\\gupkg-backup", "info"))
-        emit(Step(f"    gupkg pkg pack {view.name} -o {folders[0] if folders else 'backup'}", "info"))
+        emit(Step(f"    gupkg pkg pack {command_name(view.name)} -o {folders[0] if folders else 'backup'}", "info"))
     note = f"packed {', '.join(packed)}" if packed else "no old version has an App to pack"
     error = {"code": "not-packed", "message": "; ".join(failed)} if failed else None
     return PackageResult(

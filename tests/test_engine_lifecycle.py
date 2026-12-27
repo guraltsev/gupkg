@@ -293,14 +293,17 @@ def test_cleanup_removes_leftover_work_folders_and_keeps_the_receipt_of_a_versio
 
 
 def test_cleanup_root_prunes_logs_beyond_retention_and_registry_trees_that_are_not_active(world: World) -> None:
-    """The root's logs and every package's keep `[logs] keep_runs` runs; only the active registry revision stays."""
+    """The root's logs and every package's, also in a grouping folder, keep `[logs] keep_runs` runs; only the active registry revision stays."""
     # Arrange: a short log retention and an installed package.
     world.write_app_settings(tables="[logs]\nkeep_runs = 2\nkeep_days = 3650\n")
     world.publish("tool", "1.0.0", tables=ENV_ONLY)
     world.one("install", "tool")
     context = world.mode_context()
     # Fill the root and the package with run logs of four days.
-    for logs in (context.log_dir, world.user / "tool" / ".gupkg" / "logs"):
+    grouped = world.user / "Group" / "other" / ".gupkg" / "logs"
+    grouped.mkdir(parents=True)
+    (world.user / "Group" / "gupkg-dir.toml").write_text("", encoding="utf-8")
+    for logs in (context.log_dir, world.user / "tool" / ".gupkg" / "logs", grouped):
         logs.mkdir(parents=True, exist_ok=True)
         for day in (10, 11, 12, 13):
             for suffix in ("log", "jsonl"):
@@ -318,8 +321,9 @@ def test_cleanup_root_prunes_logs_beyond_retention_and_registry_trees_that_are_n
     assert sorted(item.name for item in context.log_dir.glob("*.log")) == ["20261012T000000Z-install.log", "20261013T000000Z-install.log"]
     assert sorted(item.name for item in (world.user / "tool" / ".gupkg" / "logs").glob("*.log")) == [
         "20261012T000000Z-install.log", "20261013T000000Z-install.log"]
+    assert len(list(grouped.glob("*.log"))) == 2
     assert [path.name for path in (cache / "trees").iterdir()] == ["a" * 40]
-    assert done["registry_trees"] == [str(cache / "trees" / ("b" * 40))] and len(done["logs"]) == 2
+    assert done["registry_trees"] == [str(cache / "trees" / ("b" * 40))] and len(done["logs"]) == 3
 
 
 def test_nothing_runs_cleanup_unless_asked(world: World) -> None:

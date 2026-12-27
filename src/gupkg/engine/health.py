@@ -6,9 +6,10 @@ shortcut), whether the install record has every effect that the active version d
 in it), whether the files of ``App`` still match the fingerprint recorded at install time (decision D41), whether the
 version directory still matches the fingerprint that the followed registry publishes (decision D29), and what is
 unverified about the install (skipped checksums, an origin that was not verified). A version directory whose only
-difference from the registry's copy is a launcher written by an older gupkg is a fixable ``launchers`` problem
-(``stale_launchers`` names the files). It reads and reports; it never repairs. ``gupkg.engine.lifecycle`` repairs with
-``verify --fix``: it writes stale launchers again and runs the install repair plan for the other fixable problems.
+differences from the registry's copy are files that an older gupkg wrote (a launcher, or a ``pkg.toml`` that describes the same
+program files) is healthy, with a fixable ``outdated`` note (``outdated_files`` names the files). A ``pkg.toml`` that this gupkg
+cannot read is a problem. It reads and reports; it never repairs. ``gupkg.engine.lifecycle`` repairs with ``verify --fix``: it takes
+the outdated files from the registry and runs the install repair plan for the other fixable problems.
 
 Usage and API
 -------------
@@ -26,21 +27,29 @@ is read, except the machine state that the install record names.
 
 from __future__ import annotations
 
+import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..model.checksum import unverified_note
+from ..model.manifest import Manifest, parse_manifest
 from ..model.plan import effect_key, effect_label
-from ..model.state import Effect, PackageFilesError, PackageView
+from ..model.state import Effect, PackageFilesError, PackageView, VersionState
+from ..model.version import DATA_DIR_NAME, MANIFEST_NAME, command_name
 from ..system.port import Mode, System
 from .effects import EffectContext, EffectError, desired_effects, verify_each
 from ..launchers import VERSION_LAUNCHERS, launcher_text
-from ..services.fingerprint import FingerprintError, differences, verify_directory
+from ..services.fingerprint import FingerprintError, differences, fingerprint_directory, verify_directory
+from .definitions import CORRECTABLE, definition_state
 from .filelog import NO_LOG, compare_app, is_self_updating, settled_log, skipped_paths
 from .packed import advice
 from .planner import diff_effects, provided_names
 from .receipts import read_receipt, receipt_checksum
+
+
+# The name that ``manage.cmd`` of a version had in an older gupkg.
+_OLD_LAUNCHER = "gupkg-tui.cmd"
 
 
 @dataclass(frozen=True)
@@ -105,8 +114,8 @@ class Diagnosis:
 
     @property
     def fixable(self) -> bool:
-        """Return whether ``--fix`` can repair at least one problem."""
-        return any(item.fixable for item in self.problems)
+        """Return whether ``--fix`` can repair at least one problem, or replace outdated files."""
+        return any(item.fixable for item in (*self.problems, *self.notes))
 
 
 def diagnose(
@@ -201,7 +210,9 @@ def diagnose(
         if view.installed.app_populated:
             found = _app_problems(view, state, full)
             (notes if found and found[0].kind == "no-log" else problems).extend(found)
-        problems.extend(_registry_problems(view, version, state.path, manifest))
+    if state is not None:
+        found = _definition_problems(view, state)
+        (notes if found and found[0].kind == "outdated" else problems).extend(found)
     return Diagnosis(True, tuple(problems), tuple(notes), frozenset(drifted))
 
 
@@ -281,7 +292,7 @@ def _app_problems(view: PackageView, state, full: bool) -> list[Problem]:
         return [Problem("app-unreadable", f"The App of {state.name} cannot be compared with its file log: {error}")]
     if log is None:
         if why == NO_LOG:
-            return [Problem("no-log", f"{view.name} {state.name}: {why}; `gupkg pkg accept {view.name}` makes one of the files as they are now")]
+            return [Problem("no-log", f"{view.name} {state.name}: {why}; `gupkg pkg accept {command_name(view.name)}` makes one of the files as they are now")]
         return [Problem("app-modified", f"{view.name} {state.name}: {why}. {advice(view.name, state.name)}", state.packed)]
 
     # One problem per kind of difference, each naming at most ten files; the last one says what can be done.
@@ -295,66 +306,105 @@ def _app_problems(view: PackageView, state, full: bool) -> list[Problem]:
     return found
 
 
-def _registry_problems(view: PackageView, version: str, directory: Path, manifest) -> list[Problem]:
-    """Compare the version directory with the fingerprint the followed registry publishes (decision D29)."""
-    # Only a followed registry that publishes a fingerprint for this version can be compared.
-    if view.registry is None:
-        return []
-    published = view.registry.version(version)
-    if published is None or published.fingerprint is None:
-        return []
-
-    # Verify the version directory against the published fingerprint.
-    try:
-        problems = verify_directory(directory, published.fingerprint.lower(), published.path)
-    except OSError as error:
-        return [Problem("registry-fingerprint", f"The fingerprint of {directory} cannot be computed: {error}")]
-    if not problems:
-        return []
-    # Launchers written by an older gupkg are the only difference: ``verify --fix`` writes them from this gupkg's templates.
-    stale = stale_launchers(directory, published.path)
-    if stale:
+def _definition_problems(view: PackageView, state: VersionState) -> list[Problem]:
+    """Judge ``pkg.toml`` and the launchers: unreadable, only outdated, or different from the registry's fingerprint (decision D29)."""
+    # Files that an older gupkg wrote are replaced by --fix; they matter only when this gupkg cannot read the definition.
+    outdated = outdated_files(view, state)
+    command = f"`gupkg verify {command_name(view.name)} --fix`"
+    if state.manifest is None:
+        way = f"{command} takes the registry's (the old one is kept)" if MANIFEST_NAME in outdated else "correct the file, or install another version"
+        return [Problem("definition", f"{view.name} {state.name}: this gupkg cannot use its {MANIFEST_NAME} ({'; '.join(state.problems)}); {way}", bool(outdated))]
+    if outdated:
         return [Problem(
-            "launchers",
-            f"{view.name} {version}: {', '.join(stale)} {'was' if len(stale) == 1 else 'were'} written by an older gupkg and "
-            f"{'differs' if len(stale) == 1 else 'differ'} from the registry's copy; `gupkg verify {view.name} --fix` writes {'it' if len(stale) == 1 else 'them'} again",
+            "outdated",
+            f"{view.name} {state.name}: the registry has newer {', '.join(outdated)}; the program's files are not affected. "
+            f"{command} takes them (the old ones are kept)",
             True,
         )]
+
+    # Only a followed registry that publishes a fingerprint for this version can be compared.
+    published = view.registry.version(state.name) if view.registry is not None else None
+    if published is None or published.fingerprint is None:
+        return []
+    try:
+        problems = verify_directory(state.path, published.fingerprint.lower(), published.path)
+    except OSError as error:
+        return [Problem("registry-fingerprint", f"The fingerprint of {state.path} cannot be computed: {error}")]
+    if not problems:
+        return []
     return [Problem(
         "registry-fingerprint",
-        f"{view.name} {version} does not match the fingerprint of registry {view.registry.registry}: " + "; ".join(problems[:21]),
+        f"{view.name} {state.name} does not match the fingerprint of registry {view.registry.registry}: " + "; ".join(problems[:21]),
     )]
 
 
-def stale_launchers(directory: Path, reference: Path | None) -> tuple[str, ...]:
-    """Return the version launchers that alone make *directory* differ from the registry's copy *reference*.
+def outdated_files(view: PackageView, state: VersionState) -> tuple[str, ...]:
+    """Return the files of a version that can be replaced by the registry's, when they alone make the two differ.
 
-    They count only when every differing file is a changed version launcher and the registry's copy of each is exactly the
-    launcher this gupkg writes, so writing them again makes the directory match the registry.
+    These are launchers whose registry copy is exactly what this gupkg writes, the launcher of an older gupkg that no longer
+    exists, and a ``pkg.toml`` that was not edited here and describes the same program files as the registry's.
 
     Parameters
     ----------
-    directory : Path
-        The installed version directory.
-    reference : Path or None
-        The registry's copy of the same version, ``None`` when it is not at hand.
+    view : PackageView
+        The package, with the registry entry it follows.
+    state : VersionState
+        The version.
 
     Returns
     -------
     tuple of str
-        The launcher file names to write again; empty when anything else differs or the registry's copy is not at hand.
+        The file names; empty when anything else differs, or the registry's copy is missing or not the one it published.
     """
-    if reference is None:
+    published = view.registry.version(state.name) if view.registry is not None else None
+    if published is None or published.fingerprint is None:
         return ()
+    names = []
     try:
-        differing = differences(reference, directory)
-        names = tuple(line.removesuffix(" (changed)") for line in differing)
-        if not names or any(not line.endswith(" (changed)") or name not in VERSION_LAUNCHERS for line, name in zip(differing, names)):
+        found = differences(published.path, state.path)
+        if found and fingerprint_directory(published.path) != published.fingerprint.lower():
             return ()
-        same = all((reference / name).read_bytes() == launcher_text(VERSION_LAUNCHERS[name]).encode("ascii") for name in names)
+        for line in found:
+            name, _, change = line.rpartition(" ")
+            if name in VERSION_LAUNCHERS and change != "(extra)":
+                replaceable = (published.path / name).read_bytes() == launcher_text(VERSION_LAUNCHERS[name]).encode("ascii")
+            elif name == MANIFEST_NAME:
+                replaceable = change == "(changed)" and _same_program_files(view, state, published.path)
+            else:
+                replaceable = name == _OLD_LAUNCHER and change == "(extra)"
+            if not replaceable:
+                return ()
+            names.append(name)
     except (FingerprintError, OSError, ValueError):
         return ()
-    return names if same else ()
+    return tuple(names)
+
+
+def _same_program_files(view: PackageView, state: VersionState, reference: Path) -> bool:
+    """Return whether the registry's ``pkg.toml`` describes the installed ``App`` as well, and the installed one was not edited here."""
+    known = definition_state(view.path, state)
+    if known is not None and (known["edited"] or known["source"] != view.registry.registry):
+        return False
+    ours, theirs = ((folder / MANIFEST_NAME).read_text(encoding="utf-8-sig") for folder in (state.path, reference))
+    wanted = parse_manifest(theirs)
+
+    # The archive is the same one: the same hash was declared, or the download had it.
+    source = tomllib.loads(ours).get("source", {})
+    declared = str(source.get("sha256") or "").lower()
+    if not declared:
+        record = receipt_checksum(read_receipt(view.path, state.name).data or {})
+        declared = (record.observed_sha256 or "") if record is not None else ""
+    if declared != (wanted.source.sha256 or "").lower():
+        return False
+
+    # A definition that this gupkg cannot read is judged by its source, and only when the package keeps no data of its own.
+    if state.manifest is None:
+        other = tomllib.loads(theirs).get("source", {})
+        same = all(source.get(key) == other.get(key) for key in {*source, *other} - {"sha256", "sha256_from"})
+        return same and not (view.path / DATA_DIR_NAME).exists()
+    mine: Manifest = parse_manifest(ours)
+    hashed = replace(mine.source, sha256=wanted.source.sha256, sha256_from=wanted.source.sha256_from)
+    return replace(mine, source=hashed, **{name: getattr(wanted, name) for name in CORRECTABLE}) == wanted
 
 
 # --- supporting helpers ---
@@ -368,7 +418,7 @@ def _unapplied(view: PackageView, version: str, declared: Sequence[Effect]) -> l
         "remove": f"is not declared by {version} but was not removed",
     }
     return [
-        Problem("not-applied", f"{effect_label(item.effect)} {texts[item.action]}; `gupkg verify {view.name} --fix` repairs it", True)
+        Problem("not-applied", f"{effect_label(item.effect)} {texts[item.action]}; `gupkg verify {command_name(view.name)} --fix` repairs it", True)
         for item in diff_effects(view.record.effects, declared) if item.action != "keep"
     ]
 
@@ -387,5 +437,5 @@ def _current_missing_text(view: PackageView) -> str:
     versions = ", ".join(item.name for item in view.local.versions)
     return (
         f"{view.name} has versions {versions} but no active version (`current` is missing) and {left}. "
-        f"Run `gupkg install {view.name}` to activate a version again."
+        f"Run `gupkg install {command_name(view.name)}` to activate a version again."
     )
