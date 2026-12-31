@@ -23,7 +23,8 @@ import _winapi
 import hashlib
 import os
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -149,7 +150,8 @@ def pack_app(
         dictionary = dictionary_size(unpacked, engine.system.physical_memory(), PACK_LEVELS[level].dictionary_mb)
         emit(Step(f"compressing {len(files)} files ({describe_level(level, dictionary)})"))
         tool = SevenZip(engine.system, engine.seven_zip_path())
-        tool.pack(app, made, dictionary, progress_bar("compressing", unpacked), exclude=skip, level=PACK_LEVELS[level])
+        with progress_bar("compressing", unpacked) as show:
+            tool.pack(app, made, dictionary, show, exclude=skip, level=PACK_LEVELS[level])
         prove(tool, made, files)
         if list_app(app, skip) != before:
             raise PackError(f"files of {name} {version} changed while it was being packed; close the program and pack again. Nothing was kept")
@@ -499,8 +501,9 @@ def list_app(app: Path, skip: Sequence[str] = ()) -> dict[str, tuple[int, int]]:
     return files
 
 
-def progress_bar(task: str, total: int) -> Callable[[int], None]:
-    """Return a callback that shows a percentage as a bar in bytes; it stays below *total*, because a step line ends each bar.
+@contextmanager
+def progress_bar(task: str, total: int) -> Iterator[Callable[[int], None]]:
+    """Give a callback that shows a percentage as a bar in bytes, and end the bar when the work in the ``with`` block succeeded.
 
     Parameters
     ----------
@@ -509,12 +512,23 @@ def progress_bar(task: str, total: int) -> Callable[[int], None]:
     total : int
         The bytes of the whole work.
 
-    Returns
-    -------
+    Yields
+    ------
     callable
-        Takes the percentage.
+        Takes the percentage. The bar stays below *total* until the work is done, also when 7-Zip says 100% early.
     """
-    return lambda percent: emit(Progress(task, total * min(percent, 99) // 100, max(total, 1)))
+    total, shown = max(total, 1), False
+
+    def _show(percent: int) -> None:
+        """Report the percentage."""
+        nonlocal shown
+        shown = True
+        emit(Progress(task, total * min(percent, 99) // 100, total))
+
+    # A failure leaves the bar where it was, so the log says how far the work got.
+    yield _show
+    if shown:
+        emit(Progress(task, total, total))
 
 
 # --- supporting helpers ---
@@ -547,7 +561,8 @@ def prove(tool: SevenZip, archive: Path, files: Mapping[str, FileRecord], *, lis
         raise DamagedArchive(f"{archive} could not be unpacked by gupkg: {error}; rename that file") from error
     if listing_only:
         return
-    tool.test(archive, progress_bar("verifying", sum(item.size for item in files.values())))
+    with progress_bar("verifying", sum(item.size for item in files.values())) as show:
+        tool.test(archive, show)
 
 
 def _state_of_copies(version_dir: Path) -> dict[str, object]:

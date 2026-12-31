@@ -329,9 +329,11 @@ def _compress(
 ) -> None:
     """Write *archive* from *app*, read it back, and require that it holds the files of *before* and that *app* still does."""
     emit(Step(f"compressing {len(before)} files into {archive.name} ({describe_level(level, dictionary)})"))
-    tool.pack(app, archive, dictionary, progress_bar("compressing", unpacked), level=PACK_LEVELS[level])
+    with progress_bar("compressing", unpacked) as show:
+        tool.pack(app, archive, dictionary, show, level=PACK_LEVELS[level])
     emit(Step(f"reading {archive.name} back"))
-    tool.test(archive, progress_bar("verifying", unpacked))
+    with progress_bar("verifying", unpacked) as show:
+        tool.test(archive, show)
 
     # The sizes are compared, not the names: the listing is text, in which an unusual name may not survive.
     entries = tool.listing(archive).entries

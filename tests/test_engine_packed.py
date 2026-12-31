@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import stat
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -24,8 +25,10 @@ import pytest
 from gupkg.engine import fingerprint, lifecycle
 from gupkg.engine.filelog import FileLogError, compare_app, read_log, scan_app, write_log
 from gupkg.engine.fingerprint import aggregate_digest, app_files
+from gupkg.engine.packed import progress_bar
 from gupkg.engine.receipts import update_receipt
 from gupkg.model.plan import PackageResult, Request
+from gupkg.report.console import PlainFormatter
 from gupkg.report.events import Progress, use_reporter
 from tests.support.engine import World, current
 
@@ -802,3 +805,26 @@ def test_persist_refuses_a_folder_that_holds_a_link(world: World, tmp_path: Path
     assert not refused.ok and str(link) in refused.error["message"] and not (package / "data" / "saves").exists()
     os.rmdir(link)
     assert do(world, "persist", "tool", paths=("saves",)).ok
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [pytest.param(False, id="done"), pytest.param(True, id="failed")])
+def test_only_work_that_failed_is_logged_as_not_completed(fails: bool) -> None:
+    """The bar stays below 100% while 7-Zip runs, and ends when it succeeded; a failure leaves how far it got."""
+    log = PlainFormatter()
+    lines: list[str] = []
+
+    class Log:
+        """Collect the lines of the log."""
+
+        def handle(self, event: object) -> None:
+            """Write one event."""
+            lines.extend(log.feed(event))
+
+    with use_reporter(Log()), suppress(OSError), progress_bar("compressing", 1000) as show:
+        show(100)
+        if fails:
+            raise OSError("the disk is full")
+    lines += log.finish()
+
+    assert any("did not complete" in line for line in lines) is fails, lines
