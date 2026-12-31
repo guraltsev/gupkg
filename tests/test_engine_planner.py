@@ -21,7 +21,7 @@ from gupkg.engine import lifecycle
 from gupkg.engine.planner import CleanupFacts, diff_effects, plan_cleanup
 from gupkg.model.plan import INSTALL_PHASES, UPDATE_PHASES, InstallPlan, PackageResult, Request
 from gupkg.model.state import Effect
-from tests.support.engine import World
+from tests.support.engine import World, pkg_text
 from tests.support.mode import tree_snapshot
 
 pytestmark = pytest.mark.unit
@@ -197,6 +197,30 @@ def test_a_cleanup_with_keep_zero_drops_every_recoverable_old_app(world: World) 
     plan = planned(world, "cleanup", "tool", keep=0).extra["cleanup"]
 
     assert plan["drop_apps"] == ["1.0.0"]
+
+
+@pytest.mark.parametrize("address", [
+    pytest.param("file:///E:/Games/tool.zip", id="file"),
+    pytest.param("FILE:///E:/Games/tool.zip", id="file-upper-case"),
+    pytest.param("store:tool/tool.zip", id="store"),
+])
+def test_cleanup_keeps_an_app_that_came_from_a_drive_unless_a_source_has_it_packed(world: World, address: str) -> None:
+    """A drive can be gone for good, so only a packed copy in a source allows the App to go."""
+    # Arrange: an old version whose file came from a drive, and a newer one that is active.
+    world.publish("tool", "1.0.0", tables=ENV)
+    world.one("install", "tool")
+    world.publish("tool", "1.1.0", tables=ENV)
+    world.one("update", "tool")
+    (world.user / "tool" / "1.0.0" / "pkg.toml").write_text(pkg_text(address, sha256="a" * 64, tables=ENV), encoding="utf-8")
+    view = Catalog(world.scope, world.fake).describe("tool")
+
+    # Act: plan without and with a packed copy in a source.
+    alone = plan_cleanup(Request("cleanup", "tool", keep=0), view, CleanupFacts())
+    copied = plan_cleanup(Request("cleanup", "tool", keep=0), view, CleanupFacts(in_sources={"1.0.0": "games"}))
+
+    # Assert: the App stays with its reason, and goes only when a source has it.
+    assert alone.drop_apps == () and "drive" in dict(alone.kept_apps)["1.0.0"]
+    assert copied.drop_apps == ("1.0.0",)
 
 
 def test_the_cleanup_plan_is_made_from_the_facts_it_is_given_and_never_looks_at_the_disk(world: World) -> None:

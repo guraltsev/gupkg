@@ -41,13 +41,14 @@ from ..model.state import (
     VersionState,
 )
 from ..model.version import (
-    ARCHIVE_NAME, CERTIFICATE_NAME,
+    ARCHIVE_NAME, CERTIFICATE_NAME, SRC_NAME,
     CURRENT_DIR_NAME,
     MANIFEST_NAME,
     TRACKER_DIR_NAME,
     compare_versions,
     is_version_name,
 )
+from ..payload import has_archive
 from ..pkgcheck import check_directory
 from ..system.port import System
 from .packagefiles import read_package_files
@@ -524,7 +525,11 @@ def _link_problems(directory: Path, names: tuple[str, ...]) -> list[str]:
 def _scan_version(directory: Path) -> VersionState:
     """Validate one version directory; a link inside it is a problem and is never read."""
     # Links among the files gupkg reads are problems; only a link-free directory is checked further.
+    populated = _non_empty_dir(directory / "App")
     problems = _link_problems(directory, (MANIFEST_NAME, "App", ARCHIVE_NAME, CERTIFICATE_NAME, "App.files", "App.info", "pkg.local"))
+    # Nothing is read from src while App is there, so a link in its place does no harm then.
+    if not populated:
+        problems += _link_problems(directory, (SRC_NAME, f"{SRC_NAME}/{ARCHIVE_NAME}"))
     manifest = None
     if not problems:
         try:
@@ -540,11 +545,11 @@ def _scan_version(directory: Path) -> VersionState:
         directory.name,
         directory,
         pinned=manifest is not None,
-        populated=_non_empty_dir(directory / "App"),
+        populated=populated,
         problems=tuple(problems),
         manifest=manifest,
         pkg_toml_sha256=None if is_reparse_point(directory / MANIFEST_NAME) else manifest_text_hash(directory / MANIFEST_NAME),
-        packed=not is_reparse_point(directory / ARCHIVE_NAME) and (directory / ARCHIVE_NAME).is_file(),
+        packed=has_archive(directory),
     )
 
 

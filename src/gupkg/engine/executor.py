@@ -44,7 +44,8 @@ from ..model.scope import Scope
 from ..model.plan import OVERWRITE_SHORTCUTS, InstallPlan, PackageResult, Request, effect_label
 from ..model.settings import Settings
 from ..model.state import Effect, InstallRecord, Link, PackageView
-from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, command_name, compare_versions
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, SRC_NAME, command_name, compare_versions
+from ..payload import archive_of, has_archive
 from ..report.events import Step, Warning, emit, phase, release_package_log
 from ..services.safepath import remove_tree
 from .appbuild import Populated, populate_version, registry_known_hash, registry_published_log
@@ -169,6 +170,7 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
             emit(Step(step.text, step.kind))
         created = not os.path.lexists(version_dir)
         origin = _copy_in(engine, run)
+        copied = run.precopied.status == COPIED if run.precopied is not None else created
         if run.tracker is not None and run.tracker.action in ("copy", "refresh"):
             sync_registry_tracker(engine, run.view, package_path, run.tracker)
         if origin.kind == "local":
@@ -187,11 +189,11 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
         state = run.chosen.state
         try:
             populated = unpack_app(
-                engine, package_path, plan.package, replace(state, path=version_dir), run.view.kept, connect, archive=state.path / ARCHIVE_NAME,
+                engine, package_path, plan.package, replace(state, path=version_dir), run.view.kept, connect, archive=archive_of(state.path),
             )
         except BaseException:
             # A definition that this run copied in is of no use without its files.
-            if created:
+            if copied:
                 remove_tree(version_dir)
                 prune_empty_package(package_path)
             raise
@@ -205,16 +207,23 @@ def execute_install(engine: Engine, run: ExecutionInput) -> PackageResult:
             f"This version can no longer be downloaded; run `gupkg update {plan.package} --download-only` to get the vendor's "
             f"current version, then `gupkg install {plan.package}`."
         )
-        # A version folder that was named by its path in a store brings that store along, configured or not.
-        given = run.distribution or (plan.copy_in.source if plan.copy_in is not None and plan.copy_in.origin == "distribution" else None)
+        # The folder that the definition came from is asked first for its files; named by its path, it need not be a source.
+        given = run.distribution or (plan.copy_in.source if plan.copy_in is not None and plan.copy_in.origin in ("distribution", "store") else None)
         sources = replace(context, stores=(given.parent.parent, *context.stores)) if given is not None else context
-        populated = populate_version(
-            engine, sources, package_path, version_dir, manifest, name=plan.package, version=version,
-            skip=run.request.skip, persist=_persisted(run), replace=run.request.refresh,
-            allow_installer=bool(run.settings["hooks.allow_vendor_installers"]),
-            known=registry_known_hash(run.view, version), stale_hint=stale,
-            connect=connect, published=registry_published_log(run.view, version),
-        )
+        try:
+            populated = populate_version(
+                engine, sources, package_path, version_dir, manifest, name=plan.package, version=version,
+                skip=run.request.skip, persist=_persisted(run), replace=run.request.refresh,
+                allow_installer=bool(run.settings["hooks.allow_vendor_installers"]),
+                known=registry_known_hash(run.view, version), stale_hint=stale,
+                connect=connect, published=registry_published_log(run.view, version),
+            )
+        except BaseException:
+            # A definition that names a file on a drive goes again, so that the user can correct it there and install it once more.
+            if copied and origin.kind in ("distribution", "store") and manifest.source.on_drive:
+                remove_tree(version_dir)
+                prune_empty_package(package_path)
+            raise
     else:
         # The App is already in place, so the four population phases are reported as skipped.
         for name in ("Fetch", "Verify", "Unpack", "Prepare"):
@@ -559,7 +568,10 @@ def copy_registry_version(engine: Engine, context: Scope, package_path: Path, so
     try:
         staged = work / version
         # A packed version is unpacked from where it is, so its archive stays behind, and so does what was noted about it there.
-        left = {"app", "app.7z", "app.info", "app.certificate"} if (source / ARCHIVE_NAME).is_file() else set()
+        # What App is made from is read where it is, whatever the version is made from.
+        # An App beside such files was made by nobody knows whom, and is made again from them.
+        built = has_archive(source) or parse_manifest((source / MANIFEST_NAME).read_text(encoding="utf-8-sig")).source.payload is not None
+        left = {SRC_NAME, *(("app", "app.7z", "app.info", "app.certificate") if built else ())}
         shutil.copytree(source, staged, symlinks=True, ignore=lambda folder, names: {
             name for name in names if Path(folder) == source and name.casefold() in left
         })

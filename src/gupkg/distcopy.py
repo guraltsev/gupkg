@@ -16,7 +16,7 @@ Usage and API
 Call ``copy_distribution(source, root, required=...)``; it returns a ``CopyResult`` (destination, status,
 whether the source was marked). ``required`` is the ``Scope`` the install will use: the staged
 ``pkg.toml``'s ``modes`` are checked before anything is moved into place. ``copy_definition(source, target)`` copies a
-version directory without its ``App`` under the same rules (``gupkg pkg pack``). ``DistributionRefused`` (exit
+version directory without its ``App`` and ``src`` under the same rules (``gupkg pkg pack``). ``DistributionRefused`` (exit
 code 2) reports a source that must not be copied.
 
 Implementation Approach
@@ -41,7 +41,8 @@ from pathlib import Path
 from .catalog.local import DATA_DIR_NAME, canonical_path, is_inside, is_reparse_point
 from .model.manifest import ManifestError, parse_manifest
 from .model.scope import ModeRefused, Scope, check_supported
-from .model.version import MANIFEST_NAME, is_version_name
+from .model.version import ARCHIVE_NAME, MANIFEST_NAME, SRC_NAME, is_version_name
+from .payload import archive_of, has_archive
 
 # Name of the alternate data stream Windows uses for the Mark of the Web.
 MARK_STREAM = "Zone.Identifier"
@@ -127,7 +128,8 @@ def copy_distribution(
     limits : CopyLimits
         Bounds on entries, bytes, depth and the size of ``pkg.toml``; a source beyond them is refused.
     leave_archive : bool
-        Whether an ``App.7z`` stays behind, because the caller unpacks it from where it is.
+        Whether an ``App.7z`` stays behind, because the caller unpacks it from where it is. Everything else in ``src``
+        always stays behind.
 
     Returns
     -------
@@ -184,7 +186,10 @@ def copy_distribution(
         # Copy the source tree into the staging folder, translating a mid-copy change into a refusal.
         staged.mkdir(parents=True)
         try:
-            marked, count = _copy_tree(source, staged, limits, skip=frozenset({"app.certificate", *(("app.7z",) if leave_archive else ())}))
+            # Of src only an archive is ever copied, and only when the caller does not read it from where it is.
+            brings_src = not leave_archive and has_archive(source) and archive_of(source).parent != source
+            skip = {"app.certificate", *(("app.7z",) if leave_archive else ()), *(() if brings_src else (SRC_NAME,))}
+            marked, count = _copy_tree(source, staged, limits, skip=frozenset(skip))
         except (FileNotFoundError, NotADirectoryError) as error:
             # Something that was listed is gone or is not what it was: the source changed while it was being read.
             raise DistributionRefused(f"{source} changed while it was being read ({error}); refusing the copy") from error
@@ -226,7 +231,7 @@ def copy_distribution(
 
 
 def copy_definition(source: Path, target: Path, *, limits: CopyLimits = CopyLimits()) -> int:
-    """Copy a version directory without its files (``App``, ``App.7z`` and what describes them) to the new folder *target*, under the rules of an install.
+    """Copy a version directory without its files (``App``, ``App.7z``, ``src`` and what describes them) to the new folder *target*, under the rules of an install.
 
     What this function accepts, ``copy_distribution`` accepts later, so a folder stored with it can be installed.
 
@@ -252,7 +257,7 @@ def copy_definition(source: Path, target: Path, *, limits: CopyLimits = CopyLimi
         If a file cannot be read or written.
     """
     target.mkdir()
-    return _copy_tree(source, target, limits, skip=frozenset({"app", "app.7z", "app.files", "app.info", "app.certificate"}))[1]
+    return _copy_tree(source, target, limits, skip=frozenset({"app", "app.7z", "app.files", "app.info", "app.certificate", SRC_NAME}))[1]
 
 
 def _name_problem(name: str) -> str | None:
@@ -295,6 +300,9 @@ def _copy_tree(source: Path, target: Path, limits: CopyLimits, skip: frozenset[s
 
         if folder == source:
             entries = [entry for entry in entries if entry.name.casefold() not in skip]
+        # Of src only the packed App is ever copied; an installer or its data files stay where they are.
+        elif folder == source / SRC_NAME:
+            entries = [entry for entry in entries if entry.name.casefold() == ARCHIVE_NAME.casefold()]
 
         # Enforce the entry limit, then check and copy every entry of this folder.
         entries_seen += len(entries)

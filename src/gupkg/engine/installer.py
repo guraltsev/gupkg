@@ -2,23 +2,25 @@
 
 A version whose ``[source.installer]`` table names ``run`` arguments is populated by running the downloaded installer
 (GIMP's Inno Setup 7 installer is the one current user) with ``$Stage`` standing for the staged ``App`` folder. This is
-vendor code: it runs with the rights of the gupkg that runs it, and gupkg cannot see anything it changes outside the
-staging folder (registry keys, files in other places). That is why the step is explicit and labelled, and why it is
+vendor code: it runs with the rights of the gupkg that runs it, and gupkg can only look in the usual places for what it changes
+outside the staging folder (``installerchanges.py``). That is why the step is explicit and labelled, and why it is
 guarded harder than anything else the populate step does.
 
 Usage and API
 -------------
 ``expand_arguments(run, stage)`` expands ``$Stage`` and refuses arguments that point anywhere but into the stage.
+``place_installer(engine, fetched, work, name, version)`` returns the installer where it may be used, after checking it and its data files.
 ``run_installer(engine, fetched, run, stage, work, require, name, version)`` runs the installer; it returns when the installer
 exited with status 0 and the staged ``App`` passed the checks, and raises ``InstallerError`` (or ``ProcessNotAllowed``
 under a sandbox that has no double for it) otherwise.
 
 Implementation Approach
 -----------------------
-Only a file that was downloaded, verified under the checksum rules and hashed again is run (``reverify``). It is
-copied to the work folder under its published name, hashed once more there, and judged admin-only in an elevated run
+Only a file that was verified under the checksum rules and hashed again is run (``reverify``). A download is
+copied to the work folder under its published name and hashed once more there. A local installer runs from where it is, beside
+its data files; an elevated run copies all of them to the work folder first. What runs is judged admin-only in an elevated run
 (the cache and the work folder must both be admin-only). The child gets a minimal environment (machine-level variables
-only, ``TEMP`` inside the work folder), no standard input, a hard timeout and its output as events. A
+and those that name the usual folders, ``TEMP`` inside the work folder), no standard input, a hard timeout and its output as events. A
 destination argument such as ``/DIR=`` must lie inside the stage: an absolute path elsewhere, a ``..`` segment, a UNC
 path or a relative path with separators is refused before anything starts. After the run, ``require`` is judged,
 and the staged folder must hold no link or junction (an installer could point one outside). The one exception is a symbolic
@@ -33,16 +35,18 @@ import ntpath
 import os
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from ..catalog.local import is_inside, is_reparse_point
 from ..report.events import Step, Warning, emit, subprocess_lines
 from ..services.artifact import FetchedArtifact, reverify
 from ..services.unpack.transform import require_paths
 from ..services.values import file_name_from_url
-from ..system.port import safe_process_environment
+from ..system.port import Mode, safe_process_environment, trusted_system_root
 from .context import Engine, require_trusted_tools
+from .installerchanges import watched_changes
 
 # A ``$Name``, ``${Name}`` or ``$$`` variable reference in an installer argument.
 _VARIABLE = re.compile(r"\$(?:\$|\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<plain>[A-Za-z_][A-Za-z0-9_]*))")
@@ -56,6 +60,13 @@ _SWITCH = re.compile(r"[/-]{1,2}[A-Za-z][\w!,.+-]*")
 _DEVICES = frozenset(
     {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{n}" for n in range(1, 10)), *(f"lpt{n}" for n in range(1, 10))}
 )
+
+# The variables that Windows uses to find the folders of the user and of all users. They hold no secrets.
+_FOLDER_VARIABLES = (
+    "SystemDrive", "ProgramData", "ALLUSERSPROFILE", "PUBLIC", "ProgramFiles", "ProgramFiles(x86)", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+)
+# The Windows error for a program that must be started as administrator.
+_ELEVATION_REQUIRED = 740
 
 
 class InstallerError(RuntimeError):
@@ -132,6 +143,11 @@ def run_installer(
     require: Sequence[str],
     name: str,
     version: str,
+    *,
+    beside: Path | None = None,
+    files: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    cleanup: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> list[str]:
     """Run the verified installer *fetched* into *stage* and validate the result.
 
@@ -151,6 +167,14 @@ def run_installer(
         Paths that must exist in *stage* after the run.
     name, version : str
         Package name and version, used in messages.
+    beside : Path, optional
+        The local installer that *fetched* is, or is a copy of. It runs where it is; an elevated run copies it and its files to *work*.
+    files : mapping of str to str, optional
+        The data files below the folder of *beside*, with the SHA-256 of each.
+    timeout : float, optional
+        Seconds the installer may take; ``engine.installer_timeout`` when omitted.
+    cleanup : callable, optional
+        Runs the package's cleanup script; see ``watched_changes``.
 
     Returns
     -------
@@ -160,16 +184,93 @@ def run_installer(
     Raises
     ------
     InstallerError
-        If the file is not an ``.exe``, changed after verification, an argument leaves the stage, the installer fails
+        If the file is not an ``.exe``, changed after verification, a data file is missing or has another hash, an argument leaves the stage, the installer fails
         or times out, or the staged ``App`` holds a link that is not to a file of the same ``App``.
     ChecksumMismatch
-        If the cached file changed after it was verified.
+        If the file changed after it was verified.
     UnpackError
         If a ``require`` path is missing after the installer ran.
     gupkg.selfmgmt.elevation.UntrustedLocationError
         In an elevated run, if the cache or the work folder is not admin-only.
     gupkg.system.port.ProcessNotAllowed
         If a sandbox has no double for the installer (the package needs a real run).
+    """
+    # Refuse bad arguments before touching the disk.
+    arguments = expand_arguments(run, stage)
+    installer, folder = place_installer(engine, fetched, work, name, version, beside=beside, files=files)
+
+    # Give the child its own TEMP and make sure the stage exists.
+    temp = work / "temp"
+    temp.mkdir()
+    stage.mkdir(exist_ok=True)
+
+    # Announce the vendor code run, then start it with a minimal environment and a hard timeout.
+    command = [str(installer), *arguments]
+    emit(Step(f"runs vendor installer: {installer.name} {' '.join(arguments)}", "info"))
+    emit(Warning(
+        f"{name} {version} runs a vendor installer. Anything it changes outside {stage} is outside gupkg's control "
+        "and is not undone by uninstall."
+    ))
+    limit = engine.installer_timeout if timeout is None else timeout
+    # Run with a hard timeout; a timeout or a nonzero exit status is a failure of the whole install.
+    try:
+        with watched_changes(engine.system, stage, f"{name} {version}", cleanup):
+            result = engine.system.run(
+                command, cwd=folder, env=installer_environment(engine, temp), on_line=subprocess_lines(command), timeout=limit,
+            )
+            if result.returncode != 0:
+                raise InstallerError(f"The vendor installer of {name} {version} exited with status {result.returncode}")
+    except TimeoutError as error:
+        raise InstallerError(f"The vendor installer of {name} {version} did not finish within {limit:g} seconds") from error
+    except OSError as error:
+        # Windows refuses to start such a program without asking, and gupkg never elevates itself.
+        if getattr(error, "winerror", None) != _ELEVATION_REQUIRED:
+            raise
+        raise InstallerError(f"The vendor installer of {name} {version} starts only with administrator rights, which this run does not have") from error
+
+    # The result is judged after the installer ran: it must hold what the package requires and no link out of it.
+    if not stage.is_dir():
+        raise InstallerError(f"The vendor installer of {name} {version} did not create {stage}")
+    settle_links(stage)
+    if require:
+        require_paths(stage, tuple(require))
+    return arguments
+
+
+def place_installer(
+    engine: Engine, fetched: FetchedArtifact, work: Path, name: str, version: str, *, beside: Path | None = None,
+    files: Mapping[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """Return the verified installer where it may be used, with its data files checked, and the folder to use it from.
+
+    Parameters
+    ----------
+    engine : Engine
+        The engine whose scope says whether the run is elevated.
+    fetched : FetchedArtifact
+        The downloaded and verified installer.
+    work : Path
+        A scratch folder; the new folder ``installer`` in it gets the copies.
+    name, version : str
+        Package name and version, used in messages.
+    beside : Path, optional
+        The local installer that *fetched* is, or is a copy of. It is used where it is; an elevated run copies it and its files to *work*.
+    files : mapping of str to str, optional
+        The data files below the folder of *beside*, with the SHA-256 of each.
+
+    Returns
+    -------
+    tuple of Path
+        The installer, and the working folder for the process that uses it.
+
+    Raises
+    ------
+    InstallerError
+        If the file is not an ``.exe``, no pinned hash verified it, it changed since, or a data file is missing or has another hash.
+    ChecksumMismatch
+        If the file changed after it was verified.
+    gupkg.selfmgmt.elevation.UntrustedLocationError
+        In an elevated run, if the cache or the work folder is not admin-only.
     """
     # Vendor code runs only from bytes whose hash was checked against a pinned sha256 (or a matching registry fingerprint).
     # The skip rules of design 9.1 are for archives; no flag, setting or approval lets an installer run unverified.
@@ -179,54 +280,83 @@ def run_installer(
             f"({fetched.record.decision}). A vendor installer runs only from a download that matches a pinned sha256; "
             "pin one in the version's pkg.toml (`gupkg pkg pin`). --skip-checksum does not apply to installers."
         )
-    # Refuse bad arguments and non-.exe artifacts before touching the disk.
-    arguments = expand_arguments(run, stage)
     filename = fetched.download.filename or file_name_from_url(fetched.download.final_url) or fetched.download.path.name
     if not filename.lower().endswith(".exe"):
         raise InstallerError(f"{name} {version}: the artifact {filename!r} is not an .exe, which is all a vendor installer step runs")
 
-    # Only the verified bytes run, from admin-only places in an elevated run.
-    reverify(fetched)
+    # Only the verified bytes run, from admin-only places in an elevated run. What runs in place has its hash compared below.
+    in_place = beside is not None and engine.scope.mode is not Mode.SYSTEM
+    if not in_place:
+        reverify(fetched)
     folder = work / "installer"
     folder.mkdir()
     installer = folder / ntpath.basename(filename)
     require_trusted_tools(engine, installer, fetched.download.path)
 
-    # Copy the file to the work folder and hash it once more, so what runs is what was verified.
-    shutil.copyfile(fetched.download.path, installer)
+    # A local installer runs where it is, beside its data files. An elevated run copies all of them first: whoever can write to the
+    # drive could exchange a file after the check, which must not give anyone administrator rights. The copies go with the work folder.
+    if in_place:
+        installer = beside
+    elif is_inside(fetched.download.path, work):
+        os.replace(fetched.download.path, installer)
+    else:
+        shutil.copyfile(fetched.download.path, installer)
+    if beside is not None:
+        _verify_files(beside, files or {}, None if in_place else folder)
     if _sha256(installer) != (fetched.record.observed_sha256 or ""):
         raise InstallerError(f"{filename} changed between the verification and the start of the installer")
+    return installer, folder
 
-    # Give the child its own TEMP and make sure the stage exists.
-    temp = work / "temp"
-    temp.mkdir()
-    stage.mkdir(exist_ok=True)
 
-    # Announce the vendor code run, then start it with a minimal environment and a hard timeout.
-    command = [str(installer), *arguments]
-    emit(Step(f"runs vendor installer: {filename} {' '.join(arguments)}", "info"))
-    emit(Warning(
-        f"{name} {version} runs a vendor installer. Anything it changes outside {stage} is outside gupkg's control "
-        "and is not undone by uninstall."
-    ))
-    # Run with a hard timeout; a timeout or a nonzero exit status is a failure of the whole install.
-    try:
-        result = engine.system.run(
-            command, cwd=folder, env=safe_process_environment({"TEMP": str(temp), "TMP": str(temp)}, system=engine.system, mode=engine.scope.mode),
-            on_line=subprocess_lines(command), timeout=engine.installer_timeout,
-        )
-    except TimeoutError as error:
-        raise InstallerError(f"The vendor installer of {name} {version} did not finish within {engine.installer_timeout:g} seconds") from error
-    if result.returncode != 0:
-        raise InstallerError(f"The vendor installer of {name} {version} exited with status {result.returncode}")
+def installer_environment(engine: Engine, temp: Path) -> dict[str, str]:
+    """Return the minimal environment, and the variables without which Windows cannot tell an installer where the usual folders are.
 
-    # The result is judged after the installer ran: it must hold what the package requires and no link out of it.
-    if not stage.is_dir():
-        raise InstallerError(f"The vendor installer of {name} {version} did not create {stage}")
-    _settle_links(stage)
-    if require:
-        require_paths(stage, tuple(require))
-    return arguments
+    Parameters
+    ----------
+    engine : Engine
+        The engine whose system and scope set the environment.
+    temp : Path
+        The folder that ``TEMP`` names.
+
+    Returns
+    -------
+    dict of str to str
+        The variables of the child process.
+    """
+    folders = {name: value for name in _FOLDER_VARIABLES if (value := os.environ.get(name))}
+    if engine.scope.mode is Mode.SYSTEM:
+        # A standard user can influence the variables of the process, so they follow from the trusted Windows folder.
+        root = trusted_system_root(engine.system)
+        drive = root.drive if root is not None else ""
+        folders = {
+            "SystemDrive": drive, "ProgramData": f"{drive}\\ProgramData", "ALLUSERSPROFILE": f"{drive}\\ProgramData",
+            "PUBLIC": f"{drive}\\Users\\Public", "ProgramFiles": f"{drive}\\Program Files", "ProgramFiles(x86)": f"{drive}\\Program Files (x86)",
+        } if drive else {}
+    return safe_process_environment({**folders, "TEMP": str(temp), "TMP": str(temp)}, system=engine.system, mode=engine.scope.mode)
+
+
+def _verify_files(beside: Path, files: Mapping[str, str], copy_to: Path | None) -> None:
+    """Compare each data file of a local installer with its pinned hash; with *copy_to*, copy it there first and compare the copy."""
+    # Inno Setup names its data files after the installer. One that nobody listed is installed without a check.
+    listed, start = {name.casefold() for name in files}, f"{beside.stem}-".casefold()
+    extra = sorted(
+        item.name for item in beside.parent.glob("*.bin") if item.name.casefold().startswith(start) and item.name.casefold() not in listed
+    )
+    if extra:
+        emit(Warning(f"{', '.join(extra)} beside {beside.name} is not in [source.installer] files, so nothing checks it"))
+
+    # Say which file it is about: each may take minutes.
+    for name, expected in files.items():
+        path = beside.parent / name
+        if not path.is_file():
+            raise InstallerError(f"the data file {path} is missing; connect the drive, or correct [source.installer] files")
+        if copy_to is not None:
+            emit(Step(f"copying {name} for the time of the installation", "info"))
+            (copy_to / name).parent.mkdir(parents=True, exist_ok=True)
+            path = Path(shutil.copyfile(path, copy_to / name))
+        emit(Step(f"checking {name}", "info"))
+        if (observed := _sha256(path)) != expected:
+            raise InstallerError(f"the data file {path} has the SHA-256 {observed}, but pkg.toml says {expected}")
 
 
 def _sha256(path: Path) -> str:
@@ -238,11 +368,21 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _settle_links(stage: Path) -> None:
+def settle_links(stage: Path) -> None:
     """Replace each symbolic link to a file of the staged ``App`` by a copy of the file, and refuse every other link.
 
     A junction, a link to a folder, a dangling link and a link that leaves *stage* are refused: the installer could have
     pointed one anywhere.
+
+    Parameters
+    ----------
+    stage : Path
+        The folder that the installer filled.
+
+    Raises
+    ------
+    InstallerError
+        If there is a link that is not to a file below *stage*.
     """
     for folder, directories, files in os.walk(stage):
         for entry in (*directories, *files):

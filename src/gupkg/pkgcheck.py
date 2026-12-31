@@ -38,7 +38,8 @@ from .model.manifest import (
 )
 from .model.template import TemplateError, references
 from .model.trackspec import TrackSpecError, parse_spec, provider_captures
-from .model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, is_version_name
+from .model.version import MANIFEST_NAME, SRC_NAME, TRACKER_DIR_NAME, is_version_name
+from .payload import has_archive
 from .services.hints import scan_directory
 from .services.hooks import PKG_MODULE_API
 
@@ -138,6 +139,15 @@ def check_directory(path: Path, *, package: str | None = None, strict: bool = Fa
     errors.extend(_hook_api_errors(path, named))
     for hint in scan_directory(path):
         warnings.append(f"{hint.file} looks like the built-in service '{hint.service}'; replace it with: {hint.suggestion}")
+
+    # The file that App is built from may be in a source instead, so its absence is no error.
+    source = manifest.source
+    if source.payload is not None and source.payload[0] is None and not _has_content(path / "App"):
+        beside = source.installer.files if source.installer is not None else {}
+        file = path / SRC_NAME / source.payload[1]
+        absent = [str(item.relative_to(path)) for item in (file, *(file.parent / name for name in beside)) if not item.is_file()]
+        if absent:
+            warnings.append(f"{', '.join(absent)} is not here; the same version folder in the folder sources is asked for it")
 
     # A tracker's [source] may refer only to values its provider produces.
     if kind is ManifestKind.TRACKER:
@@ -442,7 +452,7 @@ def _has_content(folder: Path) -> bool:
 
 def _app_error(path: Path, manifest: Manifest) -> str | None:
     """Return the error for an ``App`` that is missing or empty and cannot be recovered."""
-    if _has_content(path / "App") or (path / ARCHIVE_NAME).is_file():
+    if _has_content(path / "App") or has_archive(path):
         return None
     source = manifest.source
     if source.populate == "download":

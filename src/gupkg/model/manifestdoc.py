@@ -54,8 +54,9 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
      "neither (shipped: App is already in the version directory).", (
         ("download_url", '"https://example.org/tool-1.0-win64.zip"',
          "The artifact of this version: downloaded, verified and unpacked into App. With shipped = true it only rebuilds a\n"
-         'missing App. In a tracker a template such as "${asset_url}". "store:Tool/Tool-1.0.7z" is an archive that\n'
-         "`gupkg pkg pack` made; it is searched for in the folders of the setting store.paths."),
+         'missing App. In a tracker a template such as "${asset_url}". "$Src/setup.exe" is a file in the folder src of\n'
+         "this version, here or in a folder source, and is not copied into the root; \"source:games/Tool/setup.exe\" is a file\n"
+         "in the folder source games. Both need a sha256."),
         ("script", '"pkg.local/populate.py"',
          "A script that fills App instead: a Python hook, or a .ps1, .cmd, .bat or .exe that gets the context as JSON.\n"
          "Not together with download_url."),
@@ -86,9 +87,13 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
         ("optional", "true", "true: a digest that cannot be found is not an error (a malformed one always is)."),
     )),
     ("source.installer", False,
-     "Run the vendor's installer (the downloaded .exe) into a staging folder instead of unpacking. It needs a sha256, is\n"
-     "never skippable, and [hooks] allow_vendor_installers = false in the settings forbids it.", (
+     "Make App from the vendor's installer (an .exe): unpack it (extract) or run it (run). It needs a sha256, is never\n"
+     "skippable, and [hooks] allow_vendor_installers = false in the settings forbids to run one. _docs/installers.md is the guide.", (
+        ("extract", "true", "Unpack an Inno Setup installer (also those of GOG) without running it. Not together with run or cleanup."),
         ("run", '["/VERYSILENT", "/DIR=$Stage"]', "The installer's arguments; $Stage is the folder it must install into."),
+        ("files", '{ "setup-1.bin" = "<64 hex digits>" }', "The data files beside a local installer ($Src/, source: or file://), with their SHA-256."),
+        ("timeout_minutes", "240", "The longest time the installer may take (default 30)."),
+        ("cleanup", '"pkg.local/cleanup.ps1"', "A script that undoes what the installer changed outside App; it gets the list of changes."),
     )),
     ("source.git", False, 'For kind = "git", where download_url is the repository.', (
         ("ref", '"refs/heads/main"', "The branch or tag, as a full refs/... name."),

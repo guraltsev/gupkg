@@ -44,8 +44,10 @@ RESERVED_NAMES = frozenset({CURRENT_DIR_NAME, TRACKER_DIR_NAME, DATA_DIR_NAME})
 # The manifest file that makes a directory a version or tracker directory.
 MANIFEST_NAME = "pkg.toml"
 
-# The packed form of a version's ``App``, beside its ``pkg.toml``.
+# The packed form of a version's ``App``, in the folder ``src`` (up to gupkg 1.1.28 beside ``pkg.toml``).
 ARCHIVE_NAME = "App.7z"
+# The folder of a version with the files that its ``App`` can be made from. An installation never copies it.
+SRC_NAME = "src"
 # In a source: the proof that the archive beside it was packed correctly, with its checksum.
 CERTIFICATE_NAME = "App.certificate"
 # What marks a version that somebody changed on purpose, as in ``2.0.local.1``: a source offers it only to who names it.

@@ -193,10 +193,16 @@ the same program with the same arguments make one shortcut (the first found); th
 be writable by your account, because
 gupkg keeps its state in `<root>\.gupkg`.
 
+## Install a program from its installer, also from an external drive
+
+Write a `pkg.toml` with `[source.installer]` and the hashes of the installer's files. `extract = true` unpacks an Inno Setup or GOG installer without
+running it; others are run with their silent arguments, and a script cleans up after them.
+[installers.md](installers.md) has the recipe, step by step.
+
 ## Keep old versions, but small
 
 ```bat
-gupkg pkg pack gimp                    :: every old version: App becomes App.7z
+gupkg pkg pack gimp                    :: every old version: App becomes src\App.7z
 gupkg pkg pack gimp@3.0                :: only this one
 gupkg pkg pack --all                   :: the old versions of every package
 gupkg pkg pack gimp --test             :: pack nothing: try every level on a sample and suggest one
@@ -236,7 +242,7 @@ Many games are compressed already: when `--test` suggests `store` or `fast`, a s
 Compressing with the 2048 MB dictionary of `max` needs about 21 GB of memory (a smaller one is used on a machine with less), and unpacking
 needs up to the size of the dictionary. Installing unpacks straight from the drive; the archive is not copied to the local disk first.
 
-- To save space in the root and keep the old versions there, leave out `-o`: `gupkg pkg pack Teardown` turns each old `App` into `App.7z`.
+- To save space in the root and keep the old versions there, leave out `-o`: `gupkg pkg pack Teardown` turns each old `App` into `src\App.7z`.
 - To release a new version of a game to your other machines, adopt it as a new version folder, pack it to the source, and run `gupkg update` there.
 - Saves and settings that `persist` moved to `data` are not in the archive. Copy `<package>\data` yourself.
 - A modded copy: `gupkg pkg accept Teardown`, then `gupkg pkg pack Teardown@2.0 -o games --as 2.0.local.1`. It is installed only by that full number.

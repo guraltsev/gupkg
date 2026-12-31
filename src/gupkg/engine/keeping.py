@@ -26,6 +26,7 @@ from ..model.state import PackageView, VersionState, path_matcher
 from ..model.scope import Scope
 from ..model.version import ARCHIVE_NAME, command_name, is_version_name
 from ..report.console import format_bytes
+from ..payload import archive_of
 from ..report.events import Step, Warning, emit
 from ..services.http import file_digest
 from ..services.safepath import UnsafePath, check_member_name, is_reparse_point
@@ -82,7 +83,7 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, scope:
             # An archive that is there already is judged first; a damaged one goes, and a new one is made.
             settled = settle_copies(engine, view.path, view.name, state, view.local.kept, needs_app=False) if state.packed else None
             made = settled is None or settled.removed == ARCHIVE_NAME
-            size = pack_app(engine, view.path, view.name, state, view.local.kept, level=level) if made else (state.path / ARCHIVE_NAME).stat().st_size
+            size = pack_app(engine, view.path, view.name, state, view.local.kept, level=level) if made else archive_of(state.path).stat().st_size
         except (PackError, OSError) as error:
             failed.append(str(error))
             emit(Warning(failed[-1]))

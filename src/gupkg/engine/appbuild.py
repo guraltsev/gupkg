@@ -32,11 +32,13 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from ..catalog.local import DATA_DIR_NAME, is_reparse_point
-from ..catalog.stores import stored_archives
+from ..catalog.stores import payload_files, payload_places, stored_archives
 from ..model.checksum import (
     SKIPPED_SETTING,
     USER_APPROVED,
@@ -58,15 +60,15 @@ from ..model.checksum import (
 from ..model.manifest import INSTALLER_LABEL, Manifest
 from ..model.scope import Scope
 from ..model.state import PackageView
-from ..model.version import ARCHIVE_NAME, CERTIFICATE_NAME, MANIFEST_NAME
+from ..model.version import ARCHIVE_NAME, CERTIFICATE_NAME, MANIFEST_NAME, SRC_NAME
 from ..system.port import Mode
 from ..report.events import Prompt, Step, Warning, emit, phase
-from ..services.artifact import ArchiveNotFound, fetch_artifact, fetch_store_archive, reverify
-from ..services.hooks import HookContext, HookPaths
+from ..services.artifact import ArchiveNotFound, FetchedArtifact, fetch_artifact, fetch_store_archive, reverify
+from ..services.hooks import HookContext, HookPaths, call_cleanup
 from ..services.http import HttpClient
 from ..services.populate import populate_app, populate_git, prepare_app, run_custom_populate
 from ..services.safepath import remove_tree
-from ..services.unpack import LOCAL_ARCHIVE_LIMITS
+from ..services.unpack import LOCAL_ARCHIVE_LIMITS, Limits
 from ..services.unpack.gitsource import CommitMismatch
 from ..redact import redact_url
 from .context import Engine, require_trusted_tools, require_work_folder
@@ -75,7 +77,11 @@ from .filelog import (
     LOG_NAME, FileLogError, FileRecord, compare_published, is_disposable, read_published, scan_app, settled_log, write_log,
 )
 from .installer import InstallerError, run_installer
+from .installerextract import extract_installer
 from .portable import create_markers, scratch_name
+
+# Seconds that a cleanup script other than a Python one may run after a vendor installer.
+_CLEANUP_SECONDS = 600.0
 
 
 class AppBuildError(RuntimeError):
@@ -194,8 +200,8 @@ def populate_version(
         require_unused(target)
         old_log = {} if is_disposable(version) else settled_log(package_path, version, no_program)[0]
 
-    # What the registry and the tracker vouch for is the vendor's file, not the archive that was packed here from its App.
-    if source.store_archive is not None:
+    # What the registry and the tracker vouch for is the vendor's file, not a file that the user has on a drive.
+    if source.store_archive is not None or source.payload is not None:
         known = ()
 
     # A download is checked against every hash that names this version; they must agree before a byte is fetched. Who vouches
@@ -237,9 +243,11 @@ def populate_version(
         checksum: ChecksumRecord | None = None
 
         # The three ways of filling App: the built-in download script, a git checkout, a custom script.
-        if source.store_archive is not None:
-            checksum = _unpack_stored(engine, context, client, manifest, paths, name, version)
+        if source.store_archive is not None or source.payload is not None:
+            checksum, ran = _build_from_drive(engine, context, client, manifest, paths, name, version, allow_installer)
             sections["source"]["url"] = source.download_url
+            if ran is not None:
+                sections["source"]["installer"] = ran
         elif kind == "download":
             # Download, verify and unpack (or run the vendor installer); the receipt keeps the credential-free URL.
             try:
@@ -329,7 +337,7 @@ def _download_and_unpack(
     # An installer is vendor code: it needs a pinned sha256, and the refusal comes before any byte is requested.
     if source.installer is not None and not source.sha256:
         raise InstallerError(
-            f"{name} {version} {INSTALLER_LABEL} and pins no sha256; a vendor installer runs only from a download that "
+            f"{name} {version} {INSTALLER_LABEL if source.runs_installer else 'unpacks a vendor installer'} and pins no sha256; a vendor installer is used only from a download that "
             "matches a pinned sha256 (pin one with `gupkg pkg pin`; --skip-checksum does not apply to it)"
         )
 
@@ -370,67 +378,120 @@ def _download_and_unpack(
             HookPaths(paths.package_root, paths.version_root, paths.app, fetched.download.path, paths.work, paths.cache),
         )
 
-        # An ordinary archive or file is unpacked straight into the staged App.
-        if source.installer is None:
-            populate_app(
-                engine.system, manifest, fetched.download.path, paths.app, context=hook,
-                filename=fetched.download.filename, seven_zip=engine.seven_zip_path(), limits=engine.limits,
-            )
-            return fetched.record, None
+        # Data files are read beside the local installer that download_url names.
+        local = source.installer is not None and source.installer.files
+        beside = Path(url2pathname(urlsplit(source.download_url).path)) if local else None
+        return fetched.record, _unpack_or_run(engine, manifest, hook, fetched, allow_installer, engine.limits, beside)
 
-        # A vendor installer runs only when the settings allow it; it then fills the staged App itself.
-        if not allow_installer:
-            raise InstallerError(f"{name} {version} {INSTALLER_LABEL}, and hooks.allow_vendor_installers is false")
-        ran = run_installer(engine, fetched, source.installer.run, paths.app, paths.work, source.require, name, version)
+
+def _unpack_or_run(
+    engine: Engine, manifest: Manifest, hook: HookContext, fetched: FetchedArtifact, allow_installer: bool, limits: Limits, beside: Path | None,
+) -> list[str] | None:
+    """Unpack a verified file into the staged ``App``, or run it when it is a vendor installer, and return the arguments that it ran with.
+
+    *beside* is the installer on the user's drive, when *fetched* is that file or a copy of it.
+    """
+    source, paths, name, version = manifest.source, hook.paths, hook.package, hook.version
+
+    # An ordinary archive or file is unpacked straight into the staged App.
+    if source.installer is None:
+        populate_app(
+            engine.system, manifest, fetched.download.path, paths.app, context=hook,
+            filename=fetched.download.filename, seven_zip=engine.seven_zip_path(), limits=limits,
+        )
+        return None
+
+    # Unpacking an installer runs nothing of the vendor, so no setting forbids it.
+    spec = source.installer
+    timeout = spec.timeout_minutes * 60 if spec.timeout_minutes is not None else None
+    if spec.extract:
+        extract_installer(engine, fetched, paths.app, paths.work, source.require, name, version, beside=beside, files=spec.files, timeout=timeout)
         prepare_app(manifest, paths.app, hook)
-    return fetched.record, ran
+        return None
+
+    # A vendor installer runs only when the settings allow it; it then fills the staged App itself.
+    if not allow_installer:
+        raise InstallerError(f"{name} {version} {INSTALLER_LABEL}, and hooks.allow_vendor_installers is false")
+    cleanup = None
+    if spec.cleanup is not None:
+        def cleanup(report: Mapping[str, Any]) -> None:
+            """Run the package's cleanup script with the changes that were noticed."""
+            run_custom_populate(dataclass_replace(hook, options=report), spec.cleanup, _CLEANUP_SECONDS, call_cleanup)
+    ran = run_installer(
+        engine, fetched, spec.run, paths.app, paths.work, source.require, name, version, cleanup=cleanup, beside=beside, files=spec.files,
+        timeout=timeout,
+    )
+    prepare_app(manifest, paths.app, hook)
+    return ran
 
 
-def _unpack_stored(
-    engine: Engine, context: Scope, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str,
-) -> ChecksumRecord:
-    """Find the archive of a packed version in the stores, verify it and unpack it into the staged ``App``."""
-    source = manifest.source
-    copy = None
+def _build_from_drive(
+    engine: Engine, context: Scope, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str, allow_installer: bool,
+) -> tuple[ChecksumRecord, list[str] | None]:
+    """Find the file that a ``$Src/``, ``source:`` or ``store:`` address names, verify it, and unpack it or run it from where it is.
+
+    An elevated run works on a copy in the work folder of the package, which is deleted afterwards. The version folder never gets one, so
+    a temporary copy cannot be mistaken for the ``src`` of the user.
+    """
+    source, copy = manifest.source, None
     if context.mode is Mode.SYSTEM:
-        paths.cache.mkdir(parents=True, exist_ok=True)
-        copy = paths.cache / f"{scratch_name('store')}.7z"
-    try:
-        with phase("Fetch"):
-            try:
-                fetched = fetch_store_archive(
-                    source.download_url, stored_archives(context, source.store_archive, version),
-                    expected_sha256=source.sha256, sha256_from=source.sha256_from, copy_to=copy,
-                )
-            except ArchiveNotFound as error:
-                # Say what may be wrong with the stores, and the one setting that names them.
-                looked = f" Looked for {source.store_archive} in {', '.join(map(str, context.stores)) or 'no source'}."
-                offline = f"{looked} Not connected: {', '.join(map(str, context.offline_stores))}." if context.offline_stores else looked
-                raise ArchiveNotFound(
-                    f"{name} {version} cannot be unpacked: {error}.{offline} Connect the drive, or correct the list of sources "
-                    f"(`gupkg source list`), and run the command again."
-                ) from error
-        with phase("Verify"):
-            emit(Step(f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})", "ok"))
+        folder = paths.work / "from-drive"
+        folder.mkdir()
+        copy = folder / PurePosixPath(source.payload[1] if source.payload is not None else source.store_archive).name
+    with phase("Fetch"):
+        found = (
+            [(file, None) for file in payload_files(context, source, name, version, paths.version_root)] if source.payload is not None
+            else stored_archives(context, source.store_archive, version)
+        )
+        try:
+            fetched = fetch_store_archive(
+                source.download_url, found, expected_sha256=source.sha256, sha256_from=source.sha256_from, copy_to=copy,
+            )
+        except ArchiveNotFound as error:
+            raise ArchiveNotFound(f"{name} {version} cannot be unpacked: {_why_not_found(context, manifest, paths, name, version, error)}") from error
+    with phase("Verify"):
+        emit(Step(f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})", "ok"))
 
-        # In a normal run the archive was hashed a moment ago, and reading tens of gigabytes again would protect nothing: whoever
-        # can change it can change this package too. An elevated run hashes its admin-only copy again, like any download.
-        with phase("Unpack"):
-            if copy is not None:
-                reverify(fetched)
-            hook = HookContext(
-                name, version, engine.system, engine.scope, client,
-                HookPaths(paths.package_root, paths.version_root, paths.app, fetched.download.path, paths.work, paths.cache),
-            )
-            populate_app(
-                engine.system, manifest, fetched.download.path, paths.app, context=hook, filename=fetched.download.filename,
-                seven_zip=engine.seven_zip_path(), limits=LOCAL_ARCHIVE_LIMITS,
-            )
-        return fetched.record
-    finally:
-        # The copy is as large as the archive, which is still in its store: never leave it behind, whatever happened.
+    # In a normal run the file was hashed a moment ago, and reading tens of gigabytes again would protect nothing: whoever can change
+    # it can change this package too. An elevated run hashes its admin-only copy again, like any download.
+    with phase("Unpack"):
         if copy is not None:
-            copy.unlink(missing_ok=True)
+            reverify(fetched)
+        hook = HookContext(
+            name, version, engine.system, engine.scope, client,
+            HookPaths(paths.package_root, paths.version_root, paths.app, fetched.download.path, paths.work, paths.cache),
+        )
+        return fetched.record, _unpack_or_run(engine, manifest, hook, fetched, allow_installer, LOCAL_ARCHIVE_LIMITS, fetched.origin)
+
+
+def _why_not_found(context: Scope, manifest: Manifest, paths: HookPaths, name: str, version: str, error: ArchiveNotFound) -> str:
+    """Say where a file on a drive was looked for, and what the user can do."""
+    source = manifest.source
+    repair = "Connect the drive, or correct the list of sources (`gupkg source list`), and run the command again."
+    place, path = source.payload or (None, source.store_archive)
+
+    # A named source is the only place to look, so the message is about that one.
+    if place is not None:
+        folder = next((store for store, known in context.store_names if known.casefold() == place.casefold()), None)
+        if folder is None:
+            return f"there is no folder source '{place}'. Add it with `gupkg source add {place} FOLDER`, and run the command again."
+        if not folder.is_dir():
+            return f"the source {place} ({folder}) is not connected. {repair}"
+
+    # An installer may be there without all its data files. The files that are there and could not be read are in the error.
+    if source.payload is not None:
+        beside = source.installer.files if source.installer is not None else {}
+        found = payload_places(context, source, name, version, paths.version_root)
+        lacks = [f"{file} is there, but beside it is no {item}" for file in found if file.is_file() for item in beside
+                 if not (file.parent / item).is_file()]
+        reason = "; ".join(lacks) or (str(error) if any(file.is_file() for file in found) else f"there is no {', no '.join(map(str, found))}")
+        away = f" Not connected: {', '.join(map(str, context.offline_stores))}." if context.offline_stores and place is None else ""
+        return f"{reason}.{away} Connect the drive or copy the file there, and run the command again."
+
+    # Any source can have the archive, so all of them are named.
+    where = f"Looked for {path} in {', '.join(map(str, context.stores)) or 'no source'}."
+    away = f" Not connected: {', '.join(map(str, context.offline_stores))}." if context.offline_stores else ""
+    return f"{error}. {where}{away} {repair}"
 
 
 def _checkout(
@@ -688,14 +749,14 @@ def _vouched_by(sha256_from: str | None) -> str:
 
 
 def _inputs(version_dir: Path) -> list[str]:
-    """Return the inputs of a populate script: everything in the version directory except ``App`` and ``.gupkg``.
+    """Return the inputs of a populate script: everything in the version directory except ``App``, ``src`` and ``.gupkg``.
 
     The names are the top-level entries, plus every file below ``pkg.local``, so ``cleanup`` can tell that an
     input was removed and keep an ``App`` that could no longer be rebuilt.
     """
     names: list[str] = []
     for entry in sorted(os.scandir(version_dir), key=lambda item: item.name):
-        if entry.name.casefold() in ("app", "app.info", ".gupkg", LOG_NAME.casefold(), ARCHIVE_NAME.casefold(), CERTIFICATE_NAME.casefold()):
+        if entry.name.casefold() in ("app", "app.info", ".gupkg", LOG_NAME.casefold(), ARCHIVE_NAME.casefold(), CERTIFICATE_NAME.casefold(), SRC_NAME):
             continue
         names.append(entry.name)
         if entry.name == "pkg.local" and entry.is_dir(follow_symlinks=False):

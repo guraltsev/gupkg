@@ -833,6 +833,7 @@ The hash it observes goes into the receipt only (section 9).
 | `$VersionRoot` | The version directory. |
 | `$PackageRoot` | The package root. |
 | `$Bin` | The mode's shim directory. |
+| `$Src` | The folder `src` of the version, here or in a folder source; only at the start of `download_url` (issue 043). |
 | `${version}` | The version, with filters: `${version\|replace:.:-}`, `${version\|major}`. |
 | `${name}` | A named capture from `[track]`. |
 | `${ENV}` | A braced environment reference, as today. |
@@ -1031,6 +1032,10 @@ The step runs only a downloaded `.exe` that matches a pinned sha256 (section 9.1
 `App` (`$Stage`), with a scrubbed environment, a timeout and arguments that may name only the stage; `require` is judged
 after it ran. Section 13.4 has the rules and
 the risk (vendor code runs with the rights of the gupkg that started it).
+
+Added later (issue 042): `extract = true`, which unpacks an Inno Setup installer with the bundled `innoextract` instead of running it, so the label and
+the setting do not apply; `files`, `timeout_minutes` and `cleanup`; and a look at the usual places outside `App` before and after the installer
+([installers.md](installers.md)).
 
 ### 8.5 Checksum discovery (`[source.checksum]`)
 
@@ -1445,7 +1450,7 @@ gupkg shell                                               # print the PATH line 
 gupkg registry sync|status|list|add|remove
 gupkg pkg new <name>[@<version>] [--track github:owner/repo] [--dir D]   # authoring: a starter tracker and/or pinned version
 gupkg pkg check <path> [--install]                        # validate a package definition; --install runs a sandboxed install (section 16)
-gupkg pkg pack <target>... | --all                         # old versions: App -> App.7z beside pkg.toml (issue 041)
+gupkg pkg pack <target>... | --all                         # old versions: App -> src\App.7z (issues 041, 043)
 gupkg pkg pack [<version-dir>] -o STORE                   # App -> a 7z archive in STORE that the version installs from (issue 040)
 gupkg pkg pack <target>... -o SOURCE [--as VERSION] [--check]  # copy versions to a folder source (issue 041); --check reads one that is there
                  [--level store|fast|normal|high|max]     # time against size, for each form of pack; default normal
@@ -1983,8 +1988,8 @@ not false (read from admin-only layers in an elevated run), the plan, the output
 (`[source] installer`) and `--plan --json` (`populate.label`) say `runs vendor installer`, and
 `list --details` shows the same label from the version's manifest (`INSTALLER_LABEL`). The installer is
 copied to the work folder under its published name, hashed once more and judged admin-only in an elevated
-run; it gets a minimal environment (machine-level variables and a `TEMP` inside the work folder), no
-standard input and `engine.installer_timeout` (30 minutes); in an elevated run its `PATH` holds only the admin-only
+run; it gets a minimal environment (machine-level variables, those that name the usual folders, and a `TEMP` inside the work folder), no
+standard input and `timeout_minutes`, else `engine.installer_timeout` (30 minutes); in an elevated run its `PATH` holds only the admin-only
 folders of the process `PATH`. `$Stage` expands to the staged `App`; after the expansion every value of an
 option (`/DIR=...`, `-dir:...`, `-o...`) or bare argument must be the stage, a path below it, or a plain word: a value
 that starts with a backslash, `/`, `~` or `%`, holds a `:` that is not in the stage path, a `..`, a separator

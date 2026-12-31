@@ -165,7 +165,8 @@ A root (the run's root; each mode has its own) holds package folders. A package 
     1.2.3\                             # a pinned version directory
       pkg.toml
       App\                             # the payload: the files that run (empty or absent until populated)
-      App.7z                           # instead of App: the files of an old version, packed (`gupkg pkg pack`)
+      src\                             # optional: what App can be made from; an installation never copies it
+        App.7z                         # instead of App: the files of an old version, packed (`gupkg pkg pack`)
       App.files                        # the size, time and SHA-256 of every file of App, written by gupkg
       pkg.local\                       # optional trusted hook modules and populate scripts
       install.cmd, manage.cmd         # package launchers (double-click installs / opens this version)
@@ -439,7 +440,7 @@ difference is reported by `verify` as a fault, with three ways out:
 `verify` reads only files whose size or time changed; `verify --files` reads all. Programs that update themselves in `App` are not
 compared: a version whose name ends in `-autoupdate`, `msys2` and `latex-toolkit`.
 
-`gupkg pkg pack NAME[@VERSION]... | --all` packs the old versions of a package where they are: `App` becomes `App.7z`, and `pkg.toml`
+`gupkg pkg pack NAME[@VERSION]... | --all` packs the old versions of a package where they are: `App` becomes `src\App.7z`, and `pkg.toml`
 stays as it is. `gupkg switch NAME VERSION` unpacks it, without the vendor, and deletes the archive afterwards. The active version,
 a newer one that waits to be activated and gupkg itself are not packed, and an `App` with changed files is refused. `App` is deleted only
 after the archive was read back and compared with `App.files`. The archives are on the same disk as the program: copy the version folders
@@ -493,8 +494,8 @@ from = "https://github.com/guraltsev/gupkg-registry.git"
 ```
 
 - A **repository** has recipes: how to find and install the vendor's newest version. This is what `registry` means in this document and in the older commands.
-- A **folder** has packed versions, laid out like a root: `<name>\<version>\` with `pkg.toml`, `App.7z`, `App.files` and `App.certificate`. It may be on an external drive or a
-  share, but not inside a gupkg root.
+- A **folder** has packed versions, laid out like a root: `<name>\<version>\` with `pkg.toml`, `App.files` and the folder `src`, which has `App.7z` and its
+  certificate, or the installer that `download_url` names. It may be on an external drive or a share, but not inside a gupkg root.
 
 `gupkg source add|set|move|rename|remove|list|sync|status` edits and shows the list. The first edit turns an older settings file (`schema = 5`, with
 `[[registry]]` and `store.paths`) into this form and keeps the old file as `settings.schema5.toml`; a gupkg before this version needs that one.
@@ -522,6 +523,22 @@ something that does not concern the files (a shortcut, `PATH`, a shim, a variabl
 
 gupkg itself is never taken from a folder. A source knows a package by its last folder name, so of two packages of one name in different grouping folders
 neither is copied.
+
+**Files on a drive.** Three addresses name a file that gupkg reads from where it is:
+
+| `download_url` | The file |
+| --- | --- |
+| `"$Src/setup.exe"` | `src\setup.exe` of the version folder. When the root does not have it, the same version folder in each folder source is asked. |
+| `"source:games/Old World/setup.exe"` | a file in the folder source `games`, in any layout of yours |
+| `"file:///E:/Installers/setup.exe"` | a fixed path. An archive or installer without data files is copied to the download cache first. |
+
+The first two need a `sha256`, are written with `/`, and everything after `$Src/` or the name of the source is the path as it is on the disk. **`src` is never copied into a
+root or to another source**: the installed version has `App` and `pkg.toml`, and needs the drive only to be rebuilt. An administrator run copies the files into
+`.gupkg\work` of the package, because a standard user can change the drive, and deletes the copies afterwards. The originals are never changed or deleted.
+`cleanup` keeps an old `App` that was made from such a file, unless a source has it packed. `uninstall --purge` deletes a `src` that you put into the root yourself, and names it before.
+
+gupkg 1.1.28 and older look for `App.7z` beside `pkg.toml` and do not see one in `src`. Do not use such a version on a root or source with new packs: its
+`uninstall --purge` deletes them without naming them. An archive in the old place still works and stays where it is.
 
 **Stores of gupkg 1.1.21** still work: folders in the setting `store.paths`, and `gupkg pkg pack VERSION-DIR -o STORE`, which writes
 `STORE\<name>\<name>-<version>.7z` and gives the version the address `store:<name>/...`.
@@ -672,7 +689,7 @@ recover it.`
 | `headers` | Request headers for the download (a table; `Host`, `Content-Length` and similar are refused). |
 | `[[source.nested]]` | Unpack an inner archive: `path`, `dest`, `replace`. |
 | `[[source.extract]]` | Glob-mapped partial extraction: `src`, `dest`. |
-| `[source.installer]` | Run a vendor installer into the stage (`run = ["/VERYSILENT", "/DIR=$Stage"]`). Needs a pinned `sha256`, is never skippable, and is labelled "runs vendor installer"; `[hooks] allow_vendor_installers = false` forbids it. |
+| `[source.installer]` | Make `App` from a vendor installer. `extract = true` unpacks an Inno Setup installer (also those of GOG) without running it. `run = ["/VERYSILENT", "/DIR=$Stage"]` runs it into the stage. Needs a pinned `sha256`, is never skippable, and is labelled "runs vendor installer"; `[hooks] allow_vendor_installers = false` forbids to run one. `files` pins the data files beside a local installer, `timeout_minutes` allows more than 30 minutes, and `cleanup` names a script that undoes what the installer changed outside `App`; gupkg notices and reports the usual changes. Guide: [_docs/installers.md](_docs/installers.md). |
 | `[source.git]` | For `kind = "git"`: `ref` and the pinned `commit`, which is the integrity anchor. |
 | `[source.checksum]` | Trackers only: how to find the hash of a discovered version (`sidecar`, `sums_file` + `entry`, `json` + `path`, `page_match`, `optional`). A pinned version carries none. |
 
@@ -748,6 +765,7 @@ module = "pkg.local/fix.py"                                 # escape hatch (hook
 | `$PackageRoot` | The package folder. |
 | `$Bin` | The mode's shim folder. |
 | `$Stage` | The staging folder (`[source.installer]` only). |
+| `$Src` | The folder `src` of the version, here or in a folder source. Only at the start of `download_url`. |
 | `${version}` | The version, with filters: `${version\|replace:.:-}`, `${version\|major}`. |
 | `${name}` | A named capture from `[track]`. |
 | `${ENV}` | A braced environment variable; it must resolve. |
@@ -856,7 +874,7 @@ fingerprint matches (then "verified against registry"); a mismatch against the r
 ## Hooks
 
 `pkg.local\` holds trusted package-local Python modules (`PKG_MODULE_API = 2`): `track(ctx)` in a tracker, and `populate`,
-`unpack` and `prepare` entry points elsewhere. A hook receives a typed context (`package`, `version`, `paths`, `http`,
+`unpack`, `prepare` and `cleanup` (after a vendor installer) entry points elsewhere. A hook receives a typed context (`package`, `version`, `paths`, `http`,
 `options`, `captures`, `reporter`) and may import only the standard library, what the gupkg bundle ships, `gupkg.hooklib`
 and its own `pkg.local` folder; gupkg installs nothing for a hook. Version-directory scripts may use the network, because
 Python cannot sandbox trusted code; an elevated run refuses a version directory or `pkg.local` that is not admin-only

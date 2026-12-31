@@ -775,7 +775,7 @@ def _populate_plan(
         If a vendor installer must run but the setting forbids it or no sha256 is pinned.
     """
     # A vendor installer is code from the vendor: it needs the setting and a pinned checksum.
-    installer = source.installer.run if source.installer is not None and kind == "download" else None
+    installer = source.installer.run if source.runs_installer and kind == "download" else None
     if installer is not None and needed and not allow_installer:
         raise PlanError(
             f"This version {INSTALLER_LABEL} ([source.installer]), and the setting hooks.allow_vendor_installers is false; "
@@ -887,13 +887,15 @@ def _install_phases(
     steps: dict[str, list[PlanStep]] = {name: [] for name in INSTALL_PHASES}
     steps["Resolve"] = resolve
     if fetching:
-        steps["Fetch"].append(PlanStep(f"download {populate.url}"))
+        steps["Fetch"].append(PlanStep(f"{'find' if chosen.manifest.source.on_drive else 'download'} {populate.url}"))
     if verifying:
         steps["Verify"].append(PlanStep(f"checksum: {populate.checksum.sha256 if populate.checksum else 'n/a'}"))
     # Building the App covers unpacking or running the populate source, then preparing it.
     if building:
-        verb = {"script": f"run the populate script {populate.script}", "download": "unpack the download",
+        verb = {"script": f"run the populate script {populate.script}", "download": "unpack the file" if chosen.manifest.source.on_drive else "unpack the download",
                 "git": "check out the repository", "shipped": "recover the App", "packed": f"unpack {ARCHIVE_NAME}"}[populate.kind]
+        if populate.kind == "download" and chosen.manifest.source.installer is not None:
+            verb = "unpack the installer without running it"
         if populate.installer is not None:
             verb = f"{INSTALLER_LABEL}: {' '.join(populate.installer)}"
         steps["Unpack"].append(PlanStep(verb))
@@ -1001,7 +1003,8 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
     Drops the ``App`` of recoverable versions that are not ``current`` beyond the newest ``keep`` older ones (when
     nothing is installed, beyond the newest ``keep`` versions); keeps every
     shipped ``App``, every ``App`` of a version newer than ``current`` (an update that ``update --download-only`` prepared), and the
-    ``App`` of a script-populated version whose inputs are gone (it could not be rebuilt). Also drops receipts of versions that no longer
+    ``App`` of a script-populated version whose inputs are gone (it could not be rebuilt), and every ``App`` whose file came from a
+    drive, unless a source has the version packed. Also drops receipts of versions that no longer
     exist and everything in ``.gupkg\\work``. ``--bundled`` drops bundled gupkg copies of version directories.
 
     Parameters
@@ -1055,6 +1058,9 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
             kept.append((state.name, "cannot be rebuilt"))
         elif source.populate == "script" and not facts.inputs_present.get(state.name, False):
             kept.append((state.name, "the populate script's inputs are gone"))
+        # A drive can be gone for good, and no vendor has the file then.
+        elif source.on_drive:
+            kept.append((state.name, f"its files came from a drive, not from a vendor; `gupkg pkg pack {command_name(view.name)}` makes it small"))
         # The vendor may replace a file without saying so. Without a hash nobody would notice that other files came back.
         elif source.populate == "download" and not (source.sha256 or (source.git is not None and source.git.commit)):
             kept.append((state.name, f"no checksum says that the vendor still has the same file; `gupkg pkg pack {command_name(view.name)}` makes it small"))

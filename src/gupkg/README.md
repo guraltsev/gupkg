@@ -49,6 +49,7 @@ is `model` <- `catalog`, `services` <- `engine` <- `cli`, and nothing below
   verifies shortcuts, shims, environment values and `PATH` entries, `health.py`
   is what `verify` reports, `filelog.py` keeps `App.files` and compares `App` with it, `packed.py` packs and unpacks
   `App.7z` and is the only code that deletes the files of a version that stays (`discard.py` does it safely),
+  `installer.py` runs a vendor installer and `installerchanges.py` notices what it changed outside `App`,
   `keeping.py` is `pkg pack`, `pkg accept` and `pkg persist`, `lookup.py` is the look of `update` (run the recipe,
   write and prepare the vendor's newer version; `--check-only` and
   `--download-only` stop here) and `lifecycle.py` has the entry points (`install`,

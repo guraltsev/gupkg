@@ -1,9 +1,10 @@
-"""Resolve and run the archive extractor shipped with the runtime.
+"""Resolve the archive extractors shipped with the runtime.
 
 Package-local hooks use :func:`find_7z` when they need to unpack an archive
 format supported by 7-Zip. The packaged executable is preferred so extraction
 does not depend on a host installation, while the familiar system commands
 remain available for source checkouts or installations without package data.
+:func:`find_innoextract` returns the bundled unpacker of Inno Setup installers.
 """
 
 from __future__ import annotations
@@ -43,3 +44,14 @@ def find_7z() -> Path:
         "No 7-Zip extractor is available; install bundled 7z or add 7z, 7za, "
         "or 7zr to PATH"
     )
+
+
+def find_innoextract() -> Path:
+    """Return the bundled unpacker of Inno Setup installers.
+
+    Returns
+    -------
+    pathlib.Path
+        The path of ``innoextract.exe``.
+    """
+    return Path(__file__).resolve().parent / "innoextract" / "innoextract.exe"

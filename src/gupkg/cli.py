@@ -68,6 +68,7 @@ from .report.session import RunSession
 from .selfmgmt.location import RunningGupkg, locate_running_gupkg
 from .selfmgmt.status import self_status
 from .scope import build_scope, build_scope_and_layers, default_folders
+from .services.safepath import is_connected
 from .services.unpack.sevenzip import DEFAULT_PACK_LEVEL, PACK_LEVELS
 from .settingsload import LayerReport, settings_file
 from .system.fake import FakeSystem
@@ -1040,7 +1041,7 @@ def _new_source(run: _Run, name: str, place: str) -> RegistryEntry:
                  if canonical_path(item) == canonical_path(folder) and run.scope.source_name(item).casefold() != name.casefold()), None)
     if twin is not None:
         raise SettingsError(f"{folder} is already the source {twin}")
-    if Path(folder.anchor).exists():
+    if is_connected(folder):
         folder.mkdir(parents=True, exist_ok=True)
     else:
         print(f"warning: the drive or network share of {folder} is not connected", file=sys.stderr)
@@ -1954,10 +1955,10 @@ def _build_parser() -> argparse.ArgumentParser:
     # Pack compresses old versions where they are, or one shipped version into a store.
     leaf = actions.add_parser(
         "pack", help="keep old versions as App.7z, which `gupkg switch` unpacks again",
-        description="Compress the App of every old version of a package into App.7z beside it, then delete that App once the archive has "
+        description="Compress the App of every old version of a package into App.7z in its folder src, then delete that App once the archive has "
                     "been read back and compared. `gupkg switch NAME VERSION` unpacks it, without the vendor. The active version is not "
                     "packed. With -o, compress the App of one shipped version (an adopted game) into a store instead: `gupkg install` and "
-                    "`gupkg update` find it in the folders of the setting store.paths, and its App is not deleted. --level "
+                    "`gupkg update` find it in the folder sources (`gupkg source list`), and its App is not deleted. --level "
                     "chooses between time and size: store (no compression), fast, normal (the default), high, and max, which can take hours "
                     "and about 21 GB of memory (less on a smaller machine). --test tries them all on a sample of the program, packs nothing, "
                     "and suggests one.",

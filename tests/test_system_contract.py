@@ -26,7 +26,7 @@ from typing import Iterator
 import pytest
 
 from gupkg.system.fake import FakeSystem
-from gupkg.system.port import EnvValue, ProcessAborted, ProcessResult, Mode, ShortcutSpec, System, WorkerDidNotStart
+from gupkg.system.port import EnvValue, ProcessAborted, ProcessResult, Mode, ShortcutSpec, System, Trace, WorkerDidNotStart
 from gupkg.system.windows import WindowsSystem, _ProcessJob
 
 pytestmark = pytest.mark.unit
@@ -857,3 +857,44 @@ def test_a_child_that_finishes_at_once_is_still_judged_by_one_last_look_of_the_w
 
     with pytest.raises(ProcessAborted, match="late objection"):
         machine.run(command, tmp_path, None, None, watch=lambda: "late objection")
+
+
+def test_the_footprint_shows_a_new_shortcut(machine: System, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two looks differ by what was made in between.
+
+    On Windows the user's Start Menu is a temporary one, and the rest is only read.
+    """
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    link = tmp_path / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Vendor" / "Tool.lnk"
+    before = machine.footprint()
+
+    machine.write_shortcut(link, ShortcutSpec(sys.executable))
+
+    after = machine.footprint()
+    assert Trace("shortcut", str(link)) in after and Trace("shortcut", str(link)) not in before
+
+
+@pytest.mark.process
+@windows_only
+def test_the_footprint_reads_the_places_of_the_registry() -> None:
+    """Entries that every Windows has show that the keys and values are found under the names that PowerShell uses."""
+    found = {(trace.kind, trace.where.lower()): detail for trace, detail in WindowsSystem().footprint().items()}
+
+    assert ("service", "hklm:\\system\\currentcontrolset\\services\\eventlog") in found
+    assert found["environment", "hklm:\\system\\currentcontrolset\\control\\session manager\\environment\\path"]
+    assert ("file type", "hklm:\\software\\classes\\.txt") in found and ("setting", "hklm:\\software\\microsoft") in found
+
+
+@pytest.mark.process
+@windows_only
+def test_the_footprint_leaves_out_what_people_keep_on_a_desktop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only links there can come from an installer; a cleanup script must never be told of a document."""
+    monkeypatch.setenv("PUBLIC", str(tmp_path))
+    desktop = tmp_path / "Desktop"
+    (desktop / "My project").mkdir(parents=True)
+    for name in ("notes.docx", "Vendor.url"):
+        (desktop / name).write_text("", encoding="utf-8")
+
+    found = [Path(trace.where).name for trace in WindowsSystem().footprint() if Path(trace.where).parent == desktop]
+
+    assert found == ["Vendor.url"]

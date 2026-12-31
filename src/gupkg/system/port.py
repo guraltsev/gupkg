@@ -130,6 +130,24 @@ class ScopeFolders:
     bin_dir: Path
 
 
+@dataclass(frozen=True, order=True)
+class Trace:
+    """Name one thing that installers usually leave on a computer.
+
+    Attributes
+    ----------
+    kind : str
+        ``shortcut`` (a link on a desktop, or any file or folder in a Start Menu), ``folder``, ``program`` (an entry of the installed apps), ``startup``, ``environment``, ``service``, ``task``,
+        ``setting`` (a vendor's registry key) or ``file type``.
+    where : str
+        A path, or a registry key as PowerShell writes it (``HKCU:\\Software\\Vendor``). For ``startup`` and ``environment`` the last part is
+        the name of a value in the key.
+    """
+
+    kind: str
+    where: str
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     """Report a finished child process: exit status and everything it printed.
@@ -507,6 +525,19 @@ class System(Protocol):
         ----------
         path : Path
             Location of the shortcut file.
+        """
+
+    # -- what installers leave ---------------------------------------------
+
+    def footprint(self) -> dict[Trace, str]:
+        """Return the shortcuts, registry entries and folders in the places that installers usually write to.
+
+        Two answers are compared to notice what a program changed in between. A place that cannot be read is left out.
+
+        Returns
+        -------
+        dict of Trace to str
+            A detail of each, such as the display name of a program; it differs when the thing was changed.
         """
 
     # -- privilege ---------------------------------------------------------

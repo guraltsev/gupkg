@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .._version import __version__
 from ..model.version import ARCHIVE_NAME, CERTIFICATE_NAME
+from ..payload import archive_of, certificate_of
 from ..report.events import Step, emit
 from ..services.safepath import is_reparse_point
 from ..tomlio import read_toml, write_toml
@@ -67,8 +68,8 @@ def certify(folder: Path, now: datetime) -> None:
         If the archive cannot be read or the certificate cannot be written.
     """
     emit(Step(f"recording the checksum of {ARCHIVE_NAME}"))
-    archive = folder / ARCHIVE_NAME
-    write_toml(folder / CERTIFICATE_NAME, {
+    archive = archive_of(folder)
+    write_toml(certificate_of(folder), {
         "schema": _SCHEMA, "certified": now.isoformat(), "gupkg": __version__,
         "archive": {"name": ARCHIVE_NAME, "size": archive.stat().st_size, "sha256": _checksum(archive)},
         "files": {"name": LOG_NAME, "sha256": _list_checksum(folder)},
@@ -88,7 +89,7 @@ def read_certificate(folder: Path) -> Certificate | str:
     Certificate or str
         The certificate, when the size of the archive and the list of the files are those that it names.
     """
-    path = folder / CERTIFICATE_NAME
+    path = certificate_of(folder)
     if is_reparse_point(path):
         return f"{CERTIFICATE_NAME} is a link and is not followed"
     if not path.is_file():
@@ -97,7 +98,7 @@ def read_certificate(folder: Path) -> Certificate | str:
         data = read_toml(path)
         if data["schema"] != _SCHEMA:
             return "its certificate was written by a newer gupkg"
-        if data["archive"]["size"] != (folder / ARCHIVE_NAME).stat().st_size:
+        if data["archive"]["size"] != archive_of(folder).stat().st_size:
             return "its archive has another size than its certificate says"
         if data["files"]["sha256"] != _list_checksum(folder):
             return "its list of files is not the one its certificate is for"
@@ -127,7 +128,7 @@ def is_intact(folder: Path, certificate: Certificate) -> bool:
         If the archive cannot be read.
     """
     emit(Step(f"comparing the checksum of {ARCHIVE_NAME} with its certificate"))
-    return _checksum(folder / ARCHIVE_NAME) == certificate.sha256
+    return _checksum(archive_of(folder)) == certificate.sha256
 
 
 def revoke(folder: Path) -> None:
@@ -143,7 +144,7 @@ def revoke(folder: Path) -> None:
     OSError
         If it cannot be removed.
     """
-    (folder / CERTIFICATE_NAME).unlink(missing_ok=True)
+    certificate_of(folder).unlink(missing_ok=True)
 
 
 # --- supporting helpers ---

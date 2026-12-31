@@ -280,7 +280,7 @@ def test_every_level_makes_an_archive_that_installs_again(cli_world: CliWorld, t
     for level in ("store", "fast", "normal", "high", "max"):
         packed = cli_world.cli("pkg", "pack", "Teardown", "-o", str(tmp_path / level), "--level", level)
         assert packed.code == 0 and f"level {level}:" in packed.out + packed.err, packed.out + packed.err
-        sizes[level] = (tmp_path / level / "Teardown" / "v1.0" / "App.7z").stat().st_size
+        sizes[level] = (tmp_path / level / "Teardown" / "v1.0" / "src" / "App.7z").stat().st_size
         shutil.rmtree(folder)
         restored = cli_world.cli("install", str(tmp_path / level / "Teardown" / "v1.0"))
         assert restored.code == 0, restored.err

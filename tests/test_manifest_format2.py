@@ -659,6 +659,16 @@ def test_a_vendor_installer_refuses_unpack_options(option: str) -> None:
     assert any("unpack option" in item for item in problems(text))
 
 
+def test_a_vendor_installer_refuses_a_store_address() -> None:
+    """A ``store:`` file is only ever unpacked, so its installer would be copied into ``App`` and never run."""
+    text = (
+        f'format = 2\n[source]\ndownload_url = "store:Game/setup.exe"\nsha256 = "{"a" * 64}"\n'
+        '[source.installer]\nrun = ["/DIR=$Stage"]\n'
+    )
+
+    assert any(item.startswith("source.installer") and "store:" in item for item in problems(text)), problems(text)
+
+
 def test_a_vendor_installer_with_kind_exe_or_none_is_valid() -> None:
     """The two accepted spellings."""
     for kind_line in ('kind = "exe"\n', ""):

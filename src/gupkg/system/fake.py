@@ -57,6 +57,7 @@ from .port import (
     ScopeFolders,
     ShortcutSpec,
     System,
+    Trace,
 )
 from .windows import WindowsLinks, WindowsSystem
 
@@ -226,6 +227,8 @@ class FakeSystem(WindowsLinks):
     failures : dict, optional
         Method name to an exception that the next call of that method raises
         (once), to exercise failure paths.
+    traces : dict, optional
+        What ``footprint`` finds besides the recorded shortcuts.
 
     Methods
     -------
@@ -259,6 +262,8 @@ class FakeSystem(WindowsLinks):
         Return the recorded fields; a missing record raises ``FileNotFoundError``.
     delete_shortcut
         Delete the record; an absent record is not an error.
+    footprint
+        Return ``traces`` and the recorded shortcuts.
     is_elevated
         Report the configured elevation flag.
     scratch_directory
@@ -305,6 +310,7 @@ class FakeSystem(WindowsLinks):
     pid: int = field(default_factory=os.getpid)
     live_pids: set[int] = field(default_factory=set)
     failures: dict[str, BaseException] = field(default_factory=dict)
+    traces: dict[Trace, str] = field(default_factory=dict)
     registry_log: list[RegistryAccess] = field(default_factory=list)
     broadcasts: int = 0
     fetch_log: list[str] = field(default_factory=list)
@@ -573,6 +579,16 @@ class FakeSystem(WindowsLinks):
         self._shortcut_record(Path(path)).unlink(missing_ok=True)
 
     # -- privilege and locations ----------------------------------------------
+
+    def footprint(self) -> dict[Trace, str]:
+        """Return ``traces`` and the recorded shortcuts.
+
+        Returns
+        -------
+        dict of Trace to str
+            A copy, so a later change shows in the next answer only.
+        """
+        return {**self.traces, **{Trace("shortcut", str(path)): spec.target_path for path, spec in self.shortcuts().items()}}
 
     def is_elevated(self) -> bool:
         """Report the configured elevation flag.

@@ -46,7 +46,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -64,11 +64,33 @@ from .port import (
     Mode,
     ScopeFolders,
     ShortcutSpec,
+    Trace,
 )
 
 # Script run in the isolated child process that evaluates untrusted regular expressions.
 _REGEX_WORKER = Path(__file__).with_name("regex_worker.py")
 _WORKER_START_SECONDS = 30.0  # how long a regex worker may take to say it is up
+
+# Where installers register things: the kind, the hive, the key, and what identifies an entry there. ``keys`` lists the subkeys, ``values`` the
+# values, and ``programs`` the subkeys with their display name and folder.
+_CURRENT_VERSION = r"Microsoft\Windows\CurrentVersion"
+_REGISTRY_PLACES = (
+    *(("program", hive, rf"{software}\{_CURRENT_VERSION}\Uninstall", "programs") for hive, software in (
+        ("HKCU", "Software"), ("HKLM", "SOFTWARE"), ("HKLM", r"SOFTWARE\WOW6432Node"))),
+    *(("startup", hive, rf"{software}\{_CURRENT_VERSION}\{run}", "values") for run in ("Run", "RunOnce") for hive, software in (
+        ("HKCU", "Software"), ("HKLM", "SOFTWARE"), ("HKLM", r"SOFTWARE\WOW6432Node"))),
+    ("environment", "HKCU", "Environment", "values"),
+    ("environment", "HKLM", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "values"),
+    ("service", "HKLM", r"SYSTEM\CurrentControlSet\Services", "keys"),
+    ("task", "HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree", "keys"),
+    ("setting", "HKCU", "Software", "keys"),
+    ("setting", "HKLM", "SOFTWARE", "keys"),
+    ("setting", "HKLM", r"SOFTWARE\WOW6432Node", "keys"),
+    ("file type", "HKCU", r"Software\Classes", "keys"),
+    ("file type", "HKLM", r"SOFTWARE\Classes", "keys"),
+)
+# The variables that name folders in which programs make a folder of their own.
+_PROGRAM_FOLDERS = ("ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA")
 
 if os.name == "nt":
     import winreg
@@ -237,6 +259,8 @@ class WindowsSystem(WindowsLinks):
         Read one ``.lnk`` file; the target is the raw stored text, ``%VAR%`` unexpanded.
     delete_shortcut
         Delete one ``.lnk`` file; an absent file is not an error.
+    footprint
+        List the shortcuts, registry entries and folders in the places that installers usually write to.
     is_elevated
         Return whether this process may hold an elevated token; unreadable signals count as elevated.
     physical_memory
@@ -482,6 +506,46 @@ class WindowsSystem(WindowsLinks):
             ``.lnk`` file to delete.
         """
         Path(path).unlink(missing_ok=True)
+
+    # -- what installers leave ---------------------------------------------
+
+    def footprint(self) -> dict[Trace, str]:
+        """List the shortcuts, registry entries and folders in the places that installers usually write to.
+
+        Returns
+        -------
+        dict of Trace to str
+            The time of a shortcut, the name and folder of a program, the text of a value; empty for the others.
+        """
+        found: dict[Trace, str] = {}
+        shell = dict(_registry_values("HKCU", rf"Software\{_CURRENT_VERSION}\Explorer\Shell Folders"))
+
+        # The Start Menus with everything in them; of a desktop only the links at the top, because people keep their own files there.
+        menus = [Path(os.environ[name], "Microsoft", "Windows", "Start Menu") for name in ("APPDATA", "ProgramData") if os.environ.get(name)]
+        desktops = [Path(folder, *rest) for folder, *rest in ((shell.get("Desktop"),), (os.environ.get("PUBLIC"), "Desktop")) if folder]
+        items = [item for menu in menus for item in menu.rglob("*")]
+        items += [item for desktop in desktops for item in _entries(desktop) if item.suffix.lower() in (".lnk", ".url")]
+        for item in items:
+            with suppress(OSError):
+                found[Trace("shortcut", str(item))] = "" if item.is_dir() else str(item.stat().st_mtime_ns)
+
+        # The folders in which programs keep their files and settings.
+        for folder in (*(os.environ.get(name) for name in _PROGRAM_FOLDERS), shell.get("Personal")):
+            found.update({Trace("folder", str(item)): "" for item in _entries(Path(folder))} if folder else {})
+
+        # The registry.
+        for kind, hive, key, what in _REGISTRY_PLACES:
+            where = rf"{hive}:\{key}"
+            if what == "values":
+                found.update({Trace(kind, rf"{where}\{name}"): text for name, text in _registry_values(hive, key)})
+                continue
+            for name in _registry_keys(hive, key):
+                detail = ""
+                if what == "programs":
+                    values = dict(_registry_values(hive, rf"{key}\{name}"))
+                    detail = ", ".join(filter(None, (values.get("DisplayName"), values.get("InstallLocation"))))
+                found[Trace(kind, rf"{where}\{name}")] = detail
+        return found
 
     # -- privilege ---------------------------------------------------------
 
@@ -2237,3 +2301,32 @@ def _split_icon(icon_location: str) -> tuple[str, int]:
         except ValueError:
             pass
     return icon_location, 0
+
+
+def _entries(folder: Path) -> list[Path]:
+    """Return what is directly in a folder; a missing or closed one has nothing."""
+    try:
+        return list(folder.iterdir())
+    except OSError:
+        return []
+
+
+def _registry_keys(hive: str, key: str) -> list[str]:
+    """Return the names of the subkeys of a registry key; a missing or closed key has none."""
+    root = winreg.HKEY_CURRENT_USER if hive == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+    names: list[str] = []
+    with suppress(OSError), winreg.OpenKey(root, key) as handle:
+        for index in range(winreg.QueryInfoKey(handle)[0]):
+            names.append(winreg.EnumKey(handle, index))
+    return names
+
+
+def _registry_values(hive: str, key: str) -> list[tuple[str, str]]:
+    """Return the names and texts of the values of a registry key; a missing or closed key has none."""
+    root = winreg.HKEY_CURRENT_USER if hive == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+    values: list[tuple[str, str]] = []
+    with suppress(OSError), winreg.OpenKey(root, key) as handle:
+        for index in range(winreg.QueryInfoKey(handle)[1]):
+            name, value, _ = winreg.EnumValue(handle, index)
+            values.append((name, str(value)))
+    return values

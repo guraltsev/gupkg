@@ -112,7 +112,7 @@ def test_a_copy_in_a_source_restores_a_package_without_vendor_and_without_a_loca
 
     # Assert: both came back, the source still has everything, and no archive was copied into the root.
     assert newest == "tool 2.0\n" and text_of(cli_world) == "tool 1.0\n"
-    assert held == [f"tool/{version}/{name}" for version in ("1.0", "2.0") for name in ("App.7z", "App.certificate", "App.files")]
+    assert held == [f"tool/{version}/{name}" for version in ("1.0", "2.0") for name in ("App.files", "src/App.7z", "src/App.certificate")]
     assert sorted(path.relative_to(tmp_path / "Backup").as_posix() for path in (tmp_path / "Backup").rglob("App.*")) == held
     assert not list(cli_world.user.rglob("App.7z"))
 
@@ -126,7 +126,7 @@ def test_a_damaged_copy_falls_through_to_the_next_source(cli_world: CliWorld, tm
     for name in ("first", "second"):
         run(cli_world, "source", "add", name, str(tmp_path / name))
         run(cli_world, "pkg", "pack", "tool", "-o", name)
-    archive = tmp_path / "first" / "tool" / "1.0" / "App.7z"
+    archive = tmp_path / "first" / "tool" / "1.0" / "src" / "App.7z"
     archive.write_bytes(archive.read_bytes()[:-20])
     lose_root(cli_world)
 
@@ -214,3 +214,71 @@ def test_a_lower_number_of_the_vendor_is_taken_only_by_name(cli_world: CliWorld)
 
     run(cli_world, "install", "tool@5.0", "--yes")
     assert text_of(cli_world) == "tool 5.0\n"
+
+
+@pytest.mark.unit
+def test_a_drive_that_is_mounted_in_a_folder_and_unplugged_is_not_connected(cli_world: CliWorld, tmp_path: Path) -> None:
+    """The mount folder stays as a link to nothing: that is a missing drive, not a folder that exists already."""
+    # Arrange: a link whose target is gone, and an installed version to pack.
+    drive, mount = tmp_path / "Drive", tmp_path / "Mount"
+    drive.mkdir()
+    cli_world.fake.create_junction(mount, drive)
+    drive.rmdir()
+    cli_world.publish("tool", "1.0")
+    run(cli_world, "install", "tool")
+
+    # Act: name a folder on it as a source, and pack to it.
+    added = run(cli_world, "source", "add", "games", str(mount / "Games"))
+    packed = run(cli_world, "pkg", "pack", "tool@1.0", "-o", str(mount / "Games"), code=3)
+
+    # Assert: both say what is wrong, and the source is configured for when the drive is back.
+    assert "is not connected" in added and "is not connected" in packed
+    assert "games" in settings_text(cli_world) and not drive.exists()
+
+
+@pytest.mark.process
+def test_an_archive_in_the_place_of_older_versions_of_gupkg_still_installs(cli_world: CliWorld, tmp_path: Path) -> None:
+    """Up to 1.1.28 the archive and its certificate lay beside ``pkg.toml``; such a copy is a copy, and is left as it is."""
+    # Arrange: a copy in a source, moved to where an older gupkg made it.
+    cli_world.publish("tool", "1.0")
+    run(cli_world, "install", "tool")
+    run(cli_world, "source", "add", "games", str(tmp_path / "Games"))
+    run(cli_world, "pkg", "pack", "tool", "-o", "games")
+    copy = tmp_path / "Games" / "tool" / "1.0"
+    for name in ("App.7z", "App.certificate"):
+        (copy / "src" / name).rename(copy / name)
+    (copy / "src").rmdir()
+    before = sorted(path.name for path in copy.iterdir())
+
+    # Act: pack again, check the copy, and install from it on a machine that has nothing else.
+    again = run(cli_world, "pkg", "pack", "tool", "-o", "games", "--check")
+    lose_root(cli_world)
+    run(cli_world, "install", "tool")
+
+    # Assert: nothing was written beside it, and the files came from it.
+    assert "unchanged since it was certified" in again and sorted(path.name for path in copy.iterdir()) == before
+    assert text_of(cli_world) and not list(cli_world.user.rglob("App.7z"))
+
+
+@pytest.mark.process
+def test_what_app_is_made_from_never_travels(cli_world: CliWorld, tmp_path: Path) -> None:
+    """``src`` stays where it is and is unchanged; a copy in a source has only the packed files in its own."""
+    # Arrange: a version folder with its program and a file in src.
+    folder = tmp_path / "Games" / "tool" / "1.0"
+    (folder / "App").mkdir(parents=True)
+    (folder / "src").mkdir()
+    (folder / "App" / "app.exe").write_text("program", encoding="utf-8")
+    (folder / "src" / "setup.exe").write_text("installer", encoding="utf-8")
+    (folder / "pkg.toml").write_text("format = 2\n", encoding="utf-8")
+
+    # Act: install from the folder; then put a file into the src of the root and pack to a source.
+    run(cli_world, "install", str(folder))
+    copied = (cli_world.user / "tool" / "1.0" / "src").exists()
+    (cli_world.user / "tool" / "1.0" / "src").mkdir(exist_ok=True)
+    (cli_world.user / "tool" / "1.0" / "src" / "setup.exe").write_text("mine", encoding="utf-8")
+    run(cli_world, "pkg", "pack", "tool", "-o", str(tmp_path / "Second"))
+
+    # Assert
+    assert text_of(cli_world) == "program" and not copied
+    assert sorted(path.name for path in (tmp_path / "Second" / "tool" / "1.0" / "src").iterdir()) == ["App.7z", "App.certificate"]
+    assert (folder / "src" / "setup.exe").read_text(encoding="utf-8") == "installer"

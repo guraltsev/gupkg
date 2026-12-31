@@ -71,6 +71,7 @@ from ..model.settings import Settings
 from ..model.state import PackageView, VersionState
 from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, command_name, compare_versions, is_own_version
 from ..pkgcheck import check_directory, defines_track
+from ..payload import archive_of
 from ..report.events import Step, Warning, emit, phase
 from ..services.artifact import ArchiveNotFound
 from ..services.hooks import HookError
@@ -303,6 +304,9 @@ def look_one(
         pinned = parse_manifest((folder / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
         require_gupkg_version(pinned.requires_gupkg, engine.version, f"{view.name} {version}")
         fresh = not (package_path / version).exists()
+        # The folder that the definition came from is asked first for its files.
+        if source == "store":
+            context = replace(context, stores=tuple(dict.fromkeys((folder.parent.parent, *context.stores))))
         with phase("Write"):
             emit(Step(f"new version {version} from {origin}", "add"))
             version_dir = copy_registry_version(engine, context, package_path, folder, version)
@@ -339,6 +343,11 @@ def look_one(
         if again.status == "up-to-date":
             raise
         return again
+    except BaseException:
+        # A definition from a source is corrected there, so a copy whose build failed must not stay and hide the corrected one.
+        if source == "store" and fresh:
+            remove_tree(version_dir)
+        raise
 
 
 def _source_of(context: Scope, candidate) -> str:
@@ -363,7 +372,7 @@ def _prepare(
     # A vendor installer the settings forbid is never run: the version stays written without its App, and the result says it
     # was skipped (nothing was prepared, so a full update must not go on to switch).
     allow_installer = bool(settings["hooks.allow_vendor_installers"])
-    if pinned.source.installer is not None and not allow_installer:
+    if pinned.source.runs_installer and not allow_installer:
         message = (f"{view.name} {version} {INSTALLER_LABEL}, and hooks.allow_vendor_installers is false: "
                    "the version was written without its App.")
         emit(Warning(message))
@@ -384,7 +393,7 @@ def _prepare(
         for skipped in ("Fetch", "Verify"):
             emit_skipped(skipped)
         state = VersionState(version, version_dir, True, False, manifest=pinned, packed=True)
-        populated = unpack_app(engine, package_path, view.name, state, view.local.kept, archive=packed_in / ARCHIVE_NAME)
+        populated = unpack_app(engine, package_path, view.name, state, view.local.kept, archive=archive_of(packed_in))
         details["populated"] = True
 
     # Populate the new version's App. The tracker's checksum of this version (when it reported this very version) and the

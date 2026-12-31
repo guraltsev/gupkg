@@ -46,7 +46,7 @@ from .pinning import PinError, replace_source_keys
 from .pkgcheck import check_directory
 from .report.events import Step, Warning, emit
 from .services.http import file_digest
-from .services.safepath import UnsafePath, check_member_set, is_reparse_point, remove_tree
+from .services.safepath import UnsafePath, check_member_set, is_connected, is_reparse_point, remove_tree
 from .services.unpack.sevenzip import DEFAULT_PACK_LEVEL, PACK_LEVELS, SevenZip, SevenZipError
 from .system.port import System
 
@@ -284,7 +284,7 @@ def _read(version_dir: Path) -> str:
 
 def _check_store(store: Path, version_dir: Path, archive: Path, stored: Path) -> None:
     """Refuse a store that an install could not read, that gupkg might delete, or that already holds this version."""
-    if not Path(store.anchor).exists():
+    if not is_connected(store):
         raise PackError(f"the drive or network share of {store} is not connected")
 
     # `uninstall --purge` deletes a whole package folder and a root is gupkg's to clean, so a store stands outside every root:

@@ -1,6 +1,6 @@
 """Copy packed versions to a folder source, and find there the files that a version of the root misses (issue 041 sections 3 and 4).
 
-A folder source has the layout of a root: ``<name>\\<version>\\`` with ``pkg.toml``, ``App.7z`` and ``App.files``. So a copy in it is the
+A folder source has the layout of a root: ``<name>\\<version>\\`` with ``pkg.toml``, ``App.files`` and ``src\\App.7z``. So a copy in it is the
 folder of the version, and nothing in ``pkg.toml`` changes when it is made.
 
 Usage and API
@@ -36,9 +36,10 @@ from ..distcopy import copy_definition
 from ..model.scope import Scope
 from ..model.state import PackageView, VersionState
 from ..model.version import ARCHIVE_NAME, MANIFEST_NAME
+from ..payload import archive_of, has_archive
 from ..report.events import Step, Warning, emit
 from ..selfmgmt.elevation import UntrustedLocationError
-from ..services.safepath import remove_tree
+from ..services.safepath import is_connected, remove_tree
 from ..services.unpack.sevenzip import DEFAULT_PACK_LEVEL, SevenZip, SevenZipError
 from .certificate import Certificate, certify, is_intact, read_certificate, revoke
 from .context import Engine, require_trusted_tools
@@ -85,7 +86,7 @@ def copy_to_source(
     """
     name, version = view.name.rsplit("/", 1)[-1], as_version or state.name
     package, target = source / name, source / name / version
-    if not Path(source.anchor).exists():
+    if not is_connected(source):
         raise PackError(f"the drive or network share of {source} is not connected")
     require_outside_roots(package, scope.root)
     if is_reparse_point(package):
@@ -118,10 +119,12 @@ def copy_to_source(
         if state.packed:
             log = _log_of(state.path)
             emit(Step(f"copying {ARCHIVE_NAME} of {view.name} {state.name} to {source}"))
-            shutil.copyfile(state.path / ARCHIVE_NAME, staged / ARCHIVE_NAME)
+            made = archive_of(staged)
+            made.parent.mkdir()
+            shutil.copyfile(archive_of(state.path), made)
             require_trusted_tools(engine, engine.seven_zip_path())
             if log is not None:
-                prove(SevenZip(engine.system, engine.seven_zip_path()), staged / ARCHIVE_NAME, log)
+                prove(SevenZip(engine.system, engine.seven_zip_path()), made, log)
         else:
             pack_app(engine, view.path, view.name, state, view.local.kept, into=staged, level=level)
         if (state.path / LOG_NAME).is_file():
@@ -182,10 +185,10 @@ def find_copy(scope: Scope, name: str, state: VersionState, without: Sequence[Pa
         return None
     for source in scope.stores:
         folder = source / name.rsplit("/", 1)[-1] / state.name
-        if folder in without or not (folder / ARCHIVE_NAME).is_file() or is_reparse_point(folder) or is_reparse_point(folder.parent):
+        if folder in without or not has_archive(folder) or is_reparse_point(folder) or is_reparse_point(folder.parent):
             continue
         try:
-            for path in (folder, folder / ARCHIVE_NAME):
+            for path in (folder, archive_of(folder).parent, archive_of(folder)):
                 scope.require_trusted(path, "the source")
         except UntrustedLocationError:
             continue
@@ -313,10 +316,10 @@ def _why_no_copy(scope: Scope, folder: Path, log: dict[str, FileRecord] | None) 
     """Return why the version folder of a source is no copy of the files of *log*, or ``None`` when it is one."""
     if is_reparse_point(folder) or is_reparse_point(folder.parent):
         return f"{folder} is a link and is not followed"
-    if not (folder / ARCHIVE_NAME).is_file():
+    if not has_archive(folder):
         return f"{folder} has no {ARCHIVE_NAME}, so whether it has the same files is not known"
     try:
-        for path in (folder, folder / ARCHIVE_NAME):
+        for path in (folder, archive_of(folder).parent, archive_of(folder)):
             scope.require_trusted(path, "the source")
     except UntrustedLocationError as error:
         return str(error)
@@ -331,10 +334,10 @@ def _check_copy(engine: Engine, folder: Path, log: dict[str, FileRecord]) -> Non
     proof = read_certificate(folder)
     try:
         if isinstance(proof, Certificate) and is_intact(folder, proof):
-            emit(Step(f"{folder / ARCHIVE_NAME} is unchanged since it was certified", "ok"))
+            emit(Step(f"{archive_of(folder)} is unchanged since it was certified", "ok"))
             return
     except OSError as error:
-        raise PackError(f"{folder / ARCHIVE_NAME} cannot be read: {error}") from error
+        raise PackError(f"{archive_of(folder)} cannot be read: {error}") from error
     try:
         _require_copy(engine, folder, log, full=True)
     except PackError:
@@ -345,13 +348,13 @@ def _check_copy(engine: Engine, folder: Path, log: dict[str, FileRecord]) -> Non
         certify(folder, engine.now())
     except OSError as error:
         raise PackError(f"{folder} is a good copy, but its certificate could not be written: {error}") from error
-    emit(Step(f"{folder / ARCHIVE_NAME} was packed correctly, and is certified now", "ok"))
+    emit(Step(f"{archive_of(folder)} was packed correctly, and is certified now", "ok"))
 
 
 def _require_copy(engine: Engine, folder: Path, log: dict[str, FileRecord], *, full: bool = False) -> None:
     """Require that the archive in *folder* holds the files of *log*; without *full* only its table of contents is read."""
-    archive = folder / ARCHIVE_NAME
-    if not archive.is_file():
+    archive = archive_of(folder)
+    if not has_archive(folder):
         raise PackError(f"{folder} has a list of the files but has no {ARCHIVE_NAME}; move that folder away, and pack again to make the copy")
     require_trusted_tools(engine, engine.seven_zip_path())
     try:

@@ -52,7 +52,7 @@ from .template import (
     render,
 )
 from .trackspec import TrackSpecError, check_header_map, parse_spec
-from .version import TRACKER_DIR_NAME, compare_versions, is_version_name
+from .version import ARCHIVE_NAME, TRACKER_DIR_NAME, compare_versions, is_version_name
 
 # The only ``format`` this gupkg reads.
 FORMAT = 2
@@ -300,6 +300,10 @@ _TOP_KEYS = (
 )
 # The address of an archive kept in a store (`gupkg pkg pack`): the rest is its path below the store.
 STORE_SCHEME = "store:"
+# A file in the ``src`` folder of the version, or a file in the folder source of that name. What follows the first separator is literal.
+_PAYLOAD = re.compile(r"(?:\$Src|source:(?P<source>[^/\\]+))[/\\](?P<path>.+)", re.DOTALL)
+# What people may write for ``$Src/``.
+_NEARLY_SRC = re.compile(r"\$?\{?src\}?(?:[:/\\]|$)", re.IGNORECASE)
 # The keys of ``[source]``.
 _SOURCE_KEYS = (
     "download_url", "script", "shipped", "sha256", "sha256_from", "kind", "strip", "subdir",
@@ -531,15 +535,27 @@ class Checksum:
 
 @dataclass(frozen=True)
 class Installer:
-    """A vendor installer run with these arguments (``[source.installer]``).
+    """A vendor installer, and how ``App`` is made from it (``[source.installer]``).
 
     Attributes
     ----------
     run : tuple[str, ...]
-        The arguments the vendor installer is started with.
+        The arguments the vendor installer is started with; empty when it is unpacked.
+    files : Mapping[str, str]
+        The files beside a local installer that it reads, with the SHA-256 of each.
+    timeout_minutes : int | None
+        The longest time it may take; ``None`` means gupkg's usual limit.
+    cleanup : str | None
+        The script in ``pkg.local`` that undoes what the installer changed outside ``App``.
+    extract : bool
+        Whether the installer is unpacked and never run.
     """
 
     run: tuple[str, ...]
+    files: Mapping[str, str] = field(default_factory=dict)
+    timeout_minutes: int | None = None
+    cleanup: str | None = None
+    extract: bool = False
 
 
 @dataclass(frozen=True)
@@ -666,6 +682,22 @@ class Source:
         """Return the path below a store of the archive that a ``store:`` address names, or ``None`` for any other source."""
         url = self.download_url
         return url[len(STORE_SCHEME):] if url is not None and url.startswith(STORE_SCHEME) else None
+
+    @property
+    def on_drive(self) -> bool:
+        """Return whether the address names a file on a drive of the user, which may be gone, rather than one that a vendor offers."""
+        return self.payload is not None or (self.download_url or "").lower().startswith(("file:", STORE_SCHEME))
+
+    @property
+    def runs_installer(self) -> bool:
+        """Return whether ``App`` is made by running code of the vendor; an installer that is only unpacked does not count."""
+        return self.installer is not None and not self.installer.extract
+
+    @property
+    def payload(self) -> tuple[str | None, str] | None:
+        """Return the source (``None`` for ``$Src/``) and the path of the file that the address names, or ``None`` for any other address."""
+        match = _PAYLOAD.fullmatch(self.download_url or "")
+        return (match["source"], match["path"].replace("\\", "/")) if match is not None else None
 
     @property
     def populate(self) -> str:
@@ -1024,6 +1056,8 @@ class Manifest:
         names: list[str] = []
         if self.source.script is not None:
             names.append(self.source.script)
+        if self.source.installer is not None and self.source.installer.cleanup is not None:
+            names.append(self.source.installer.cleanup)
         names.extend(step.module for step in self.prepare if isinstance(step, PrepareModule))
         return tuple(dict.fromkeys(names))
 
@@ -1636,15 +1670,19 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
         # A git source may also be an ssh or scp-style address.
         remote = kind == "git" and re.match(r"(ssh|git)://\S|[\w.-]+@[\w.-]+:\S", download_url)
         stored = download_url.startswith(STORE_SCHEME)
-        if stored:
+        if not remote and (download_url.startswith("source:") or _NEARLY_SRC.match(download_url)):
+            _check_payload(collector, download_url, sha256, kind)
+        elif stored:
             # The archive is looked for below each store, so its path must stay there on any drive.
-            parts = download_url[len(STORE_SCHEME):].split("/")
-            if any(not part.strip(" .") or part != part.strip(" ") or part.endswith(".") or re.search(r'[\\:*?"<>|]', part) for part in parts):
+            if not _is_plain_path(download_url[len(STORE_SCHEME):]):
                 collector.error("source.download_url", "store: needs the archive's path below a store, such as store:Game/Game-1.0.7z")
             if sha256 is None:
                 collector.error("source.download_url", "a store: archive needs a sha256")
         elif not (web or remote):
-            collector.error("source.download_url", "must be an http://, https://, file:// or store: address")
+            collector.error("source.download_url", "must be an http://, https:// or file:// address, or name a file as $Src/FILE or source:NAME/FILE")
+    # A tracker writes many versions, and each has its own file on a drive.
+    elif download_url is not None and (_PAYLOAD.fullmatch(download_url) or _NEARLY_SRC.match(download_url)):
+        collector.error("source.download_url", "a tracker cannot name a file of one version ($Src/ or source:)")
     # Unpack options: how many wrapper levels to strip, which subtree to keep, and
     # which files must exist afterwards. Every path must stay inside App.
     strip = table.get("strip")
@@ -1683,8 +1721,15 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
     nested = _parse_nested(collector, table.get("nested"))
     extract = _parse_extract(collector, table.get("extract"))
 
+    # Data files are read where they are, beside the installer, so they must be on this computer.
+    if installer is not None and installer.files and not _is_local_file(download_url or ""):
+        collector.error("source.installer.files", "needs a download_url that names a local installer beside these files: $Src/, source: or file://")
+
     # A vendor installer replaces the unpack step, so the unpack options and every kind but ``exe`` would be ignored: refuse them.
     if installer is not None:
+        # A store: file is always unpacked, so the installer would land in App without ever running.
+        if (download_url or "").startswith(STORE_SCHEME):
+            collector.error("source.installer", "cannot run from a store: address, which names an archive; use $Src/FILE, source:NAME/FILE or a file:// address")
         if kind not in (None, "exe"):
             collector.error("source.installer", f"runs the downloaded .exe itself, so kind must be \"exe\" or absent, not \"{kind}\"")
         for key, value in (("strip", strip), ("subdir", subdir), ("nested", nested or None), ("extract", extract or None),
@@ -1762,22 +1807,80 @@ def _parse_checksum(collector: _Collector, raw: Any) -> Checksum | None:
     return Checksum(**values, optional=optional)
 
 
+def _check_payload(collector: _Collector, address: str, sha256: str | None, kind: str | None) -> None:
+    """Check an address that names a file in ``src`` or in a source, or that was meant to."""
+    match = _PAYLOAD.fullmatch(address)
+    if match is None:
+        collector.error(
+            "source.download_url", f"{address} names no file: write $Src/FILE for one in the src folder of this version, or source:NAME/FILE"
+        )
+        return
+
+    # The path must mean the same file on any drive, and never one outside the folder.
+    path = match["path"].replace("\\", "/")
+    if not _is_plain_path(path):
+        collector.error("source.download_url", f"{address} needs a plain path: no empty part, no .. and no character that Windows forbids")
+    if match["source"] is None and path.casefold() == ARCHIVE_NAME.casefold():
+        collector.error("source.download_url", f"gupkg finds src\\{ARCHIVE_NAME} by itself; remove this line")
+    if sha256 is None:
+        collector.error("source.download_url", "a file on a drive needs a sha256, which says that it is still the same file")
+    if kind == "git":
+        collector.error("source.kind", "'git' needs the address of a repository, not a file")
+
+
+def _is_plain_path(path: str) -> bool:
+    """Return whether every part of a ``/`` separated path is a name that Windows keeps as it is."""
+    return not any(
+        not part.strip(" .") or part != part.strip(" ") or part.endswith(".") or re.search(r'[\\:*?"<>|]', part) for part in path.split("/")
+    )
+
+
+def _is_local_file(address: str) -> bool:
+    """Return whether an address names a file on this computer, beside which other files can be."""
+    return address.lower().startswith("file:") or _PAYLOAD.fullmatch(address) is not None
+
+
 def _parse_installer(collector: _Collector, raw: Any) -> Installer | None:
-    """Parse ``[source.installer]``: the arguments of a vendor installer."""
-    # The arguments are required, and may use the installer path variables.
+    """Parse ``[source.installer]``: how a vendor installer is run and what is cleaned up after it."""
+    # It is either run with arguments, which may use the installer path variables, or unpacked.
     if raw is None:
         return None
     table = collector.table(raw, "source.installer")
     if table is None:
         return None
-    collector.keys(table, ("run",), "source.installer")
+    collector.keys(table, ("run", "extract", "files", "timeout_minutes", "cleanup"), "source.installer")
     run = collector.strings(table, "run", "source.installer")
-    if "run" not in table:
-        collector.error("source.installer.run", "is required")
+    extract = bool(collector.boolean(table, "extract", "source.installer"))
+    if extract == ("run" in table):
+        collector.error("source.installer", "needs either extract = true, which unpacks the installer, or run, the arguments to run it with")
+    if extract and "cleanup" in table:
+        collector.error("source.installer.cleanup", "has nothing to undo: extract = true does not run the installer")
     # Each argument may use the installer path variables (``$Stage`` among them).
     for text in run:
         _check_variables(collector, text, "source.installer.run", installer=True)
-    return Installer(run)
+
+    # Each data file is named below the installer's folder and pinned like the installer, because its contents are installed too.
+    files: dict[str, str] = {}
+    named = table.get("files", {})
+    if not isinstance(named, dict):
+        collector.error("source.installer.files", 'must be a table of file names and their SHA-256, such as { "setup-1.bin" = "..." }')
+        named = {}
+    for name, digest in named.items():
+        path = _relative_path(collector, name, "source.installer.files")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{64}", digest):
+            collector.error(f"source.installer.files.{name}", INVALID_SHA256_MESSAGE)
+        elif path is not None:
+            files[path] = digest.lower()
+
+    # Work folders and locks count as abandoned after a day; the rest of that day is for checking the files and cleaning up.
+    minutes = table.get("timeout_minutes")
+    if minutes is not None and (not isinstance(minutes, int) or isinstance(minutes, bool) or not 0 < minutes <= 20 * 60):
+        collector.error("source.installer.timeout_minutes", "must be a whole number of minutes from 1 to 1200")
+        minutes = None
+    cleanup = collector.string(table, "cleanup", "source.installer")
+    if cleanup is not None:
+        cleanup = _local_script(collector, cleanup, "source.installer.cleanup", suffixes=SCRIPT_SUFFIXES)
+    return Installer(run, files, minutes, cleanup, extract)
 
 
 def _parse_git(collector: _Collector, raw: Any, kind: str | None) -> GitSource | None:
@@ -2199,7 +2302,9 @@ def _source_to_data(source: Source) -> dict[str, Any]:
         )
     # Sub-tables and arrays of tables follow the plain keys.
     if source.installer is not None:
-        data["installer"] = {"run": list(source.installer.run)}
+        data["installer"] = {"run": list(source.installer.run), **_drop_empty({
+            "files": dict(source.installer.files), "timeout_minutes": source.installer.timeout_minutes, "cleanup": source.installer.cleanup,
+        })}
     if source.git is not None:
         data["git"] = _drop_empty({"ref": source.git.ref, "commit": source.git.commit})
     # Arrays of tables and the request headers close the table.

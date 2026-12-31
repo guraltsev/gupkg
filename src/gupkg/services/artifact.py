@@ -64,10 +64,13 @@ class FetchedArtifact:
         The downloaded file.
     record : ChecksumRecord
         The checksum facts for the receipt.
+    origin : Path, optional
+        The file on a drive that it is, or was copied from.
     """
 
     download: Download
     record: ChecksumRecord
+    origin: Path | None = None
 
 
 def fetch_artifact(
@@ -201,7 +204,7 @@ def fetch_store_archive(
             emit(Warning(f"{path} is another pack of this version than pkg.toml names; the definition beside it vouches for it"))
         verification = check_before_download(url, wanted, None)
         return FetchedArtifact(Download(copy_to or path, size, digest, url, path.name), verify_observed(
-            verification, digest, url=url, final_url=path.as_uri(), size=size, sha256_from=sha256_from))
+            verification, digest, url=url, final_url=path.as_uri(), size=size, sha256_from=sha256_from), path)
 
     # Nothing usable: a wrong file is another failure than a missing one, because it may be a damaged disk.
     if observed is not None:

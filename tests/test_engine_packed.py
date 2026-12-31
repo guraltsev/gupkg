@@ -49,7 +49,7 @@ def two_versions(world: World, **options) -> Path:
 
 def forms(folder: Path) -> str:
     """Return which copies of its files a version folder has."""
-    return "+".join(name for name in ("App", "App.7z") if (folder / name).exists())
+    return "+".join(name for name in ("App", "App.7z") if (folder / name).exists() or (folder / "src" / name).exists())
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +87,7 @@ def test_cleanup_ends_what_a_stopped_run_left_and_never_deletes_the_last_good_co
     package = two_versions(world)
     old, new = package / "1.0", package / "2.0"
     assert do(world, "pack", "tool").ok
-    archive = (old / "App.7z").read_bytes()
+    archive = (old / "src" / "App.7z").read_bytes()
 
     # Stopped after the archive was made and before App was deleted: the old version keeps the archive.
     (old / "App").mkdir()
@@ -96,16 +96,19 @@ def test_cleanup_ends_what_a_stopped_run_left_and_never_deletes_the_last_good_co
 
     # Stopped after activating: the active version keeps App.
     assert do(world, "switch", "tool", version="1.0").ok
-    (old / "App.7z").write_bytes(archive)
+    (old / "src").mkdir(exist_ok=True)
+    (old / "src" / "App.7z").write_bytes(archive)
     assert do(world, "cleanup", "tool").details["archives"] == ["1.0"] and forms(old) == "App"
 
     # The archive is damaged: it goes, and App of the old version stays though it is not needed.
     assert do(world, "switch", "tool", version="2.0").ok
-    (old / "App.7z").write_bytes(archive[:-20] + b"x" * 20)
+    (old / "src").mkdir(exist_ok=True)
+    (old / "src" / "App.7z").write_bytes(archive[:-20] + b"x" * 20)
     assert do(world, "cleanup", "tool", keep=1).details["archives"] == ["1.0"] and forms(old) == "App"
 
     # App of the old version was changed: nobody but the user knows which copy is right.
-    (old / "App.7z").write_bytes(archive)
+    (old / "src").mkdir(exist_ok=True)
+    (old / "src" / "App.7z").write_bytes(archive)
     (old / "App" / "app.exe").write_text("modded", encoding="utf-8")
     kept = do(world, "cleanup", "tool", keep=0)
     assert forms(old) == "App+App.7z" and "changed: app.exe" in kept.warnings[0] and forms(new) == "App"
@@ -117,8 +120,9 @@ def test_a_damaged_archive_changes_nothing_and_a_good_one_repairs_a_changed_app(
     """A damaged archive never becomes the active version; `verify --fix` takes changed files from a good one."""
     package = two_versions(world)
     assert do(world, "pack", "tool").ok
-    archive = package / "1.0" / "App.7z"
+    archive = package / "1.0" / "src" / "App.7z"
     if needs == "switch":
+        archive.parent.mkdir(exist_ok=True)
         archive.write_bytes(archive.read_bytes()[:-20] + b"x" * 20)
         result = do(world, "switch", "tool", version="1.0")
         assert not result.ok and current(package) == "2.0" and forms(package / "1.0") == "App.7z" and do(world, "verify", "tool").ok
@@ -127,6 +131,7 @@ def test_a_damaged_archive_changes_nothing_and_a_good_one_repairs_a_changed_app(
     # Active, with the archive still beside it, and a file that went bad.
     content = archive.read_bytes()
     assert do(world, "switch", "tool", version="1.0").ok
+    archive.parent.mkdir(exist_ok=True)
     archive.write_bytes(content)
     (package / "1.0" / "App" / "app.exe").write_text("damaged", encoding="utf-8")
     assert not do(world, "verify", "tool").ok
@@ -139,7 +144,7 @@ def test_an_intact_archive_with_other_files_than_the_log_is_not_activated(world:
     """7-Zip finds nothing wrong with an archive of other files; the comparison with the log does."""
     # Arrange: keep the archive of the first files, then make other files the right ones and pack those.
     package = two_versions(world)
-    archive, program = package / "1.0" / "App.7z", package / "1.0" / "App" / "app.exe"
+    archive, program = package / "1.0" / "src" / "App.7z", package / "1.0" / "App" / "app.exe"
     assert do(world, "pack", "tool").ok
     first = archive.read_bytes()
     assert do(world, "switch", "tool", version="1.0").ok
@@ -148,6 +153,7 @@ def test_an_intact_archive_with_other_files_than_the_log_is_not_activated(world:
     assert do(world, "switch", "tool", version="2.0").ok and do(world, "pack", "tool").ok
 
     # Act: the earlier, intact archive takes the place of the right one.
+    archive.parent.mkdir(exist_ok=True)
     archive.write_bytes(first)
     result = do(world, "switch", "tool", version="1.0")
 
@@ -487,18 +493,20 @@ def test_a_packed_folder_kept_elsewhere_installs_into_a_root_without_the_package
     world.engine.yes = True
     assert do(world, "uninstall", "tool", purge=True).ok
     world.fake.urls.clear()
-    good = (backup / "App.7z").read_bytes()
+    good = (backup / "src" / "App.7z").read_bytes()
 
     # A damaged copy leaves nothing in the root.
-    (backup / "App.7z").write_bytes(good[:-20] + b"x" * 20)
+    (backup / "src").mkdir(exist_ok=True)
+    (backup / "src" / "App.7z").write_bytes(good[:-20] + b"x" * 20)
     assert not do(world, "install", str(backup)).ok and not package.exists()
 
     # A good one is unpacked from where it is, stays there, and may be installed again.
-    (backup / "App.7z").write_bytes(good)
+    (backup / "src").mkdir(exist_ok=True)
+    (backup / "src" / "App.7z").write_bytes(good)
     for attempt in ("first", "again"):
         result = do(world, "install", str(backup))
         assert result.ok, (attempt, result.error)
-        assert current(package) == "1.0" and forms(package / "1.0") == "App" and (backup / "App.7z").read_bytes() == good
+        assert current(package) == "1.0" and forms(package / "1.0") == "App" and (backup / "src" / "App.7z").read_bytes() == good
     assert (package / "1.0" / "App" / "app.exe").read_bytes() == b"tool 1.0\n" and forms(backup) == "App.7z"
 
 
@@ -627,9 +635,10 @@ def test_cleanup_keeps_both_copies_when_app_is_not_what_the_archive_holds(world:
     world.publish(name, "2.0")
     assert do(world, "update", f"{name}@2.0").ok and do(world, "pack", name).ok
     package = world.user / name
-    archive, app = package / "1.0" / "App.7z", package / "1.0" / "App"
+    archive, app = package / "1.0" / "src" / "App.7z", package / "1.0" / "App"
     content = archive.read_bytes()
     assert do(world, "switch", name, version="1.0").ok
+    archive.parent.mkdir(exist_ok=True)
     archive.write_bytes(content)
 
     # What happened to App since.
@@ -785,7 +794,8 @@ def test_an_unreadable_hold_file_is_only_a_warning(world: World) -> None:
 def test_pack_replaces_a_damaged_archive(world: World) -> None:
     """`packed` must mean that there is an archive afterwards."""
     package = two_versions(world)
-    (package / "1.0" / "App.7z").write_bytes(b"junk")
+    (package / "1.0" / "src").mkdir(exist_ok=True)
+    (package / "1.0" / "src" / "App.7z").write_bytes(b"junk")
 
     assert do(world, "pack", "tool").details["packed"] == ["1.0"] and forms(package / "1.0") == "App.7z"
 
@@ -828,3 +838,18 @@ def test_only_work_that_failed_is_logged_as_not_completed(fails: bool) -> None:
     lines += log.finish()
 
     assert any("did not complete" in line for line in lines) is fails, lines
+
+
+@pytest.mark.process
+def test_an_archive_in_the_old_place_goes_with_the_new_one_and_other_files_in_src_stay(world: World) -> None:
+    """Once all of ``App`` was compared, neither archive is needed; what the user put into ``src`` is not gupkg's."""
+    # Arrange: a packed version with its archive in both places and an installer beside the new one.
+    package = two_versions(world)
+    assert do(world, "pack", "tool").ok
+    old = package / "1.0"
+    (old / "App.7z").write_bytes((old / "src" / "App.7z").read_bytes())
+    (old / "src" / "setup.exe").write_bytes(b"mine")
+
+    assert do(world, "switch", "tool", version="1.0").ok
+
+    assert not (old / "App.7z").exists() and [item.name for item in (old / "src").iterdir()] == ["setup.exe"]

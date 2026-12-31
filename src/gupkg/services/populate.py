@@ -23,7 +23,9 @@ only when every step succeeded.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 from ..model.manifest import Manifest
 from ..report.events import subprocess_lines
@@ -129,7 +131,9 @@ def populate_git(
     return report
 
 
-def run_custom_populate(context: HookContext, script: str, timeout: float | None = 3600) -> None:
+def run_custom_populate(
+    context: HookContext, script: str, timeout: float | None = 3600, entry: Callable[[ModuleType, HookContext], None] = call_populate,
+) -> None:
     """Run the populate script *script* of a version directory with *context*.
 
     A ``.py`` script is a hook module whose ``populate(ctx)`` receives the context object. Any
@@ -146,6 +150,8 @@ def run_custom_populate(context: HookContext, script: str, timeout: float | None
         The manifest's ``[source] script``, a path below ``pkg.local``.
     timeout : float, optional
         Seconds a non-Python script may run.
+    entry : callable
+        Runs the entry point of a Python script; ``call_cleanup`` makes this the cleanup after a vendor installer.
 
     Raises
     ------
@@ -156,7 +162,7 @@ def run_custom_populate(context: HookContext, script: str, timeout: float | None
     # A Python script is a hook module; its ``populate(ctx)`` receives the context object.
     root = context.paths.version_root
     if script.lower().endswith(".py"):
-        call_populate(load_hook(root, script, context.scope, forbid_track=True), context)
+        entry(load_hook(root, script, context.scope, forbid_track=True), context)
         return
     # Any other script must exist inside the version directory and, in system mode, be admin-only.
     require_trusted_code(context.scope, root)

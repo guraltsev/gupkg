@@ -23,8 +23,9 @@ from ..catalog.stores import connect_stores
 from ..model.plan import PlanStep
 from ..model.scope import Scope
 from ..model.state import PackageFiles, PackageView, VersionState
-from ..model.version import command_name
+from ..model.version import ARCHIVE_NAME, CERTIFICATE_NAME, SRC_NAME, command_name
 from ..report.console import format_bytes
+from ..services.safepath import is_reparse_point
 from .filelog import Difference, FileLogError, compare_app, read_log, skipped_paths
 from .sourcing import SourceCopy, list_copies
 
@@ -73,6 +74,12 @@ def judge_purge(scope: Scope, view: PackageView) -> PurgeReport:
             facts = _judge_version(scope, view, state, steps, verdicts)
             versions.append(facts)
 
+        # What the user keeps in src goes with the folder, also when the version has no files of its own.
+        src, (count, size) = state.path / SRC_NAME, _measure_src(state.path)
+        if count:
+            steps.append(PlanStep(f"{state.name}: {_count(count)} in {src}, {format_bytes(size)}, are deleted too", "remove"))
+            verdicts.append(f"{src} ({_count(count)}, {format_bytes(size)}) is deleted too; gupkg knows of no copy of it.")
+
     # Settings and saves in data are in no archive that gupkg makes.
     data = view.path / "data"
     files, size = _measure(data)
@@ -110,6 +117,10 @@ def _judge_version(scope: Scope, view: PackageView, state: VersionState, steps: 
         verdicts.append(f"{state.name} has a certified copy in {certified[0].source}.")
     elif same:
         verdicts.append(f"{state.name} has a copy in {same[0].source}, but it is not certified: nothing shows that it was packed correctly. `--check` proves it (command above).")
+    elif recoverable and state.manifest.source.on_drive:
+        address = state.manifest.source.download_url
+        steps.append(PlanStep(f"{state.name}: no copy in a connected source; it can be built again only from {address}"))
+        verdicts.append(f"{state.name} can be built again only from {address}; whether that file is still there was not checked.")
     elif recoverable:
         steps.append(PlanStep(f"{state.name}: no copy in a connected source; it has to come from its vendor again, who may not have it any more"))
     else:
@@ -156,6 +167,15 @@ def _changes(state: VersionState, kept: PackageFiles) -> Difference | str | None
         return compare_app(state.path / "App", log, skipped_paths(state.manifest, kept)) if log is not None else "it has no list of its files"
     except (OSError, FileLogError) as error:
         return str(error)
+
+
+def _measure_src(folder: Path) -> tuple[int, int]:
+    """Return the number and the bytes of the files in the ``src`` of a version, without gupkg's own archive and its certificate."""
+    if is_reparse_point(folder / SRC_NAME):
+        return 0, 0
+    count, size = _measure(folder / SRC_NAME)
+    own = [path for path in (folder / SRC_NAME / ARCHIVE_NAME, folder / SRC_NAME / CERTIFICATE_NAME) if path.is_file()]
+    return count - len(own), size - sum(path.stat().st_size for path in own)
 
 
 def _measure(folder: Path) -> tuple[int, int]:

@@ -14,7 +14,7 @@ Usage and API
 -------------
 ``load_hook(root, "pkg.local/name.py", scope)`` imports a hook and checks its API version; in system
 mode it first refuses a folder that is not admin-only (``require_trusted_code``).
-``call_track``, ``call_unpack``, ``call_prepare`` and ``call_populate`` run an entry point
+``call_track``, ``call_unpack``, ``call_prepare``, ``call_populate`` and ``call_cleanup`` run an entry point
 and check what it returns. ``HookContext.to_json()`` is the document a non-Python populate
 script receives on standard input. ``gupkg.hooklib`` re-exports the helpers hooks use.
 
@@ -430,6 +430,24 @@ def call_populate(module: ModuleType, context: HookContext) -> None:
         If the module has no ``populate`` function, or it calls ``sys.exit``.
     """
     _call(module, "populate", context)
+
+
+def call_cleanup(module: ModuleType, context: HookContext) -> None:
+    """Run ``cleanup(ctx)``, which undoes what a vendor installer changed; ``ctx.options`` has ``succeeded`` and ``changes``.
+
+    Parameters
+    ----------
+    module : ModuleType
+        A module returned by ``load_hook``.
+    context : HookContext
+        The context passed to the entry point.
+
+    Raises
+    ------
+    HookError
+        If the module has no ``cleanup`` function, or it calls ``sys.exit``.
+    """
+    _call(module, "cleanup", context)
 
 
 # --- supporting helpers ---

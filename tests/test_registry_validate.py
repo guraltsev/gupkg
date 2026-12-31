@@ -174,6 +174,16 @@ def script_version(root: Path) -> None:
     refingerprint(root, "gizmo/10.02")
 
 
+def file_on_a_drive(root: Path) -> None:
+    """Let ``gizmo/10.02`` name a file in its ``src`` folder, which a repository does not have."""
+    path = root / "gizmo" / "10.02" / "pkg.toml"
+    path.write_text(
+        f'format = 2\nmodes = ["system", "user"]\n[source]\ndownload_url = "$Src/gizmo.zip"\nsha256 = "{"a" * 64}"\nsha256_from = "vendor-sums"\n',
+        encoding="utf-8", newline="\n",
+    )
+    refingerprint(root, "gizmo/10.02")
+
+
 def unpinned_with_hash(root: Path) -> None:
     """List a version that has a hash as unpinned."""
     settings = read_registry_file(root)
@@ -279,6 +289,7 @@ RULES: list[tuple[str, Callable[[Path], None], str]] = [
     ("ignore-checksum", ignore_checksum, "gh/_check_updates:"),
     ("crlf-text", crlf_toml, "has CR line endings"),
     ("backup-file", backup_file, "backup files do not belong"),
+    ("file-on-a-drive", file_on_a_drive, "names a file on a drive"),
     ("script-populated-version", script_version, "populated by the built-in download, not a script"),
     ("unpinned-but-hashed", unpinned_with_hash, "still listed as unpinned"),
     ("unpinned-nothing", unpinned_nothing, "'gizmo/3.0' is listed as unpinned but is not a version directory"),

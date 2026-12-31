@@ -85,7 +85,7 @@ def info_row(view: PackageView, held: Mapping[str, Mapping[str, Sequence[str]]] 
     versions = tuple(
         VersionRow(
             state.name, state.status, tuple(state.problems),
-            INSTALLER_LABEL if state.manifest is not None and state.manifest.source.installer is not None else None,
+            INSTALLER_LABEL if state.manifest is not None and state.manifest.source.runs_installer else None,
         )
         for state in (local.versions if local is not None else ())
     )

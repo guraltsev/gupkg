@@ -9,7 +9,9 @@ installer leaves no `App`, no `current` and no work folder; with the setting fal
 `update --download-only` leaves the version without `App`; an argument that names a place outside the stage (`..`, another drive,
 a UNC path, a relative path, a rooted one-segment path, `%VAR%`, `~`, a device name, a quoted `/D=`) is refused before
 the installer starts, and a value that only starts with the stage path (`<stage>2`) is not inside it; an elevated run refuses an
-installer path that is not admin-only and gives the child only admin-only `PATH` folders; a sandbox without a double reports `needs-real-run`; the installer is never executed for real.
+installer path that is not admin-only and gives the child only admin-only `PATH` folders; a sandbox without a double reports `needs-real-run`; the installer is never executed for real. A local
+installer may have data files with pinned hashes, which stay where they are. What the installer changes outside `App` is noticed: a
+shortcut into the stage is deleted, the package's cleanup script gets the rest, and what is left is named.
 
 Real: the engine, the planner, the unpack services and real folders. Mocked: `FakeSystem` (the installer is a process
 double that writes files into the stage, never a real program).
@@ -19,6 +21,7 @@ Out of scope: Inno Setup itself (job 07 spike S3), the registry keys a real inst
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -33,7 +36,7 @@ from gupkg.report.events import Step, Warning, use_reporter
 from gupkg.selfmgmt.elevation import UntrustedLocationError
 from gupkg.services.artifact import FetchedArtifact
 from gupkg.services.http import Download
-from gupkg.system.port import ProcessResult
+from gupkg.system.port import ProcessResult, ShortcutSpec, Trace
 from tests.support.engine import BASE_URL, World, pkg_text
 
 pytestmark = pytest.mark.unit
@@ -117,6 +120,18 @@ def test_the_installer_gets_a_scrubbed_environment_and_no_input(world: World, mo
     assert "MY_SECRET_TOKEN" not in call.env and "GITHUB_TOKEN" not in call.env
     assert call.input_text is None and "work" in call.env["TEMP"] and call.env["TEMP"] == call.env["TMP"]
     assert Path(call.cwd).name == "installer"
+
+
+def test_the_installer_can_find_the_usual_folders(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without these variables Windows cannot name the folder for all users, and Inno Setup ends with status 4."""
+    monkeypatch.setenv("SystemDrive", "C:")
+    monkeypatch.setenv("APPDATA", "C:\\Users\\me\\AppData\\Roaming")
+    double = publish_installer(world)
+
+    world.one("install", "gimp")
+
+    [call] = double.calls
+    assert call.env["SystemDrive"] == "C:" and call.env["APPDATA"] == "C:\\Users\\me\\AppData\\Roaming"
 
 
 def test_the_label_is_in_the_plan_the_events_and_the_receipt(world: World) -> None:
@@ -564,3 +579,247 @@ def test_a_normal_installer_keeps_the_process_path(tmp_path: Path, monkeypatch: 
     run_installer(world.engine, fetched_for(cached), ["/DIR=$Stage"], stage, work, (), "gimp", "1.0.0")
 
     assert double.calls[0].env["PATH"] == os.pathsep.join([str(first), str(second)])
+
+
+def install_with_warnings(world: World) -> tuple[object, list[str]]:
+    """Install gimp and return the result and the texts of the warnings."""
+    texts: list[str] = []
+
+    class Collect:
+        """Keep the warnings."""
+
+        def handle(self, event: object) -> None:
+            """Keep the text of one warning."""
+            if isinstance(event, Warning):
+                texts.append(event.text)
+
+    with use_reporter(Collect()):
+        result = world.one("install", "gimp")
+    return result, texts
+
+
+# What an installer leaves in the list of installed apps.
+ENTRY = Trace("program", "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Gimp_is1")
+
+# A variable that is there before and that the installer changes.
+VARIABLE = Trace("environment", "HKCU:\\Environment\\Path")
+
+
+class Littering(InstallerDouble):
+    """Play an installer that also makes a shortcut and an entry in the list of installed apps, and changes a variable."""
+
+    def __init__(self, world: World, **options) -> None:
+        super().__init__(**options)
+        self.world = world
+        self.link, self.foreign = world.base / "Desktop" / "Gimp.lnk", world.base / "Desktop" / "Shop.lnk"
+        world.fake.traces[VARIABLE] = "C:\\Windows"
+
+    def __call__(self, call) -> ProcessResult:
+        """Litter, then install."""
+        stage = next(part for part in call.argv if part.startswith("/DIR="))[len("/DIR="):]
+        self.world.fake.write_shortcut(self.link, ShortcutSpec(f"{stage}\\gimp.exe"))
+        self.world.fake.write_shortcut(self.foreign, ShortcutSpec("C:\\Shop\\shop.exe"))
+        self.world.fake.traces[ENTRY] = "GIMP 1.0"
+        self.world.fake.traces[VARIABLE] = "C:\\Windows;C:\\secret"
+        return super().__call__(call)
+
+
+def test_changes_outside_the_app_are_noticed(world: World) -> None:
+    """A shortcut into the stage would lead nowhere and is deleted; every other change stays and is named in a warning."""
+    world.fake.traces[Trace("folder", "C:\\Old")] = ""
+    double = publish_installer(world, double=Littering(world))
+
+    result, texts = install_with_warnings(world)
+
+    assert result.ok and double.link not in world.fake.shortcuts() and double.foreign in world.fake.shortcuts()
+    [report] = [text for text in texts if "changed while the installer" in text]
+    assert "HKCU:\\Environment\\Path" in report and "secret" not in report
+    assert "Gimp_is1 (GIMP 1.0)" in report and "Shop.lnk" in report and "Old" not in report and "Gimp.lnk" not in report
+
+
+@pytest.mark.parametrize("returncode", [pytest.param(0, id="succeeds"), pytest.param(3, id="fails")])
+def test_the_cleanup_script_gets_the_changes_and_what_it_undoes_is_not_reported(world: World, returncode: int) -> None:
+    """It runs after a failed installer too, because that leaves things behind as well."""
+    # Arrange: a package whose cleanup script undoes everything that it is told of.
+    publish_installer(world, double=Littering(world, returncode=returncode), source=RUN + 'cleanup = "pkg.local/cleanup.ps1"\n')
+    script = world.user / "gimp" / "1.0.0" / "pkg.local" / "cleanup.ps1"
+    script.parent.mkdir()
+    script.write_text("# played by the double", encoding="utf-8")
+    seen: list[dict] = []
+
+    def _clean(call) -> ProcessResult:
+        """Undo every change."""
+        seen.append(json.loads(call.input_text)["options"])
+        for change in seen[-1]["changes"]:
+            world.fake.traces.pop(Trace(change["kind"], change["where"]), None)
+            if not change["new"]:
+                world.fake.traces[VARIABLE] = "C:\\Windows"
+            if change["kind"] == "shortcut":
+                world.fake.delete_shortcut(Path(change["where"]))
+        return ProcessResult(0, "")
+
+    world.fake.processes["cleanup.ps1"] = _clean
+
+    # Act.
+    result, texts = install_with_warnings(world)
+
+    # Assert: it knew how the installer ended and what changed, and nothing is left to report.
+    assert result.ok == (returncode == 0)
+    [report] = seen
+    assert report["succeeded"] == (returncode == 0)
+    assert {"kind": "program", "where": ENTRY.where, "detail": "GIMP 1.0", "new": True} in report["changes"]
+    assert {"kind": "environment", "where": VARIABLE.where, "detail": "C:\\Windows;C:\\secret", "new": False} in report["changes"]
+    assert not any("changed while the installer" in text for text in texts)
+
+
+def test_an_installer_that_needs_administrator_rights_is_explained(world: World) -> None:
+    """Windows only gives a number, and gupkg never elevates itself."""
+    publish_installer(world)
+
+    def _refuse(call) -> ProcessResult:
+        """Fail as Windows does."""
+        raise OSError(22, "The requested operation requires elevation", None, 740)
+
+    world.fake.processes[SETUP] = _refuse
+
+    result = world.one("install", "gimp")
+
+    assert not result.ok and "administrator rights" in result.error["message"]
+
+
+def test_a_python_cleanup_script_that_fails_is_a_warning(world: World) -> None:
+    """The program is complete, so it is installed; the user reads what the script said and what is left."""
+    publish_installer(world, double=Littering(world), source=RUN + 'cleanup = "pkg.local/cleanup.py"\n')
+    script = world.user / "gimp" / "1.0.0" / "pkg.local" / "cleanup.py"
+    script.parent.mkdir()
+    script.write_text(
+        "PKG_MODULE_API = 2\n\n\ndef cleanup(ctx):\n    raise RuntimeError(str(len(ctx.options['changes'])) + ' are too many')\n", encoding="utf-8",
+    )
+
+    result, texts = install_with_warnings(world)
+
+    assert result.ok, result.error
+    assert any("3 are too many" in text for text in texts) and any("Gimp_is1" in text for text in texts)
+
+
+def publish_local(world: World) -> tuple[InstallerDouble, Path]:
+    """Publish gimp from an installer on a drive that has a data file beside it; return the installer's double and the drive."""
+    drive = world.base / "drive with space"
+    drive.mkdir()
+    (drive / SETUP).write_bytes(b"MZ setup")
+    (drive / "setup-1.bin").write_bytes(b"data")
+    url = (drive / SETUP).as_uri()
+    world.fake.add_url(url, b"MZ setup")
+    folder = world.user / "gimp" / "1.0.0"
+    folder.mkdir(parents=True)
+    source = RUN + f'files = {{ "setup-1.bin" = "{hashlib.sha256(b"data").hexdigest()}" }}\ntimeout_minutes = 90\n'
+    (folder / "pkg.toml").write_text(pkg_text(url, sha256=hashlib.sha256(b"MZ setup").hexdigest(), source=source), encoding="utf-8")
+    double = InstallerDouble()
+    world.fake.processes[SETUP] = double
+    return double, drive
+
+
+def test_an_installer_with_data_files_runs_beside_them(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tens of gigabytes are not copied first; the longer limit of the package applies."""
+    double, drive = publish_local(world)
+    limits: list[float | None] = []
+    real = world.fake.run
+    monkeypatch.setattr(world.fake, "run", lambda *args, **options: (limits.append(options.get("timeout")), real(*args, **options))[1])
+
+    result = world.one("install", "gimp")
+
+    assert result.ok, result.error
+    assert double.calls[0].argv[0] == str(drive / SETUP) and limits == [90 * 60]
+
+
+@pytest.mark.parametrize("fault", ["changed", "missing"], ids=["changed", "missing"])
+def test_a_data_file_that_is_not_the_pinned_one_stops_the_install(world: World, fault: str) -> None:
+    """Its contents are installed too, so it is held to its hash like the installer."""
+    double, drive = publish_local(world)
+    if fault == "changed":
+        (drive / "setup-1.bin").write_bytes(b"other")
+    else:
+        (drive / "setup-1.bin").unlink()
+
+    result = world.one("install", "gimp")
+
+    assert not result.ok and "setup-1.bin" in result.error["message"] and double.calls == []
+
+
+@pytest.mark.parametrize(("line", "where"), [
+    pytest.param('files = { "a.bin" = "12" }', "files.a.bin", id="bad-hash"),
+    pytest.param(f'files = {{ "../a.bin" = "{"0" * 64}" }}', "'../a.bin'", id="outside"),
+    pytest.param(f'files = {{ "a.bin" = "{"0" * 64}" }}', "file://", id="not-local"),
+    pytest.param("timeout_minutes = 0", "timeout_minutes", id="no-time"),
+    pytest.param("timeout_minutes = 1201", "timeout_minutes", id="too-long"),
+    pytest.param('cleanup = "C:/x.ps1"', "source.installer.cleanup", id="script-elsewhere"),
+])
+def test_a_wrong_installer_table_is_refused(world: World, line: str, where: str) -> None:
+    """The message names the key, and the installer is not started."""
+    double = publish_installer(world, source=RUN + line + "\n")
+
+    result = world.one("install", "gimp")
+
+    assert not result.ok and where in result.error["message"] and double.calls == []
+
+
+def test_only_folders_around_a_deleted_shortcut_are_deleted(world: World, tmp_path: Path) -> None:
+    """A new folder that is empty may be the user's own, made while a long installation ran."""
+    # Arrange: the installer makes a group with a shortcut, and the user makes a folder.
+    group, own = tmp_path / "Menu" / "Gimp", tmp_path / "Menu" / "My folder"
+    double = publish_installer(world)
+
+    def _install(call) -> ProcessResult:
+        """Install, and make both folders."""
+        group.mkdir(parents=True)
+        own.mkdir()
+        for folder in (group, own):
+            world.fake.traces[Trace("shortcut", str(folder))] = ""
+        stage = next(part for part in call.argv if part.startswith("/DIR="))[len("/DIR="):]
+        world.fake.write_shortcut(group / "Gimp.lnk", ShortcutSpec(f"{stage}\\gimp.exe"))
+        return double(call)
+
+    world.fake.processes[SETUP] = _install
+
+    # Act.
+    assert world.one("install", "gimp").ok
+
+    # Assert.
+    assert not group.exists() and own.is_dir()
+
+
+def test_a_look_that_fails_does_not_hide_how_the_installer_ended(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user needs the reason of the installer; that the changes are unknown is a warning."""
+    double = publish_installer(world, double=InstallerDouble(timeout=True))
+    real = world.fake.footprint
+
+    def _footprint() -> dict[Trace, str]:
+        """Fail once the installer has run."""
+        if double.calls:
+            raise OSError("unreadable")
+        return real()
+
+    monkeypatch.setattr(world.fake, "footprint", _footprint)
+
+    result, texts = install_with_warnings(world)
+
+    assert not result.ok and "did not finish" in result.error["message"]
+    assert any("unreadable" in text for text in texts)
+
+
+def test_an_elevated_run_checks_and_runs_copies_of_the_data_files(tmp_path: Path) -> None:
+    """The originals stay on a drive where a standard user could exchange them after the check, so they are not what runs."""
+    world, cached, work, stage = direct_world(tmp_path, elevated=True)
+    double = InstallerDouble()
+    world.fake.processes[SETUP.lower()] = double
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    (drive / "setup-1.bin").write_bytes(b"data")
+
+    run_installer(
+        world.engine, fetched_for(cached), ["/DIR=$Stage"], stage, work, (), "gimp", "1.0.0",
+        beside=drive / SETUP, files={"setup-1.bin": hashlib.sha256(b"data").hexdigest()},
+    )
+
+    assert Path(double.calls[0].argv[0]) == work / "installer" / SETUP
+    assert (work / "installer" / "setup-1.bin").read_bytes() == b"data"

@@ -5,7 +5,7 @@ A version folder holds its files as ``App`` (ready), as ``App.7z`` (packed), or 
 
 Usage and API
 -------------
-``pack_app(...)`` writes ``App.7z`` beside ``App`` and deletes nothing. ``unpack_app(...)`` makes ``App`` from it and deletes nothing.
+``pack_app(...)`` writes ``src\\App.7z`` and deletes nothing. ``unpack_app(...)`` makes ``App`` from it and deletes nothing.
 ``settle_copies(...)`` and ``drop_app(...)`` are the only code that deletes a version's files while gupkg keeps the version: the first
 deletes the copy that is not needed of two good ones, the second an ``App`` that the vendor still has. ``dictionary_size`` and ``list_app`` are shared with ``gupkg.packing``.
 
@@ -30,7 +30,8 @@ from pathlib import Path
 
 from ..catalog.local import DATA_DIR_NAME
 from ..model.state import PackageFiles, VersionState, path_matcher
-from ..model.version import ARCHIVE_NAME, command_name
+from ..model.version import ARCHIVE_NAME, SRC_NAME, command_name
+from ..payload import archive_of, drop_empty_src
 from ..report.events import Progress, Step, Warning, emit, phase
 from ..services.safepath import UnsafePath, check_member_set, is_reparse_point, remove_tree
 from ..services.unpack import LOCAL_ARCHIVE_LIMITS, UnpackPlan, unpack_artifact
@@ -93,7 +94,7 @@ def pack_app(
     engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, *, into: Path | None = None,
     level: str = DEFAULT_PACK_LEVEL,
 ) -> int:
-    """Compress the ``App`` of a version into ``App.7z`` beside it, or in another folder, and return the size of the archive.
+    """Compress the ``App`` of a version into its ``src\\App.7z``, or into that of another folder, and return the size of the archive.
 
     Nothing is deleted. Persisted data is not packed, because it lives in ``data``, and neither are markers, which are created again.
 
@@ -145,7 +146,8 @@ def pack_app(
 
         # Compress in the work folder, so that a file named App.7z is always complete, and prove the result against the log.
         work.mkdir()
-        made = (into or work) / ARCHIVE_NAME
+        made = archive_of(into or work)
+        made.parent.mkdir()
         unpacked = sum(item.size for item in files.values())
         dictionary = dictionary_size(unpacked, engine.system.physical_memory(), PACK_LEVELS[level].dictionary_mb)
         emit(Step(f"compressing {len(files)} files ({describe_level(level, dictionary)})"))
@@ -157,13 +159,18 @@ def pack_app(
             raise PackError(f"files of {name} {version} changed while it was being packed; close the program and pack again. Nothing was kept")
         if into is not None:
             return made.stat().st_size
-        engine.replace(made, version_dir / ARCHIVE_NAME)
+        place = version_dir / SRC_NAME
+        if is_reparse_point(place):
+            raise PackError(f"{place} is a link; refusing to write through it")
+        place.mkdir(exist_ok=True)
+        engine.replace(made, place / ARCHIVE_NAME)
     except (OSError, SevenZipError, DamagedArchive) as error:
         raise PackError(f"{name} {version} was not packed: {error}") from error
     finally:
         remove_tree(work)
+        drop_empty_src(version_dir)
     _note_proof(package_path, version)
-    return (version_dir / ARCHIVE_NAME).stat().st_size
+    return archive_of(version_dir).stat().st_size
 
 
 def unpack_app(
@@ -202,7 +209,7 @@ def unpack_app(
         If 7-Zip cannot unpack the archive or the disk has too little space.
     """
     version, version_dir, skip = state.name, state.path, skipped_paths(state.manifest, kept)
-    archive = archive or version_dir / ARCHIVE_NAME
+    archive = archive or archive_of(version_dir)
     require_trusted_tools(engine, engine.seven_zip_path())
     work_root = require_work_folder(engine, package_path / DATA_DIR_NAME / "work")
     work = work_root / scratch_name("unpack")
@@ -283,7 +290,7 @@ def settle_copies(
         If a file cannot be read, or the copy cannot be deleted (it is then unchanged).
     """
     version, skip = state.name, skipped_paths(state.manifest, kept)
-    app, archive = state.path / "App", state.path / ARCHIVE_NAME
+    app, archive = state.path / "App", archive_of(state.path)
     work_root = require_work_folder(engine, package_path / DATA_DIR_NAME / "work")
     log, why = settled_log(package_path, version, skip)
     if log is None:
@@ -306,6 +313,11 @@ def settle_copies(
         return Settled(None, f"both App and {ARCHIVE_NAME} are kept, because files of App differ from the installed ones ({changed}); {hint}")
     if damage is not None or needs_app:
         discard(archive, work_root, engine.replace)
+
+        # A second archive, in the place that gupkg used before, is as redundant: every file of App was compared with the log.
+        if needs_app and state.path / ARCHIVE_NAME != archive and (state.path / ARCHIVE_NAME).is_file():
+            discard(state.path / ARCHIVE_NAME, work_root, engine.replace)
+        drop_empty_src(state.path)
         return Settled(ARCHIVE_NAME, f"it was damaged ({damage})" if damage is not None else "the version is unpacked")
     _delete_app(engine, package_path, state, kept, work_root)
     return Settled("App", f"its files are in {ARCHIVE_NAME}")
@@ -567,7 +579,7 @@ def prove(tool: SevenZip, archive: Path, files: Mapping[str, FileRecord], *, lis
 
 def _state_of_copies(version_dir: Path) -> dict[str, object]:
     """Return what a proof holds for: the size and time of the archive, and the hash of the log."""
-    status = (version_dir / ARCHIVE_NAME).stat()
+    status = archive_of(version_dir).stat()
     return {
         "size": status.st_size, "mtime_ns": status.st_mtime_ns,
         "log_sha256": hashlib.sha256((version_dir / LOG_NAME).read_bytes()).hexdigest(),

@@ -97,7 +97,7 @@ def test_cleanup_reads_the_copy_in_a_source_before_it_relies_on_it(cli_world: Cl
     """A shipped ``App`` whose copy is damaged is the last good one, and stays."""
     cli_world.publish_shipped("tool", "1.0", files={"app.exe": "old"})
     run(cli_world, "install", "tool")
-    archive = copy_out(cli_world, tmp_path / "games") / "1.0" / "App.7z"
+    archive = copy_out(cli_world, tmp_path / "games") / "1.0" / "src" / "App.7z"
     cli_world.publish("tool", "2.0")
     run(cli_world, "update", "tool@2.0")
     archive.write_bytes(archive.read_bytes()[:20])
@@ -115,7 +115,7 @@ def test_a_list_of_files_without_the_archive_is_no_copy(cli_world: CliWorld, tmp
     cli_world.publish("tool", "1.0")
     run(cli_world, "install", "tool")
     package = copy_out(cli_world, tmp_path / "games")
-    (package / "1.0" / "App.7z").unlink()
+    (package / "1.0" / "src" / "App.7z").unlink()
 
     said = run(cli_world, "pkg", "pack", "tool", "-o", "games", code=3)
 
@@ -128,7 +128,7 @@ def test_missing_files_come_from_the_next_source_when_a_copy_is_damaged(cli_worl
     # Arrange: two copies of 1.0, which has no address; its App is then cleaned away.
     cli_world.publish_shipped("tool", "1.0", files={"app.exe": "old"})
     run(cli_world, "install", "tool")
-    first = copy_out(cli_world, tmp_path / "first") / "1.0" / "App.7z"
+    first = copy_out(cli_world, tmp_path / "first") / "1.0" / "src" / "App.7z"
     copy_out(cli_world, tmp_path / "second")
     cli_world.publish("tool", "2.0")
     run(cli_world, "update", "tool@2.0")
@@ -137,7 +137,7 @@ def test_missing_files_come_from_the_next_source_when_a_copy_is_damaged(cli_worl
 
     said = run(cli_world, "switch", "tool", "1.0")
 
-    assert text_of(cli_world) == "old" and str(first.parent) in said
+    assert text_of(cli_world) == "old" and str(first.parents[1]) in said
 
 
 @pytest.mark.process
@@ -324,13 +324,13 @@ def test_a_named_version_comes_from_the_next_source_or_the_vendor_when_a_copy_is
     cli_world.registry({"tool": {"tracker": _RECIPE}})
     cli_world.announce("tool", "2.0")
     run(cli_world, "install", "tool")
-    archives = [copy_out(cli_world, tmp_path / name) / "2.0" / "App.7z" for name in ("first", "second")]
+    archives = [copy_out(cli_world, tmp_path / name) / "2.0" / "src" / "App.7z" for name in ("first", "second")]
     run(cli_world, "uninstall", "tool", "--purge", "--yes")
     archives[0].write_bytes(archives[0].read_bytes()[:20])
 
     # Act and assert: the second source, then the vendor; each damaged copy is named.
     said = run(cli_world, "install", "tool@2.0")
-    assert str(archives[0].parent) in said and str(tmp_path / "second") in said
+    assert str(archives[0].parents[1]) in said and str(tmp_path / "second") in said
     run(cli_world, "uninstall", "tool", "--purge", "--yes")
     archives[1].write_bytes(archives[1].read_bytes()[:20])
     run(cli_world, "install", "tool@2.0")
@@ -451,9 +451,9 @@ def test_the_sync_of_the_manager_reads_the_folders_too(cli_world: CliWorld, tmp_
     run(cli_world, "source", "remove", "main")
     run(cli_world, "source", "add", "games", str(tmp_path / "games"))
     version = tmp_path / "games" / "later" / "1.0"
-    version.mkdir(parents=True)
+    (version / "src").mkdir(parents=True)
     (version / "pkg.toml").write_text("format = 2\n", encoding="utf-8")
-    (version / "App.7z").write_bytes(b"x")
+    (version / "src" / "App.7z").write_bytes(b"x")
 
     run(cli_world, "registry", "sync")
 

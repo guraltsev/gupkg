@@ -42,7 +42,7 @@ def archive(cli_world: CliWorld, tmp_path: Path) -> Path:
     said(cli_world, "install", "game")
     said(cli_world, "source", "add", "games", str(tmp_path / "Games"))
     said(cli_world, "pkg", "pack", "game", "-o", "games")
-    return tmp_path / "Games" / "game" / "1.0" / "App.7z"
+    return tmp_path / "Games" / "game" / "1.0" / "src" / "App.7z"
 
 
 def check(world: CliWorld, code: int = 0) -> str:
@@ -117,13 +117,13 @@ def test_what_is_in_no_copy_is_named(cli_world: CliWorld, archive: Path) -> None
 def test_what_is_no_known_copy_leaves_the_version_lost(cli_world: CliWorld, archive: Path, case: str, words: str) -> None:
     """A folder with the right number is not enough, and a drive that is away is not counted."""
     if case == "other-files":
-        log = archive.with_name("App.files")
+        log = archive.parents[1] / "App.files"
         text = log.read_text(encoding="utf-8").splitlines()
         log.write_text("\n".join((text[0], "0" * 64 + text[1][64:])) + "\n", encoding="utf-8", newline="\n")
     elif case == "no-archive":
         archive.unlink()
     else:
-        archive.parents[2].rename(archive.parents[3] / "Away")
+        archive.parents[3].rename(archive.parents[4] / "Away")
 
     text = asked(cli_world)
 
@@ -148,3 +148,27 @@ def test_the_same_files_under_another_number_are_a_copy(cli_world: CliWorld, tmp
 def test_check_needs_a_source_to_read(cli_world: CliWorld, words: tuple[str, ...]) -> None:
     """Without a source there is no copy to check."""
     assert "--check takes names of packages and -o" in said(cli_world, "pkg", "pack", *words, code=2)
+
+
+def test_the_files_in_src_are_named_before_they_are_deleted(cli_world: CliWorld) -> None:
+    """An installer that the user keeps in the root is in no copy that gupkg knows of."""
+    cli_world.publish_shipped("game", "1.0", files={"app.exe": "game"})
+    said(cli_world, "install", "game")
+    src = cli_world.user / "game" / "1.0" / "src"
+    src.mkdir()
+    (src / "setup.exe").write_text("installer", encoding="utf-8")
+
+    text = asked(cli_world)
+
+    assert f"{src} (1 file," in text and "gupkg knows of no copy of it" in text
+
+
+def test_an_archive_behind_a_link_is_no_copy(cli_world: CliWorld, archive: Path) -> None:
+    """The link may lead to the very files that the purge deletes."""
+    src, moved = archive.parent, archive.parents[4] / "Elsewhere"
+    src.rename(moved)
+    cli_world.fake.create_junction(src, moved)
+
+    text = asked(cli_world)
+
+    assert "lost for good" in text and "has a copy" not in text and "certified copy" not in text

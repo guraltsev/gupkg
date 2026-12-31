@@ -143,6 +143,8 @@ def validate_registry(root: Path) -> ValidationReport:
                         problems.append(f"{key}: sha256 has no sha256_from provenance")
                 elif source.populate == "script":
                     problems.append(f"{key}: a registry version is populated by the built-in download, not a script")
+                if source.on_drive:
+                    problems.append(f"{key}: download_url names a file on a drive, which nobody else has")
             problems.extend(_launcher_problems(key, child))
             # The fingerprint stored in the registry file must match the files on disk.
             published = fingerprints.get(key)

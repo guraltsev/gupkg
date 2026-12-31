@@ -15,7 +15,8 @@ joins a relative path to a root and proves that the result is inside the root
 without crossing a link. ``safe_file_name(name)`` turns an untrusted file name (a
 ``Content-Disposition`` value, the last URL segment) into a harmless one.
 ``is_reparse_point(path)`` and ``remove_tree(path)`` handle links without following
-them.
+them. ``is_connected(path)`` tells a folder that does not exist yet from one on a
+drive that is unplugged.
 
 Implementation Approach
 -----------------------
@@ -194,6 +195,25 @@ def is_reparse_point(path: Path) -> bool:
     if stat.S_ISLNK(status.st_mode):
         return True
     return bool(getattr(status, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def is_connected(path: Path) -> bool:
+    """Return whether the drive or network share that holds *path* is there; *path* itself need not exist.
+
+    Parameters
+    ----------
+    path : Path
+        An absolute path.
+
+    Returns
+    -------
+    bool
+        ``False`` when the drive letter or share is missing, or when a folder on the way is a link to nothing. A drive that is
+        mounted in a folder leaves such a link behind when it is unplugged.
+    """
+    # The nearest thing that is there decides: a folder can be used, a link to nothing cannot.
+    nearest = next((folder for folder in (path, *path.parents) if os.path.lexists(folder)), None)
+    return nearest is not None and nearest.exists()
 
 
 def confine(root: Path, relative: str, *, allow_link_leaf: bool = False) -> Path:

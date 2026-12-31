@@ -96,11 +96,11 @@ never starts an elevated copy of itself, so none of these messages can be answer
 | `app-build-failed`: `... ships its App and has nothing to populate it from` | A shipped version with no `App` and no way to recover it. Restore the files. |
 | `unpack-failed` | The archive was refused or damaged: an entry that leaves `App`, a link, a device or stream name, encryption, or more than the entry, size or nesting limits (the message names it); or `require` files are missing. Do not extract it by hand into `App`. |
 | `not-packed`: `... its files differ from the installed ones` | `App` holds something that was not installed. If it is data, move it with `gupkg pkg persist`; if you changed it on purpose, `gupkg pkg accept NAME@VERSION`; if it is damage, `gupkg install NAME@VERSION --refresh`. Then pack again. |
-| `damaged-archive`: `... App.7z does not hold the files that were packed` | The archive of an old version is damaged. The active version was not changed. If the version can be downloaded, delete its `App.7z` and run the command again. |
+| `damaged-archive`: `... App.7z does not hold the files that were packed` | The archive of an old version is damaged. The active version was not changed. If the version can be downloaded, delete its `App.7z` (in `src`) and run the command again. |
 | `... is in use or cannot be changed; close the program ...` | A program from that `App` is running (or its folder is protected). Nothing was deleted. Close it, its launcher and its tray icon, and run the command again. |
 | `package-files`: `... persist.toml ...` | The list of a package's data folders cannot be read, so nothing is replaced or deleted. Correct the file named in the message; `gupkg pkg persist` writes `format = 1` and `persist = [...]`. |
 | `update` stays on a version though a newer one is here | You went back from it, so `update` waits for something newer. `gupkg update NAME@VERSION` takes it. |
-| `archive-not-found`: `... the archive ... is in no store` | A version packed with `-o` has no `App`, and no folder of the setting `store.paths` has its archive. The message lists the folders it looked in and those that are not connected. Connect the drive or correct the setting. An administrator does not see drives that were mapped in a normal session. |
+| `archive-not-found`: `... cannot be unpacked: ...` | The file that `download_url` names (`$Src/`, `source:` or `store:`) is not there, or an installer lacks a file of `[source.installer] files`. The message lists the folders it looked in and those that are not connected. Connect the drive or correct the list of sources (`gupkg source list`). An administrator does not see drives that were mapped in a normal session. |
 | `checksum-changed`: `... changed or is damaged: its SHA-256 is ..., but pkg.toml names ...` | No store has the archive this version was packed into, but one has another file of that name. gupkg never deletes it; restore the archive from a backup or pack the game again. |
 | `prepare-failed` | A `[[prepare]]` step failed (`rename` and `copy` need exactly one match and never overwrite). The staged `App` was deleted; nothing is half-installed. |
 | `track-failed` / `network-error` | The tracker could not read its source (offline, a changed page, a rate limit; set `GITHUB_TOKEN` for GitHub). Nothing was written. A regular-expression that exceeds its deadline is reported with the pattern and address. |
@@ -131,6 +131,17 @@ never starts an elevated copy of itself, so none of these messages can be answer
 | `[gupkg] The gupkg ... cannot handle this package; trying the next one.` | Exit code 6 from the gupkg the launcher tried first: it went on to the next one (bundled copy, `gupkg-location`, `PATH`). Update gupkg (`gupkg self update`). |
 | `gupkg-bootstrap`: `No version directory ... was found` / `refusing an existing C:\opt that is not admin-only` | The ZIP or folder is not a gupkg distribution, or `C:\opt` was created by someone else. Fix its permissions or use the right ZIP. |
 | A package launcher misbehaves with `%`, `^` or `"` in an argument | The launchers forward arguments through `cmd.exe`, which expands `%` and treats `^` and quotes specially. Run `gupkg ...` directly for such arguments, and avoid these characters in launcher arguments. |
+
+### Vendor installers (`installer-failed`, exit 3)
+
+| Message | What it means and what to do |
+| --- | --- |
+| `did not finish within N seconds` | It is slow, or it waits for an answer. Raise `timeout_minutes` in `[source.installer]`, or look for the argument that makes it silent ([installers.md](installers.md)). |
+| `cannot be unpacked (status ...)` | `extract = true` reads Inno Setup installers up to version 6.0.5. Use `run` for another one ([installers.md](installers.md)). |
+| `left out, install them yourself if the program asks for them` | Not an error: setups of DirectX or Visual C++ came with the program and were not run. |
+| `starts only with administrator rights` | Try `/CURRENTUSER` if it is an Inno Setup installer, or run gupkg as administrator for a program for all users. |
+| `these places outside App changed while the installer of ... ran` | A warning. The program is installed; a cleanup script can undo the changes. |
+| `the data file ... is missing` / `has the SHA-256 ...` | The drive is not connected, or the file is not the one that `files` in `pkg.toml` pins. |
 
 ### Settings and registries
 
