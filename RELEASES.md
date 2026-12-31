@@ -99,6 +99,7 @@ row.
 
 | Version | Commit | Date | SHA-256 | Notes |
 |---|---|---|---|---|
+| 1.1.29 | `4d63a5a00c44f1e621e751efb391b8b156666b6a` | 2026-12-31 | 095dc78b8851c99faa94552b6a245a46268ea9a16659b173ec879cb661c4acb8 | GOG and Inno Setup installers are unpacked without running them; App.7z and installers live in src; named sources in download_url |
 | 1.1.28 | `199da064b647eb53efa11784c6fdb6f27ec95996` | 2026-12-31 | 29a0025b4f7122f851fd24dbc4af9751f8b45c1c58fe7007ad686288446b3a19 | purge names other copies; certified copies in a source (App.certificate, --check) |
 | 1.1.27 | `d0147277d6f24db1b50e8b130bcf25e3e0a8ca28` | 2026-12-30 | 684585320e15cb82cc8c51671cae959d4d4cb4d14743dcbfbb2e70d1d518f75c | pkg pack: --level (store, fast, normal, high, max; default now normal) and --test, which tries every level on a sample and suggests one |
 | 1.1.26 | `557a5a01b79207e86c4f77bd2f244b42b39de044` | 2026-12-27 | dd06bc9aa114815db97976beab30a914b941221f1b54f333a529570d49f9b5bd | The log of a run that finds no package goes to the root it acts on |
