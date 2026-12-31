@@ -25,7 +25,7 @@ from gupkg_ui.follow import EventStream
 from gupkg_ui.render import EventRenderer, Note, verdict_lines
 from gupkg_ui.screens.modals import ConfirmScreen
 from gupkg_ui.screens.run import MAX_LOG_LINES, RunScreen
-from tests.support.ui import FakeGupkg, entry, fixture_json, list_doc, registry_doc, result
+from tests.support.ui import FakeGupkg, entry, fixture_json, list_doc, purge_plan, registry_doc, result
 from tests.support.ui_screens import has, open_browser, run_app, screen_text, update_run, wait_for
 
 pytestmark = pytest.mark.process
@@ -621,6 +621,24 @@ def test_dialogs_answer_only_to_explicit_keys(tmp_path: Path, recorded_fake: Fak
 
     (call,) = [item for item in recorded_fake.calls() if item["key"] == "uninstall"]
     assert call["targets"] == ["alpha"] and "--yes" in call["options"] and "--no-input" in call["options"] and "--purge" not in call["options"]
+
+
+def test_the_purge_question_shows_the_other_copies(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """``X`` in the package view looks for copies first and shows them in the question; ``n`` deletes nothing."""
+    recorded_fake.respond("uninstall:plan", doc=purge_plan("alpha"))
+
+    async def scenario(app, pilot) -> None:
+        """Open the package and ask for a purge."""
+        await wait_for(pilot, lambda: has(app, "Registry versions"), "the package view")
+        await pilot.press("X")
+        await wait_for(pilot, lambda: has(app, "Delete alpha and ALL its data?"), "the question")
+        assert has(app, "1.0 has a certified copy in games.") and has(app, "1.0: the same files are in games")
+        await pilot.press("n")
+        await wait_for(pilot, lambda: not has(app, "Delete alpha and ALL its data?"), "the question to close")
+
+    run_app(tmp_path, recorded_fake, scenario, program="tui")
+
+    assert [call["key"] for call in recorded_fake.calls()] == ["uninstall:plan"]
 
 
 def test_a_registry_that_was_never_downloaded_is_announced_in_the_hint_line_and_the_status_line(tmp_path: Path, recorded_fake: FakeGupkg) -> None:

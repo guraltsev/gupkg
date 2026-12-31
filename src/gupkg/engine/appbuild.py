@@ -58,7 +58,7 @@ from ..model.checksum import (
 from ..model.manifest import INSTALLER_LABEL, Manifest
 from ..model.scope import Scope
 from ..model.state import PackageView
-from ..model.version import ARCHIVE_NAME, MANIFEST_NAME
+from ..model.version import ARCHIVE_NAME, CERTIFICATE_NAME, MANIFEST_NAME
 from ..system.port import Mode
 from ..report.events import Prompt, Step, Warning, emit, phase
 from ..services.artifact import ArchiveNotFound, fetch_artifact, fetch_store_archive, reverify
@@ -695,7 +695,7 @@ def _inputs(version_dir: Path) -> list[str]:
     """
     names: list[str] = []
     for entry in sorted(os.scandir(version_dir), key=lambda item: item.name):
-        if entry.name.casefold() in ("app", "app.info", ".gupkg", LOG_NAME.casefold(), ARCHIVE_NAME.casefold()):
+        if entry.name.casefold() in ("app", "app.info", ".gupkg", LOG_NAME.casefold(), ARCHIVE_NAME.casefold(), CERTIFICATE_NAME.casefold()):
             continue
         names.append(entry.name)
         if entry.name == "pkg.local" and entry.is_dir(follow_symlinks=False):

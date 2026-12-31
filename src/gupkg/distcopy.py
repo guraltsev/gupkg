@@ -184,7 +184,7 @@ def copy_distribution(
         # Copy the source tree into the staging folder, translating a mid-copy change into a refusal.
         staged.mkdir(parents=True)
         try:
-            marked, count = _copy_tree(source, staged, limits, skip=frozenset({"app.7z"}) if leave_archive else frozenset())
+            marked, count = _copy_tree(source, staged, limits, skip=frozenset({"app.certificate", *(("app.7z",) if leave_archive else ())}))
         except (FileNotFoundError, NotADirectoryError) as error:
             # Something that was listed is gone or is not what it was: the source changed while it was being read.
             raise DistributionRefused(f"{source} changed while it was being read ({error}); refusing the copy") from error
@@ -252,7 +252,7 @@ def copy_definition(source: Path, target: Path, *, limits: CopyLimits = CopyLimi
         If a file cannot be read or written.
     """
     target.mkdir()
-    return _copy_tree(source, target, limits, skip=frozenset({"app", "app.7z", "app.files", "app.info"}))[1]
+    return _copy_tree(source, target, limits, skip=frozenset({"app", "app.7z", "app.files", "app.info", "app.certificate"}))[1]
 
 
 def _name_problem(name: str) -> str | None:
@@ -378,12 +378,13 @@ def _is_marked(path: Path) -> bool:
 def _contains(existing: Path, copy: Path) -> bool:
     """Return whether *existing* holds every file of *copy* with the same content (it may hold more).
 
-    What gupkg writes about ``App`` differs between two installs of one version, so ``App.files`` and ``App.info`` do not count.
+    What gupkg writes about ``App`` differs between two installs of one version, so ``App.files`` and ``App.info`` do not count,
+    and neither does the certificate of an archive in a source.
     """
     for folder, _, files in os.walk(copy):
         relative = Path(folder).relative_to(copy)
         for name in files:
-            if Path(folder) == copy and name.casefold() in ("app.files", "app.info"):
+            if Path(folder) == copy and name.casefold() in ("app.files", "app.info", "app.certificate"):
                 continue
             other = existing / relative / name
             if not other.is_file() or other.read_bytes() != (Path(folder) / name).read_bytes():

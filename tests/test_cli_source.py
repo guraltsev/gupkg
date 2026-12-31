@@ -112,7 +112,7 @@ def test_a_copy_in_a_source_restores_a_package_without_vendor_and_without_a_loca
 
     # Assert: both came back, the source still has everything, and no archive was copied into the root.
     assert newest == "tool 2.0\n" and text_of(cli_world) == "tool 1.0\n"
-    assert held == [f"tool/{version}/{name}" for version in ("1.0", "2.0") for name in ("App.7z", "App.files")]
+    assert held == [f"tool/{version}/{name}" for version in ("1.0", "2.0") for name in ("App.7z", "App.certificate", "App.files")]
     assert sorted(path.relative_to(tmp_path / "Backup").as_posix() for path in (tmp_path / "Backup").rglob("App.*")) == held
     assert not list(cli_world.user.rglob("App.7z"))
 

@@ -119,6 +119,7 @@ from .planner import (
     plan_install,
     plan_uninstall,
 )
+from .purging import judge_purge
 from .receipts import list_receipts, read_receipt, update_receipt
 
 # A work entry younger than this is never removed by ``cleanup`` (it may belong to a run that is still going).
@@ -686,7 +687,7 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
                               if item.local is not None and item.name != view.name and item.name.rsplit("/", 1)[-1].casefold() == short), None)
                 if other is not None:
                     raise PlanError(f"{view.name} and {other} would share the folder {short} in a source; rename one of them first")
-                return copy_versions(engine, target.resolved.scope, view, version, target.request.output, target.request.as_version, level)
+                return copy_versions(engine, target.resolved.scope, view, version, target.request.output, target.request.as_version, level, target.request.check)
             return pack_versions(engine, view, version, target.resolved.scope, level)
         if operation == "accept":
             return accept_files(engine, view, version, target.resolved.scope.mode)
@@ -714,7 +715,12 @@ def _plan_one(engine: Engine, target: _Target) -> InstallPlan:
     # The remaining operations get a one-phase plan carrying their own details.
     view = _view(target)
     if request.operation == "uninstall":
-        return plan_uninstall(request, view, context)
+        uninstall_plan = plan_uninstall(request, view, context)
+        if not request.purge:
+            return uninstall_plan
+        report = judge_purge(context, view)
+        extra = {"purge": {**uninstall_plan.extra["purge"], **report.data}}
+        return replace(uninstall_plan, phases=(*uninstall_plan.phases, Phase("Other copies", report.steps)), extra=extra)
     # Cleanup and link add their own details to the plan; cleanup also a phase that names everything it would delete.
     extra: dict[str, object] = {}
     phases = (Phase("Resolve", (PlanStep(f"{request.operation} {view.name}"), PlanStep(context.describe()))),)
@@ -1365,14 +1371,10 @@ def _uninstall(engine: Engine, target: _Target) -> PackageResult:
 
     # Deleting the package root and its data always needs an explicit confirmation.
     if request.purge:
-        purge = uninstall_plan.extra["purge"]
-        lost = purge["unrecoverable_apps"]
-        question = f"Delete {purge['package_root']} including its data folder {purge['data']}?"
-        if lost:
-            question += f" The App of {', '.join(lost)} cannot be rebuilt (no download_url or script): it is lost for good."
-        if purge["packed"]:
-            question += f" The packed versions {', '.join(purge['packed'])} are deleted too."
-        _confirm(engine, question)
+        report = judge_purge(context, view)
+        for step in report.steps:
+            emit(Step(step.text, step.kind))
+        _confirm(engine, report.question)
     # Hand the executor the plan; an uninstall has no chosen manifest, so an empty one stands in.
     chosen = Chosen(Candidate(view.installed.version if view.installed else "", "local", view.path), Manifest(ManifestKind.VERSION))
     run = ExecutionInput(

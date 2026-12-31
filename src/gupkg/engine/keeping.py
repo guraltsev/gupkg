@@ -119,7 +119,7 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, scope:
 
 def copy_versions(
     engine: Engine, scope: Scope, view: PackageView, version: str | None, source: Path, as_version: str | None = None,
-    level: str = DEFAULT_PACK_LEVEL,
+    level: str = DEFAULT_PACK_LEVEL, check: bool = False,
 ) -> PackageResult:
     """Copy one version of a package, or every one that has files, into a source; the root stays as it is.
 
@@ -139,6 +139,8 @@ def copy_versions(
         Another version name for the copy; only with *version*.
     level : str
         The name of one of ``PACK_LEVELS``.
+    check : bool
+        Read the copies that are there already completely: compare their checksums, or prove and certify them.
 
     Returns
     -------
@@ -164,13 +166,14 @@ def copy_versions(
     copied, there, failed = [], [], []
     for state in chosen:
         try:
-            (copied if copy_to_source(engine, scope, view, state, source, as_version, level) else there).append(state.name)
+            (copied if copy_to_source(engine, scope, view, state, source, as_version, level, check) else there).append(state.name)
         except (PackError, OSError, ValueError) as error:
             failed.append(str(error))
             emit(Warning(failed[-1]))
     place = scope.source_name(source)
+    read = "read completely now, and certified" if check else "its list of files agrees; the contents were not read again"
     note = "; ".join(filter(None, (
-        f"copied {', '.join(copied)} to {place}" if copied else "", f"{', '.join(there)} already in {place} (its list of files agrees; the contents were not read again)" if there else "",
+        f"copied {', '.join(copied)} to {place}" if copied else "", f"{', '.join(there)} already in {place} ({read})" if there else "",
     ))) or "no version has files to copy"
     emit(Step(note, "ok"))
 

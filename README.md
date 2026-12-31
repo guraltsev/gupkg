@@ -449,6 +449,13 @@ is unpacked from where it is and stays there. (An administrator run copies it fi
 `gupkg pkg pack NAME[@VERSION]... -o SOURCE` copies versions, the active one included, to a source (its name) or a folder. The root stays as it is, and a
 version that is there already is not copied again. Files that you changed on purpose get a number of their own:
 `gupkg pkg pack teardown@2.0 -o games --as 2.0.local.1`. Such a `.local.` version is installed only by its full name.
+Every new copy is read back completely and compared with `App.files`. That it was packed correctly is then *certified* in `App.certificate`, beside the archive in the
+source, with the SHA-256 of the archive; so writing a copy ends with reading the archive twice. `--check` reads a copy that is there already: it compares the
+checksum with the certificate, or proves and certifies a copy without one (made by gupkg 1.1.27 or older). A damaged copy loses its certificate.
+
+`gupkg uninstall NAME --purge` looks for other copies before it asks. For every version it says which sources have the same files, whether that copy is certified,
+which files of `App` changed since they were recorded (those changes are in no copy), which sources are not connected, and what is in `data`.
+`--plan` shows the same and asks nothing. The manager shows it in its question.
 
 `--level` chooses between time and size:
 
@@ -486,7 +493,7 @@ from = "https://github.com/guraltsev/gupkg-registry.git"
 ```
 
 - A **repository** has recipes: how to find and install the vendor's newest version. This is what `registry` means in this document and in the older commands.
-- A **folder** has packed versions, laid out like a root: `<name>\<version>\` with `pkg.toml`, `App.7z` and `App.files`. It may be on an external drive or a
+- A **folder** has packed versions, laid out like a root: `<name>\<version>\` with `pkg.toml`, `App.7z`, `App.files` and `App.certificate`. It may be on an external drive or a
   share, but not inside a gupkg root.
 
 `gupkg source add|set|move|rename|remove|list|sync|status` edits and shows the list. The first edit turns an older settings file (`schema = 5`, with

@@ -1447,7 +1447,7 @@ gupkg pkg new <name>[@<version>] [--track github:owner/repo] [--dir D]   # autho
 gupkg pkg check <path> [--install]                        # validate a package definition; --install runs a sandboxed install (section 16)
 gupkg pkg pack <target>... | --all                         # old versions: App -> App.7z beside pkg.toml (issue 041)
 gupkg pkg pack [<version-dir>] -o STORE                   # App -> a 7z archive in STORE that the version installs from (issue 040)
-gupkg pkg pack <target>... -o SOURCE [--as VERSION]       # copy versions to a folder source (issue 041)
+gupkg pkg pack <target>... -o SOURCE [--as VERSION] [--check]  # copy versions to a folder source (issue 041); --check reads one that is there
                  [--level store|fast|normal|high|max]     # time against size, for each form of pack; default normal
 gupkg pkg pack <target>... --test [--seconds N]           # try every level on a sample and suggest one; packs nothing
 gupkg pkg log <target> [-o FILE]                          # the SHA-256 of every file, for verify --against (issue 041)
@@ -1919,8 +1919,8 @@ the active revision. `cleanup --plan` names all of this in a `Cleanup` phase per
 
 **Uninstall.** It removes every recorded effect and `current`, keeps the version directories (and
 every `App`) and `data\`, and leaves the install record with its mode and link and no effects.
-`--purge` asks first (the question names the package root, `data\` and every `App` that cannot be
-rebuilt, `--no-input` or no way to ask is exit 5) and then deletes the package root; it refuses a root
+`--purge` first looks for copies in the sources and says of each whether it is certified as packed correctly (`App.certificate` in the source), then asks (the question names
+the package root, what is in `data\` and every `App` that cannot be rebuilt and has no copy; `--no-input` or no way to ask is exit 5) and then deletes the package root; it refuses a root
 that is a drive, the root itself or a folder that holds it.
 
 **Portable.** `data\` holds what `[portable] persist` names. The first population moves the vendor's

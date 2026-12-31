@@ -11,7 +11,7 @@ Usage and API
 -------------
 ``await run_update(env, rows, ..., mode=...)`` and ``await run_operation(env, command, rows, ...)`` run a batch and return the ``BatchOutcome``; the
 screens and the console commands call them with their own ``Sink`` and question callbacks (``Interaction``). ``update_lines(rows, mode)`` returns the
-confirmation text.
+confirmation text, and ``await purge_facts(env, rows)`` what a purge would destroy.
 
 Implementation Approach
 -----------------------
@@ -30,7 +30,7 @@ from rich.text import Text
 
 from gupkg.model.checksum import SKIP_FLAG, SKIP_REASON_OF, USER_APPROVED
 
-from .client import targets_after_options
+from .client import ClientError, targets_after_options
 from .interaction import Interaction, MissingChecksum
 from .plans import PackageRow
 from .render import Note, literal
@@ -270,6 +270,39 @@ async def run_operation(
     subjects, unsafe = safe_subjects(command, [subject_of(row) for row in rows])
     steps = make_steps(command, subjects, settings=env.settings, options=options, trailing=trailing)
     return await session.run(steps, extra_entries=unsafe)
+
+
+async def purge_facts(env: UiEnvironment, rows: Sequence[PackageRow]) -> list[Text]:
+    """Ask the CLI what a purge of *rows* would destroy and which other copies there are (``gupkg uninstall --purge --plan``).
+
+    Parameters
+    ----------
+    env : UiEnvironment
+        The client, the settings and the scope of the run.
+    rows : sequence of PackageRow
+        The packages.
+
+    Returns
+    -------
+    list of Text
+        For each package what would be lost, then the details; or why that is not known. Nothing was changed.
+    """
+    subjects, _ = safe_subjects("uninstall", [subject_of(row) for row in rows])
+    lines: list[Text] = []
+    try:
+        document = await env.client.query(["uninstall", *targets_after_options("uninstall", ["--purge", "--plan"], [item.target for item in subjects])])
+        for item in document["plans"]:
+            if "plan" not in item:
+                lines.append(Text(f"{literal(item['target'])}: it is not known what would be lost: {literal((item['result'].get('error') or {}).get('message'))}"))
+                continue
+            plan = item["plan"]
+            details = [step for phase in plan["phases"] if phase["name"] == "Other copies" for step in phase["steps"]]
+            lines.append(Text(literal(plan["package"]), style="bold"))
+            lines += [Text(f"  {literal(verdict)}") for verdict in plan["purge"]["verdicts"]]
+            lines += [Text(f"  - {literal(step)}") for step in details]
+    except (ClientError, KeyError, TypeError, AttributeError) as error:
+        lines = [Text(f"Other copies could not be looked up, so it is not known what would be lost: {literal(error)}")]
+    return lines
 
 
 def cleanup_follow_up(env: UiEnvironment, subjects: Sequence[Subject]) -> Callable[[BatchOutcome], Awaitable[FollowUp | None]]:

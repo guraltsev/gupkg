@@ -194,6 +194,8 @@ class Request:
         ``pack --level``: how hard to compress; the engine's default when omitted.
     try_seconds : int, optional
         ``pack --test``: only try each level on a sample, for so many seconds at most.
+    check : bool
+        ``pack -o --check``: read a copy that is there already completely.
     """
 
     operation: str
@@ -221,6 +223,7 @@ class Request:
     as_version: str | None = None
     level: str | None = None
     try_seconds: int | None = None
+    check: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an operation the engine does not know and a negative or non-integer ``keep``.

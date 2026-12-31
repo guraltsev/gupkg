@@ -225,6 +225,7 @@ as a mod, use `gupkg pkg accept Teardown` instead.
 gupkg --root C:\Games source add games E:\Games       :: once: a folder on another drive that keeps packed versions
 gupkg --root C:\Games pkg pack Teardown --test        :: a minute or two: what each level would save, and how long it takes
 gupkg --root C:\Games pkg pack Teardown -o games      :: the root stays as it is
+gupkg --root C:\Games pkg pack Teardown -o games --check  :: compare the checksum of a copy that is there, or certify it
 gupkg --root C:\Games install Teardown                :: on another machine with the same source: the newest version
 gupkg --root C:\Games update Teardown                 :: go to a newer version that is in the source
 gupkg --root C:\Games install Teardown@1.0            :: go to an older one
@@ -263,6 +264,7 @@ gupkg pkg pin tool                     :: shows URL, final URL, size and date, t
 ```bat
 gupkg uninstall <name>                 :: removes shortcuts, shims, PATH entries, environment values
 gupkg uninstall <name> --purge         :: also deletes the package folder and its data (asks first)
+gupkg uninstall <name> --purge --plan  :: which sources have a copy, whether it was read back, and what would be lost
 gupkg cleanup <name> --keep 2          :: drop old Apps, receipts and logs; never runs on its own
 ```
 

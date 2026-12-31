@@ -559,7 +559,7 @@ def copy_registry_version(engine: Engine, context: Scope, package_path: Path, so
     try:
         staged = work / version
         # A packed version is unpacked from where it is, so its archive stays behind, and so does what was noted about it there.
-        left = {"app", "app.7z", "app.info"} if (source / ARCHIVE_NAME).is_file() else set()
+        left = {"app", "app.7z", "app.info", "app.certificate"} if (source / ARCHIVE_NAME).is_file() else set()
         shutil.copytree(source, staged, symlinks=True, ignore=lambda folder, names: {
             name for name in names if Path(folder) == source and name.casefold() in left
         })

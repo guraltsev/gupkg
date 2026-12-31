@@ -46,6 +46,8 @@ MANIFEST_NAME = "pkg.toml"
 
 # The packed form of a version's ``App``, beside its ``pkg.toml``.
 ARCHIVE_NAME = "App.7z"
+# In a source: the proof that the archive beside it was packed correctly, with its checksum.
+CERTIFICATE_NAME = "App.certificate"
 # What marks a version that somebody changed on purpose, as in ``2.0.local.1``: a source offers it only to who names it.
 _OWN_VERSION = ".local."
 

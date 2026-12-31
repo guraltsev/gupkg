@@ -28,7 +28,7 @@ from gupkg.report.events import API_VERSION
 from gupkg.system.fake import FakeSystem
 from gupkg_manager import cli
 from tests.support.cli import Terminal
-from tests.support.ui import FakeGupkg, entry, list_doc, logs_of, make_env, result, schedule_run
+from tests.support.ui import FakeGupkg, entry, list_doc, logs_of, make_env, purge_plan, result, schedule_run
 
 pytestmark = pytest.mark.process
 
@@ -272,17 +272,30 @@ def test_a_change_says_what_happens_and_needs_a_yes(fake: FakeGupkg, tmp_path: P
     code, _, _ = manager(tmp_path, fake, *argv, "--yes")
 
     assert refused == 5 and says in shown and "nothing was changed" in shown
-    (call,) = fake.calls()
+    # A purge that is not confirmed yet first asks what would be lost, which changes nothing.
+    (call,) = [item for item in fake.calls() if "--plan" not in item["options"]]
     assert code == 0 and call["key"] == key and call["targets"] == ["a"] and [option for option in call["options"] if option in ("--fix", "--yes", "--purge")] == options
 
 
 def test_a_purge_at_a_terminal_asks_whether_to_delete_the_data(fake: FakeGupkg, tmp_path: Path) -> None:
-    """The irreversible question names what is lost: "Delete 1 package and all their data?"; no runs nothing."""
+    """The irreversible question comes after what would be lost and where other copies are; no runs nothing."""
     inventory(fake, tmp_path, ("a", "installed"))
+    fake.respond("uninstall:plan", doc=purge_plan("a"))
 
     code, out, _ = manager(tmp_path, fake, "uninstall", "a", "--purge", typed="n\n")
 
-    assert code == 5 and "Delete 1 package and all their data? [y/N]" in out and fake.calls() == []
+    assert code == 5 and out.index("1.0 has a certified copy in games.") < out.index("Delete 1 package and all their data? [y/N]")
+    assert [call["key"] for call in fake.calls()] == ["uninstall:plan"]
+
+
+def test_a_purge_says_when_the_copies_could_not_be_looked_up(fake: FakeGupkg, tmp_path: Path) -> None:
+    """A question without the facts must not look like one that found nothing to worry about."""
+    inventory(fake, tmp_path, ("a", "installed"))
+    fake.respond("uninstall:plan", raw="no document", exit=1)
+
+    code, out, _ = manager(tmp_path, fake, "uninstall", "a", "--purge", typed="n\n")
+
+    assert code == 5 and "could not be looked up, so it is not known what would be lost" in " ".join(out.split())
 
 
 def test_install_takes_named_packages_from_the_registry(fake: FakeGupkg, tmp_path: Path) -> None:

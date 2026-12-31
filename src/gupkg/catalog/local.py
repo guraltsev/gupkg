@@ -41,7 +41,7 @@ from ..model.state import (
     VersionState,
 )
 from ..model.version import (
-    ARCHIVE_NAME,
+    ARCHIVE_NAME, CERTIFICATE_NAME,
     CURRENT_DIR_NAME,
     MANIFEST_NAME,
     TRACKER_DIR_NAME,
@@ -524,7 +524,7 @@ def _link_problems(directory: Path, names: tuple[str, ...]) -> list[str]:
 def _scan_version(directory: Path) -> VersionState:
     """Validate one version directory; a link inside it is a problem and is never read."""
     # Links among the files gupkg reads are problems; only a link-free directory is checked further.
-    problems = _link_problems(directory, (MANIFEST_NAME, "App", ARCHIVE_NAME, "App.files", "App.info", "pkg.local"))
+    problems = _link_problems(directory, (MANIFEST_NAME, "App", ARCHIVE_NAME, CERTIFICATE_NAME, "App.files", "App.info", "pkg.local"))
     manifest = None
     if not problems:
         try:

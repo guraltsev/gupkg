@@ -951,3 +951,23 @@ def process_alive(pid: int) -> bool:
     """
     done = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True, check=False)
     return f'"{pid}"' in done.stdout
+
+
+def purge_plan(name: str) -> dict[str, Any]:
+    """Return the document of ``uninstall --purge --plan`` for a package with one certified copy.
+
+    Parameters
+    ----------
+    name : str
+        The package.
+
+    Returns
+    -------
+    dict
+        The plan document.
+    """
+    plan = {
+        "operation": "uninstall", "package": name, "purge": {"verdicts": ["1.0 has a certified copy in games."]},
+        "phases": [{"name": "Finish", "steps": ["delete the package root"]}, {"name": "Other copies", "steps": ["1.0: the same files are in games"]}],
+    }
+    return {**result("uninstall", []), "plan": True, "plans": [{"target": name, "ok": True, "exit_code": 0, "plan": plan}]}

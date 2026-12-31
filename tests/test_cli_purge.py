@@ -1,0 +1,150 @@
+"""Cover what ``uninstall --purge`` says before it deletes a package: the other copies of each version, and what is in none of them.
+
+Behaviour covered: a copy that ``pkg pack -o`` made is certified, in the source, for every machine and after the package is gone; ``--check``
+compares the checksum, certifies a copy without a certificate, and takes the certificate of a damaged one away; other files under the same version are no copy; a source that is not connected is named with
+what it held; changed files of ``App`` and the files in ``data`` are named as being in no copy; ``--plan`` tells the same.
+
+Real: the command line, the settings, the engine, real folders and the bundled 7-Zip. Mocked: ``FakeSystem``.
+Out of scope: deleting the package (``test_engine_lifecycle.py``) and making the archives (``test_cli_source.py``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from tests.support.cli import CliWorld
+
+pytestmark = pytest.mark.process
+
+
+def said(world: CliWorld, *words: str, code: int = 0) -> str:
+    """Run a command that must end with *code* and return what it printed, with its line breaks as spaces."""
+    result = world.cli(*words)
+    assert result.code == code, result.out + result.err
+    return " ".join((result.out + result.err).split())
+
+
+def asked(world: CliWorld) -> str:
+    """Return what a purge says when nobody can answer; it deletes nothing."""
+    text = said(world, "uninstall", "game", "--purge", "--no-input", code=5)
+    assert (world.user / "game" / "1.0" / "App" / "app.exe").is_file()
+    return text
+
+
+@pytest.fixture
+def archive(cli_world: CliWorld, tmp_path: Path) -> Path:
+    """Install a game that has no address, copy it to the source ``games``, and return the archive there."""
+    cli_world.publish_shipped("game", "1.0", files={"app.exe": "game"})
+    said(cli_world, "install", "game")
+    said(cli_world, "source", "add", "games", str(tmp_path / "Games"))
+    said(cli_world, "pkg", "pack", "game", "-o", "games")
+    return tmp_path / "Games" / "game" / "1.0" / "App.7z"
+
+
+def check(world: CliWorld, code: int = 0) -> str:
+    """Read the copy in the source completely and return what was said."""
+    return said(world, "pkg", "pack", "game", "-o", "games", "--check", code=code)
+
+
+def test_the_certificate_is_in_the_source_and_outlives_the_package(cli_world: CliWorld, archive: Path) -> None:
+    """It is about the packing, so a package that was purged and installed again from the copy has a certified copy at once."""
+    certificate = tomllib.loads(archive.with_name("App.certificate").read_text(encoding="utf-8"))
+    fresh = asked(cli_world)
+    said(cli_world, "uninstall", "game", "--purge", "--yes")
+    said(cli_world, "install", "game", "--from", "games")
+    again = asked(cli_world)
+
+    assert certificate["archive"]["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert not list(cli_world.user.rglob("App.certificate"))
+    for text in (fresh, again):
+        assert "1.0 has a certified copy in games" in text and "lost for good" not in text
+
+
+def test_check_compares_the_checksum_and_a_damaged_archive_loses_its_certificate(cli_world: CliWorld, archive: Path) -> None:
+    """A flipped byte leaves the size as it was: only reading the archive finds it, and then it counts as certified no more."""
+    whole = archive.read_bytes()
+    intact = check(cli_world)
+    archive.write_bytes(whole[:40] + bytes([whole[40] ^ 255]) + whole[41:])
+    refused = check(cli_world, code=3)
+    damaged = asked(cli_world)
+    archive.write_bytes(whole)
+    proven = check(cli_world)
+
+    assert "is unchanged since it was certified" in intact and "damaged" in refused
+    assert "it has no certificate that it was packed correctly" in damaged and "but it is not certified" in damaged
+    assert "is certified now" in proven and "1.0 has a certified copy in games" in asked(cli_world)
+
+
+def test_a_certificate_for_another_archive_does_not_count(cli_world: CliWorld, archive: Path) -> None:
+    """An archive that was cut off has another size than its certificate says."""
+    archive.write_bytes(archive.read_bytes()[:-1])
+
+    text = asked(cli_world)
+
+    assert "has another size than its certificate says" in text and "has a certified copy" not in text and "--check" in text
+
+
+def test_what_is_in_no_copy_is_named(cli_world: CliWorld, archive: Path) -> None:
+    """A save game in ``App`` and settings in ``data`` came after the copy, or were never part of it."""
+    before = asked(cli_world)
+    package = cli_world.user / "game"
+    (package / "1.0" / "App" / "save.dat").write_text("level 9", encoding="utf-8")
+    (package / "data").mkdir(exist_ok=True)
+    (package / "data" / "options.ini").write_text("x", encoding="utf-8")
+
+    after = asked(cli_world)
+    plan = cli_world.cli("uninstall", "game", "--purge", "--plan", "--json").document()
+
+    assert "no files in a data folder" in before and "in no copy: added" not in before
+    assert "in no copy: added: save.dat" in after and "has 1 file changed, added or deleted" in after and "data folder (1 file, 1 B) is in no copy" in after
+    facts = plan["plans"][0]["plan"]["purge"]
+    assert facts["data_files"] == 1 and facts["versions"][0]["changed"] == "added: save.dat"
+    assert [(copy["source"], copy["kind"], bool(copy["certified"])) for copy in facts["versions"][0]["copies"]] == [("games", "same", True)]
+
+
+@pytest.mark.parametrize(
+    ("case", "words"),
+    [
+        pytest.param("other-files", "has other files under this version number", id="other-files"),
+        pytest.param("no-archive", "has no App.7z", id="no-archive"),
+        pytest.param("unplugged", "not connected, so not checked; it had 1.0 when it was last read", id="unplugged"),
+    ],
+)
+def test_what_is_no_known_copy_leaves_the_version_lost(cli_world: CliWorld, archive: Path, case: str, words: str) -> None:
+    """A folder with the right number is not enough, and a drive that is away is not counted."""
+    if case == "other-files":
+        log = archive.with_name("App.files")
+        text = log.read_text(encoding="utf-8").splitlines()
+        log.write_text("\n".join((text[0], "0" * 64 + text[1][64:])) + "\n", encoding="utf-8", newline="\n")
+    elif case == "no-archive":
+        archive.unlink()
+    else:
+        archive.parents[2].rename(archive.parents[3] / "Away")
+
+    text = asked(cli_world)
+
+    assert words in text and "lost for good" in text and "certified copy" not in text
+
+
+def test_the_same_files_under_another_number_are_a_copy(cli_world: CliWorld, tmp_path: Path) -> None:
+    """A copy made with ``--as`` keeps the files as well as any other."""
+    cli_world.publish_shipped("game", "1.0", files={"app.exe": "game"})
+    said(cli_world, "install", "game")
+    said(cli_world, "source", "add", "games", str(tmp_path / "Games"))
+    said(cli_world, "pkg", "pack", "game@1.0", "-o", "games", "--as", "1.0.local.1")
+
+    text = asked(cli_world)
+
+    assert "games as version 1.0.local.1" in text and "1.0 has a certified copy in games" in text
+
+
+@pytest.mark.parametrize(
+    "words", [pytest.param(("game", "--check"), id="no-source"), pytest.param(("game", "-o", "games", "--check", "--test"), id="with-test")],
+)
+def test_check_needs_a_source_to_read(cli_world: CliWorld, words: tuple[str, ...]) -> None:
+    """Without a source there is no copy to check."""
+    assert "--check takes names of packages and -o" in said(cli_world, "pkg", "pack", *words, code=2)

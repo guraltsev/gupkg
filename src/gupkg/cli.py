@@ -266,6 +266,8 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
             return _usage_error(tokens, "--as takes one NAME@VERSION and -o")
         if args.test and (into_store or args.all or args.level is not None or args.as_version is not None):
             return _usage_error(tokens, "pkg pack --test takes names of packages; it tries every level and packs nothing")
+        if args.check and (args.output is None or into_store or args.test):
+            return _usage_error(tokens, "--check takes names of packages and -o: it reads the copies in a source")
         if args.seconds is not None and not args.test:
             return _usage_error(tokens, "--seconds needs --test")
         args.directory, args.into_store = args.names[0] if args.names else ".", into_store
@@ -1137,7 +1139,7 @@ def _cmd_pkg(run: _Run) -> int:
             if args.test:
                 return _lifecycle(run, command, names, lambda target: Request("pack", target, try_seconds=args.seconds or TRIAL_SECONDS))
             output = _source_folder(run, args.output) if args.output is not None else None
-            code = _lifecycle(run, command, names, lambda target: Request("pack", target, output=output, as_version=args.as_version, level=args.level))
+            code = _lifecycle(run, command, names, lambda target: Request("pack", target, output=output, as_version=args.as_version, level=args.level, check=args.check))
             # `info` and the message about an unplugged drive read these notes; a run without them has still copied everything.
             if output is not None:
                 with suppress(OSError):
@@ -1969,6 +1971,7 @@ def _build_parser() -> argparse.ArgumentParser:
     leaf.add_argument("--test", action="store_true", help="only try every level on a sample, and show size, time and a suggestion")
     leaf.add_argument("--seconds", type=_trial_seconds, metavar="N", help=f"with --test: the longest time for each level (default: {TRIAL_SECONDS})")
     leaf.add_argument("--as", dest="as_version", metavar="VERSION", help="with -o: the version number of the copy, for files that you changed")
+    leaf.add_argument("--check", action="store_true", help="with -o: read a copy that is there already completely, and certify it")
     _options(leaf, mutating=True, events=True)
     leaf = actions.add_parser(
         "log", help="write the list of a version's files with their SHA-256, to give out",

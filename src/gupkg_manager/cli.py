@@ -42,7 +42,7 @@ from gupkg.report.results import dumps
 from gupkg.selfmgmt.location import RunningGupkg
 from gupkg.system.port import System
 from gupkg_ui.console import ConsoleSink, closing_text, configure_streams, console_ask_checksum, console_confirm, outcome_document
-from gupkg_ui.flows import run_operation
+from gupkg_ui.flows import purge_facts, run_operation
 from gupkg_ui.interaction import Interaction
 from gupkg_ui.plans import PackageRow
 from gupkg_ui.reads import Reads
@@ -212,6 +212,10 @@ async def _confirmed_command(
     for row in rows:
         print(f"  {literal(row.name, limit=60):<24} {literal(row.version or '-', limit=40)}", file=stream)
     print(after, file=stream)
+    # ``--yes`` was given without reading this; the run itself writes the same facts to its log.
+    if command == "uninstall" and args.purge and not args.yes:
+        for line in await purge_facts(environment, rows):
+            print(line.plain, file=stream)
     if not args.yes and not (can_ask and console_confirm(stdin, stream)([], question)):
         print(f"not confirmed: pass --yes to {command} without a question; nothing was changed", file=stream)
         return BatchOutcome(exit_code=EXIT_INPUT)

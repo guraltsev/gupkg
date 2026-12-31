@@ -23,7 +23,7 @@ from collections.abc import Sequence
 
 from rich.text import Text
 
-from ..flows import run_operation, run_update
+from ..flows import purge_facts, run_operation, run_update
 from ..interaction import Interaction
 from ..plans import PackageRow
 from ..render import literal
@@ -53,6 +53,8 @@ class PackageActions:
     start_switch
         Activate another local *version* of *row* (the way back).
     """
+
+    _looking = False
 
     def reload(self) -> None:  # pragma: no cover - overridden
         """Re-read what the screen shows (called after a run)."""
@@ -153,8 +155,18 @@ class PackageActions:
             """Ask once, saying what stays and what is deleted."""
             # A purge is irreversible, so it gets its own, stronger question.
             if purge:
+                # The look at the sources takes a moment, in which the key must not seem dead or ask twice.
+                if self._looking:
+                    return False
+                self._looking = True
+                self.app.notify(f"Looking for other copies of {_names(rows)}...", markup=False)
+                try:
+                    facts = await purge_facts(env, rows)
+                finally:
+                    self._looking = False
                 return await self._confirm(f"Delete {_names(rows)} and ALL its data?", [
                     Text("The package folder, every version, the App and the data folder are deleted. This cannot be undone."),
+                    *facts,
                 ])
             return await self._confirm(f"Uninstall {_names(rows)}?", [
                 Text("Shortcuts, shims and PATH entries are removed. The package folder and its versions stay, so it can be installed again."),
