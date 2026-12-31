@@ -1448,6 +1448,8 @@ gupkg pkg check <path> [--install]                        # validate a package d
 gupkg pkg pack <target>... | --all                         # old versions: App -> App.7z beside pkg.toml (issue 041)
 gupkg pkg pack [<version-dir>] -o STORE                   # App -> a 7z archive in STORE that the version installs from (issue 040)
 gupkg pkg pack <target>... -o SOURCE [--as VERSION]       # copy versions to a folder source (issue 041)
+                 [--level store|fast|normal|high|max]     # time against size, for each form of pack; default normal
+gupkg pkg pack <target>... --test [--seconds N]           # try every level on a sample and suggest one; packs nothing
 gupkg pkg log <target> [-o FILE]                          # the SHA-256 of every file, for verify --against (issue 041)
 gupkg pkg accept <target>                                 # the present files of App become the reference of verify (issue 041)
 gupkg pkg persist <target> <path>...                      # move data from App to data\, for every version (issue 041)

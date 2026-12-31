@@ -83,6 +83,7 @@ from ..targets import ResolvedTarget, TargetRequest, resolve_target
 from ..report.events import Diagnostic, Error, Prompt, Step, Warning, emit, package_scope
 from ..report.logfile import expired_logs, prune_logs
 from ..services.safepath import is_reparse_point, remove_tree
+from ..services.unpack.sevenzip import DEFAULT_PACK_LEVEL
 from .context import Engine
 from .definitions import definition_record, definition_state, refresh_definition
 from .discard import replaced_folder
@@ -101,7 +102,7 @@ from .executor import (
 )
 from .filelog import LOG_NAME, FileLogError, compare_published, read_published, scan_app, skipped_paths
 from .health import Diagnosis, diagnose, outdated_files, unknown_keys
-from .keeping import accept_files, copy_versions, pack_versions, persist_paths
+from .keeping import accept_files, copy_versions, pack_versions, persist_paths, try_levels
 from .locks import PackageBusy, package_lock
 from .planner import (
     Chosen,
@@ -675,6 +676,9 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
         selection = target.resolved.resolved
         view, version = _view(target), selection.version if selection.named_version else None
         if operation == "pack":
+            if target.request.try_seconds is not None:
+                return try_levels(engine, view, version, target.request.try_seconds, target.resolved.scope.mode)
+            level = target.request.level or DEFAULT_PACK_LEVEL
             if target.request.output is not None:
                 # A source knows a package by its last folder name only.
                 short = view.name.rsplit("/", 1)[-1].casefold()
@@ -682,8 +686,8 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
                               if item.local is not None and item.name != view.name and item.name.rsplit("/", 1)[-1].casefold() == short), None)
                 if other is not None:
                     raise PlanError(f"{view.name} and {other} would share the folder {short} in a source; rename one of them first")
-                return copy_versions(engine, target.resolved.scope, view, version, target.request.output, target.request.as_version)
-            return pack_versions(engine, view, version, target.resolved.scope)
+                return copy_versions(engine, target.resolved.scope, view, version, target.request.output, target.request.as_version, level)
+            return pack_versions(engine, view, version, target.resolved.scope, level)
         if operation == "accept":
             return accept_files(engine, view, version, target.resolved.scope.mode)
         return persist_paths(engine, view, target.request.paths, target.resolved.scope.mode)

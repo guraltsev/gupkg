@@ -190,6 +190,10 @@ class Request:
         ``pack -o``: the folder of the source that gets a copy.
     as_version : str, optional
         ``pack -o --as``: the version name of the copy.
+    level : str, optional
+        ``pack --level``: how hard to compress; the engine's default when omitted.
+    try_seconds : int, optional
+        ``pack --test``: only try each level on a sample, for so many seconds at most.
     """
 
     operation: str
@@ -215,6 +219,8 @@ class Request:
     against: str | None = None
     output: Path | None = None
     as_version: str | None = None
+    level: str | None = None
+    try_seconds: int | None = None
 
     def __post_init__(self) -> None:
         """Refuse an operation the engine does not know and a negative or non-integer ``keep``.

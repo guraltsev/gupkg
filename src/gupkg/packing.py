@@ -36,7 +36,7 @@ from pathlib import Path
 from .catalog.local import DATA_DIR_NAME, canonical_path, is_inside, root_of_path
 from .core import write_bytes_atomic
 from .distcopy import copy_definition
-from .engine.packed import PackError, dictionary_size, list_app, progress_bar
+from .engine.packed import PackError, describe_level, dictionary_size, list_app, progress_bar
 from .engine.portable import scratch_name
 from .launchers import VERSION_LAUNCHERS, write_launchers
 from .model.manifest import STORE_SCHEME, ManifestError, ManifestKind, manifest_to_data, parse_manifest
@@ -47,7 +47,7 @@ from .pkgcheck import check_directory
 from .report.events import Step, Warning, emit
 from .services.http import file_digest
 from .services.safepath import UnsafePath, check_member_set, is_reparse_point, remove_tree
-from .services.unpack.sevenzip import SevenZip, SevenZipError
+from .services.unpack.sevenzip import DEFAULT_PACK_LEVEL, PACK_LEVELS, SevenZip, SevenZipError
 from .system.port import System
 
 
@@ -82,7 +82,9 @@ class PackResult:
     stored: Path
 
 
-def pack_version(system: System, version_dir: Path, store: Path, *, scope: Scope, seven_zip: Path | None = None) -> PackResult:
+def pack_version(
+    system: System, version_dir: Path, store: Path, *, scope: Scope, seven_zip: Path | None = None, level: str = DEFAULT_PACK_LEVEL,
+) -> PackResult:
     """Pack ``<version_dir>\\App`` into *store* and make the archive the source of the version.
 
     Parameters
@@ -97,6 +99,8 @@ def pack_version(system: System, version_dir: Path, store: Path, *, scope: Scope
         The scope of the run; in system mode the store must be admin-only.
     seven_zip : Path, optional
         The 7-Zip executable; the bundled one by default.
+    level : str
+        The name of one of ``PACK_LEVELS``.
 
     Returns
     -------
@@ -139,7 +143,7 @@ def pack_version(system: System, version_dir: Path, store: Path, *, scope: Scope
     scope.require_trusted(tool.executable.parent, "the tool folder")
     # The nearest folder that exists is judged, starting at the package's own folder in the store, which may be there already.
     scope.require_trusted(next(folder for folder in (archive.parent, *archive.parent.parents) if folder.exists()), "the store")
-    dictionary = dictionary_size(unpacked, system.physical_memory())
+    dictionary = dictionary_size(unpacked, system.physical_memory(), PACK_LEVELS[level].dictionary_mb)
 
     # Everything is made in a work folder of the store, so the final renames stay on one disk.
     created = not (store / name).exists()
@@ -148,7 +152,7 @@ def pack_version(system: System, version_dir: Path, store: Path, *, scope: Scope
     try:
         copy_definition(version_dir, work / version)
         made = work / archive.name
-        _compress(tool, app, made, before, unpacked, dictionary)
+        _compress(tool, app, made, before, unpacked, dictionary, level)
 
         # Hash the archive, then write the definition from the text as it is now: hours may have passed since it was read.
         emit(Step(f"computing the SHA-256 of {archive.name}"))
@@ -320,10 +324,12 @@ def _warn_about_long_paths(version_dir: Path, files: dict[str, tuple[int, int]])
 # ---------------------------------------------------------------------------
 
 
-def _compress(tool: SevenZip, app: Path, archive: Path, before: dict[str, tuple[int, int]], unpacked: int, dictionary: int) -> None:
+def _compress(
+    tool: SevenZip, app: Path, archive: Path, before: dict[str, tuple[int, int]], unpacked: int, dictionary: int, level: str,
+) -> None:
     """Write *archive* from *app*, read it back, and require that it holds the files of *before* and that *app* still does."""
-    emit(Step(f"compressing {len(before)} files into {archive.name} (LZMA2, dictionary {dictionary} MB, one thread; this can take hours)"))
-    tool.pack(app, archive, dictionary, progress_bar("compressing", unpacked))
+    emit(Step(f"compressing {len(before)} files into {archive.name} ({describe_level(level, dictionary)})"))
+    tool.pack(app, archive, dictionary, progress_bar("compressing", unpacked), level=PACK_LEVELS[level])
     emit(Step(f"reading {archive.name} back"))
     tool.test(archive, progress_bar("verifying", unpacked))
 

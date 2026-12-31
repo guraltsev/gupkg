@@ -32,14 +32,16 @@ from ..model.version import ARCHIVE_NAME, MANIFEST_NAME
 from ..report.events import Step, Warning, emit
 from ..selfmgmt.elevation import UntrustedLocationError
 from ..services.safepath import remove_tree
-from ..services.unpack.sevenzip import SevenZip, SevenZipError
+from ..services.unpack.sevenzip import DEFAULT_PACK_LEVEL, SevenZip, SevenZipError
 from .context import Engine, require_trusted_tools
 from .filelog import LOG_NAME, FileLogError, FileRecord, read_log
 from .packed import DamagedArchive, PackError, pack_app, prove
 from .portable import scratch_name
 
 
-def copy_to_source(engine: Engine, scope: Scope, view: PackageView, state: VersionState, source: Path, as_version: str | None = None) -> bool:
+def copy_to_source(
+    engine: Engine, scope: Scope, view: PackageView, state: VersionState, source: Path, as_version: str | None = None, level: str = DEFAULT_PACK_LEVEL,
+) -> bool:
     """Copy one version with its files into the folder *source*; the version in the root stays as it is.
 
     Parameters
@@ -56,6 +58,8 @@ def copy_to_source(engine: Engine, scope: Scope, view: PackageView, state: Versi
         The folder of the source.
     as_version : str, optional
         Another version name for the copy, for files that were changed on purpose.
+    level : str
+        The name of one of ``PACK_LEVELS``. An ``App.7z`` that is there already is copied as it is.
 
     Returns
     -------
@@ -105,7 +109,7 @@ def copy_to_source(engine: Engine, scope: Scope, view: PackageView, state: Versi
             if log is not None:
                 prove(SevenZip(engine.system, engine.seven_zip_path()), staged / ARCHIVE_NAME, log)
         else:
-            pack_app(engine, view.path, view.name, state, view.local.kept, into=staged)
+            pack_app(engine, view.path, view.name, state, view.local.kept, into=staged, level=level)
         if (state.path / LOG_NAME).is_file():
             shutil.copyfile(state.path / LOG_NAME, staged / LOG_NAME)
         engine.replace(staged, target)

@@ -11,7 +11,7 @@ Usage and API
 ``SevenZip(system, executable)`` is built once per unpack. ``listing(archive, kind)``
 returns a ``Listing`` (archive type, SFX offset and entries) and ``extract(archive, dest,
 kind)`` unpacks. ``kind`` forces a 7-Zip format such as ``"Nsis"`` or ``"tar"``.
-``pack(folder, archive, dictionary_mb)`` writes a new 7z archive and ``test(archive)`` reads one back.
+``pack(folder, archive, dictionary_mb, level=...)`` writes a new 7z archive with one of ``PACK_LEVELS`` and ``test(archive)`` reads one back.
 
 Implementation Approach
 -----------------------
@@ -36,14 +36,45 @@ from ...system.port import ProcessAborted, System
 LIST_TIMEOUT = 300.0
 # Seconds allowed for extracting an archive.
 EXTRACT_TIMEOUT = 3600.0
-# How ``pack`` compresses: 7z, level 9 (Ultra), LZMA2, word size 64, solid, one thread. The dictionary is the caller's choice.
-_PACK_SWITCHES = ("-t7z", "-mx=9", "-m0=lzma2", "-mfb=64", "-ms=on", "-mmt=1")
 # The percentage at the start of a progress line (``-bsp1``).
 _PERCENT = re.compile(r"\s*(\d{1,3})%")
 # One ``Key = Value`` line of 7-Zip's technical listing.
 _FIELD = re.compile(r"^(?P<key>[A-Za-z][A-Za-z ]*?) = ?(?P<value>.*)$")
 # A Unix mode string that marks a symbolic link (``lrwxrwxrwx``).
 _UNIX_LINK_MODE = re.compile(r"(?:^|\s)l[rwx-]{9}\b")
+
+
+@dataclass(frozen=True)
+class PackLevel:
+    """One choice between the time that packing takes and the size of the archive.
+
+    Attributes
+    ----------
+    name : str
+        What ``gupkg pkg pack --level`` calls it.
+    switches : tuple of str
+        The compression switches of 7-Zip, without the dictionary.
+    dictionary_mb : int
+        The largest dictionary in MiB; 0 when nothing is compressed.
+    summary : str
+        The settings in words, for the step line of a run.
+    """
+
+    name: str
+    switches: tuple[str, ...]
+    dictionary_mb: int
+    summary: str
+
+
+# From the fastest to the smallest. The thread counts bound the memory: 7-Zip needs about 10.5 dictionaries for each block it works on.
+PACK_LEVELS: dict[str, PackLevel] = {level.name: level for level in (
+    PackLevel("store", ("-mx=0",), 0, "no compression"),
+    PackLevel("fast", ("-mx=1", "-m0=lzma2"), 1, "LZMA2, all processors"),
+    PackLevel("normal", ("-mx=5", "-m0=lzma2:c=32m", "-mmt=8"), 32, "LZMA2, up to 8 threads"),
+    PackLevel("high", ("-mx=9", "-m0=lzma2", "-mfb=64", "-mmt=2"), 256, "LZMA2 Ultra, two threads"),
+    PackLevel("max", ("-mx=9", "-m0=lzma2", "-mfb=64", "-mmt=1"), 2048, "LZMA2 Ultra, one thread; this can take hours"),
+)}
+DEFAULT_PACK_LEVEL = "normal"
 
 
 class SevenZipError(RuntimeError):
@@ -205,11 +236,10 @@ class SevenZip:
             raise SevenZipError(_failure("extract", archive, result.stdout, result.stderr, result.returncode))
 
     def pack(self, folder: Path, archive: Path, dictionary_mb: int, progress: Callable[[int], None] | None = None,
-             exclude: Sequence[str] = ()) -> None:
+             exclude: Sequence[str] = (), level: PackLevel = PACK_LEVELS[DEFAULT_PACK_LEVEL]) -> None:
         """Compress everything inside *folder* (not the folder itself) into the new 7z file *archive*.
 
-        The settings are fixed: level 9 (Ultra), LZMA2, word size 64, solid, one thread. There is no time limit: a game may
-        take hours.
+        The archive is solid. There is no time limit: a game may take hours.
 
         Parameters
         ----------
@@ -218,18 +248,21 @@ class SevenZip:
         archive : Path
             The file to create, as an absolute path outside *folder*.
         dictionary_mb : int
-            The dictionary size in MiB; 7-Zip lowers it by itself when there is less data.
+            The dictionary size in MiB; 7-Zip lowers it by itself when there is less data. 0 leaves it out.
         progress : callable, optional
-            Called on this thread about five times a second with the percentage done.
+            Called on this thread about five times a second with the percentage done. What it raises stops 7-Zip and reaches the caller.
         exclude : sequence of str
             Paths below *folder* that are left out, with everything below them.
+        level : PackLevel, optional
+            How hard to compress; ``DEFAULT_PACK_LEVEL`` when omitted.
 
         Raises
         ------
         SevenZipError
             If 7-Zip exits with any status but zero; a warning (status 1) means that a file was left out.
         """
-        argv = [str(self.executable), "a", *_PACK_SWITCHES, f"-md={dictionary_mb}m", "-sccUTF-8", "-bsp1"]
+        argv = [str(self.executable), "a", "-t7z", "-ms=on", *level.switches, *([f"-md={dictionary_mb}m"] if dictionary_mb else [])]
+        argv += ["-sccUTF-8", "-bsp1"]
         argv += [*(f"-x!{item.replace('/', chr(92))}" for item in exclude), "--", str(archive), "*"]
         self._run_with_progress("write", argv, archive, progress, cwd=folder)
 

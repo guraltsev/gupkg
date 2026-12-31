@@ -450,8 +450,22 @@ is unpacked from where it is and stays there. (An administrator run copies it fi
 version that is there already is not copied again. Files that you changed on purpose get a number of their own:
 `gupkg pkg pack teardown@2.0 -o games --as 2.0.local.1`. Such a `.local.` version is installed only by its full name.
 
-7-Zip runs with Ultra, LZMA2, dictionary 2048 MB, word size 64, solid, one thread. That needs about 21 GB of memory; the dictionary is
-halved until it fits in 80% of the machine's.
+`--level` chooses between time and size:
+
+| Level | 7-Zip settings (solid 7z) | Memory to pack |
+| --- | --- | --- |
+| `store` | no compression | little |
+| `fast` | LZMA2 level 1, dictionary 1 MB, all processors | little |
+| `normal` (default) | LZMA2 level 5, dictionary 32 MB, up to 8 threads | about 2 GB |
+| `high` | LZMA2 Ultra, dictionary 256 MB, two threads | about 3 GB |
+| `max` | LZMA2 Ultra, dictionary 2048 MB, one thread; hours for a large game | about 21 GB |
+
+The dictionary is halved until packing fits in 80% of the machine's memory. An `App.7z` that exists already is kept or copied as it is.
+
+`gupkg pkg pack NAME[@VERSION] --test` packs nothing. It compresses the same sample, taken from all over `App`, with every level (at most
+60 seconds each, `--seconds N` changes that), shows the size and time to expect for the whole program, and suggests the fastest level
+that is within 2% of the smallest. A level that does not finish the sample in time has no size. Repeated data that is far apart, which `high`
+and `max` find, does not show in a sample.
 
 `gupkg pkg log NAME [-o FILE]` writes the SHA-256 of every file of a version, in the format of `sha256sum`, to give to others.
 `gupkg verify NAME --against FILE` compares an installed `App` with such a list and changes nothing. Without `FILE` it takes the `App.files` that a source has for

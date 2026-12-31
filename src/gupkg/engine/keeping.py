@@ -2,7 +2,8 @@
 
 Usage and API
 -------------
-``pack_versions(engine, view, version, scope)`` packs the old versions of a package, ``copy_versions(...)`` copies them to a source. ``accept_files(...)`` makes the present files of a
+``pack_versions(engine, view, version, scope)`` packs the old versions of a package, ``copy_versions(...)`` copies them to a source, and
+``try_levels(...)`` tries the compression levels on a sample of one. ``accept_files(...)`` makes the present files of a
 version the ones it is compared with. ``persist_paths(...)`` moves data out of ``App`` into ``data``. Each returns a ``PackageResult``.
 
 Implementation Approach
@@ -28,17 +29,19 @@ from ..report.console import format_bytes
 from ..report.events import Step, Warning, emit
 from ..services.http import file_digest
 from ..services.safepath import UnsafePath, check_member_name, is_reparse_point
+from ..services.unpack.sevenzip import DEFAULT_PACK_LEVEL
 from ..system.port import Mode
 from .context import Engine, require_work_folder
 from .discard import delete_leftover, put_aside, require_unused
 from .filelog import scan_app, settled_log, skipped_paths, write_log
 from .packed import PackError, pack_app, settle_copies
+from .packtrial import Trial, run_trials, suggest
 from .planner import PlanError, needs_app
 from .portable import PortableError, copy_whole, scratch_name
 from .sourcing import copy_to_source
 
 
-def pack_versions(engine: Engine, view: PackageView, version: str | None, scope: Scope) -> PackageResult:
+def pack_versions(engine: Engine, view: PackageView, version: str | None, scope: Scope, level: str = DEFAULT_PACK_LEVEL) -> PackageResult:
     """Pack one version of a package, or every old one, and free the space of its ``App``.
 
     Parameters
@@ -51,6 +54,8 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, scope:
         The version; every one that is neither active nor next in line when omitted.
     scope : Scope
         The scope of the run, for the result and the advice at the end.
+    level : str
+        The name of one of ``PACK_LEVELS``. An archive that is there already stays as it is.
 
     Returns
     -------
@@ -77,7 +82,7 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, scope:
             # An archive that is there already is judged first; a damaged one goes, and a new one is made.
             settled = settle_copies(engine, view.path, view.name, state, view.local.kept, needs_app=False) if state.packed else None
             made = settled is None or settled.removed == ARCHIVE_NAME
-            size = pack_app(engine, view.path, view.name, state, view.local.kept) if made else (state.path / ARCHIVE_NAME).stat().st_size
+            size = pack_app(engine, view.path, view.name, state, view.local.kept, level=level) if made else (state.path / ARCHIVE_NAME).stat().st_size
         except (PackError, OSError) as error:
             failed.append(str(error))
             emit(Warning(failed[-1]))
@@ -114,6 +119,7 @@ def pack_versions(engine: Engine, view: PackageView, version: str | None, scope:
 
 def copy_versions(
     engine: Engine, scope: Scope, view: PackageView, version: str | None, source: Path, as_version: str | None = None,
+    level: str = DEFAULT_PACK_LEVEL,
 ) -> PackageResult:
     """Copy one version of a package, or every one that has files, into a source; the root stays as it is.
 
@@ -131,6 +137,8 @@ def copy_versions(
         The folder of the source.
     as_version : str, optional
         Another version name for the copy; only with *version*.
+    level : str
+        The name of one of ``PACK_LEVELS``.
 
     Returns
     -------
@@ -156,7 +164,7 @@ def copy_versions(
     copied, there, failed = [], [], []
     for state in chosen:
         try:
-            (copied if copy_to_source(engine, scope, view, state, source, as_version) else there).append(state.name)
+            (copied if copy_to_source(engine, scope, view, state, source, as_version, level) else there).append(state.name)
         except (PackError, OSError, ValueError) as error:
             failed.append(str(error))
             emit(Warning(failed[-1]))
@@ -174,6 +182,82 @@ def copy_versions(
         view.name, "pack", not failed, "failed" if failed else "packed" if copied else "unchanged", version, None, scope.mode,
         EXIT_FAILED if failed else 0, error, None, engine.log_path(view.path), (), {"packed": copied, "present": there, "note": note},
     )
+
+
+def try_levels(engine: Engine, view: PackageView, version: str | None, seconds: int, mode: Mode) -> PackageResult:
+    """Compress a sample of one version with every level, and say what each would give and which one to take.
+
+    Parameters
+    ----------
+    engine : Engine
+        The machine.
+    view : PackageView
+        The package.
+    version : str, optional
+        The version; the active one, or else the newest with files, when omitted.
+    seconds : int
+        The longest time for each level.
+    mode : Mode
+        The mode of the run, for the result.
+
+    Returns
+    -------
+    PackageResult
+        ``tested``, with one entry for each level and the suggested one, or a failure. The package is as it was.
+
+    Raises
+    ------
+    PlanError
+        If the version has no ``App`` to take a sample of.
+    """
+    # The files of the versions of one program are alike, so one version answers for all.
+    ready = [state for state in view.local.valid_versions if state.populated]
+    wanted = version or (view.installed.version if view.installed is not None else None)
+    state = next((item for item in ready if wanted is not None and item.name.casefold() == wanted.casefold()), None)
+    if state is None and version is None and ready:
+        state = ready[-1]
+    if state is None:
+        raise PlanError(f"{view.name} {version or ''}".rstrip() + " has no App here to try the levels on")
+
+    try:
+        unpacked, sampled, trials = run_trials(engine, view.path, state, view.local.kept, seconds)
+    except (PackError, OSError) as error:
+        failure = {"code": "not-tested", "message": str(error)}
+        return PackageResult(view.name, "pack", False, "failed", state.name, None, mode, EXIT_FAILED, failure, None, engine.log_path(view.path))
+    best, reason = suggest(trials, unpacked)
+
+    # The table, then what its numbers cannot know, then the advice.
+    emit(Step(f"{view.name} {state.name}: {format_bytes(unpacked)}, judged by a sample of {format_bytes(sampled)}", "ok"))
+    emit(Step("\n".join((
+        f"{'level':<8}{'archive':>12}{'of App':>9}{'saves':>12}{'speed':>13}{'time':>12}", *(_trial_row(item, unpacked) for item in trials),
+    ))))
+    emit(Step("estimates: the disks may be slower than the fast levels, max gets slower on much data, and reading the archive back comes on top", "info"))
+    emit(Step("a sample cannot show repeated data that is far apart, which high (256 MB) and max (2048 MB) find: their archive may be smaller", "info"))
+    note = f"suggestion: --level {best} ({reason})" if best else reason
+    emit(Step(note, "ok"))
+    rows = [{
+        "level": item.level, "ratio": item.ratio, "bytes_per_second": round(item.speed), "seconds": round(unpacked / item.speed) if item.speed else None,
+        "size": None if item.ratio is None else round(unpacked * item.ratio),
+    } for item in trials]
+    return PackageResult(
+        view.name, "pack", True, "tested", state.name, None, mode, 0, None, None, engine.log_path(view.path), (),
+        {"levels": rows, "suggested": best, "unpacked_size": unpacked, "sample_size": sampled, "note": note},
+    )
+
+
+def _trial_row(trial: Trial, unpacked: int) -> str:
+    """Return the line of the table for one level; a level that did not finish has a speed but no size."""
+    cost = f"{format_bytes(round(trial.speed)) + '/s':>13}{_duration(unpacked / trial.speed):>12}" if trial.speed else f"{'?':>13}{'?':>12}"
+    if trial.ratio is None:
+        return f"{trial.level:<8}{'?':>12}{'?':>9}{'?':>12}{cost}  not finished in time"
+    size = min(round(unpacked * trial.ratio), unpacked)
+    return f"{trial.level:<8}{format_bytes(size):>12}{size / unpacked:>9.1%}{format_bytes(unpacked - size):>12}{cost}"
+
+
+def _duration(seconds: float) -> str:
+    """Return a time in hours or minutes, as exact as an estimate is."""
+    minutes = seconds / 60
+    return "under 1 min" if minutes < 1 else f"{minutes:.0f} min" if minutes < 90 else f"{minutes / 60:.1f} h"
 
 
 def accept_files(engine: Engine, view: PackageView, version: str | None, mode: Mode) -> PackageResult:

@@ -196,9 +196,11 @@ gupkg keeps its state in `<root>\.gupkg`.
 ## Keep old versions, but small
 
 ```bat
-gupkg pkg pack gimp                    :: every old version: App becomes App.7z; hours for a large game
+gupkg pkg pack gimp                    :: every old version: App becomes App.7z
 gupkg pkg pack gimp@3.0                :: only this one
 gupkg pkg pack --all                   :: the old versions of every package
+gupkg pkg pack gimp --test             :: pack nothing: try every level on a sample and suggest one
+gupkg pkg pack gimp --level max        :: the smallest archive; hours for a large game
 gupkg switch gimp 3.0                  :: go back: unpacks it, needs no network, then deletes the archive
 ```
 
@@ -221,14 +223,16 @@ as a mod, use `gupkg pkg accept Teardown` instead.
 
 ```bat
 gupkg --root C:\Games source add games E:\Games       :: once: a folder on another drive that keeps packed versions
-gupkg --root C:\Games pkg pack Teardown -o games      :: hours for a large game; the root stays as it is
+gupkg --root C:\Games pkg pack Teardown --test        :: a minute or two: what each level would save, and how long it takes
+gupkg --root C:\Games pkg pack Teardown -o games      :: the root stays as it is
 gupkg --root C:\Games install Teardown                :: on another machine with the same source: the newest version
 gupkg --root C:\Games update Teardown                 :: go to a newer version that is in the source
 gupkg --root C:\Games install Teardown@1.0            :: go to an older one
 ```
 
 Close the game and its launcher first: a file that is locked or changes meanwhile fails the command, and nothing is kept.
-Compressing with the 2048 MB dictionary needs about 21 GB of memory (a smaller one is used on a machine with less), and unpacking
+Many games are compressed already: when `--test` suggests `store` or `fast`, a slower level only costs time.
+Compressing with the 2048 MB dictionary of `max` needs about 21 GB of memory (a smaller one is used on a machine with less), and unpacking
 needs up to the size of the dictionary. Installing unpacks straight from the drive; the archive is not copied to the local disk first.
 
 - To save space in the root and keep the old versions there, leave out `-o`: `gupkg pkg pack Teardown` turns each old `App` into `App.7z`.

@@ -3,7 +3,8 @@
 Behaviour covered: the archive and the stored version folder are written, both ``pkg.toml`` files name the archive, and the version
 installs from the store and in place after its ``App`` was deleted, without leaving a copy of the archive in the cache; what cannot
 be packed is refused before anything is written; a failure or a change of ``App`` meanwhile leaves the store and the package as they
-were. A folder that is not a store yet is named with the command that adds it.
+were. A folder that is not a store yet is named with the command that adds it. ``--level`` trades time for size, and ``--test`` tries
+every level on a sample, suggests one and packs nothing.
 
 Real: the argument parser, the engine, real folders and, in the ``process`` tests, the bundled 7-Zip. Mocked: ``FakeSystem``, and
 7-Zip itself in the ``unit`` tests.
@@ -13,15 +14,19 @@ Out of scope: which store and version an install or update takes (``test_cli_sto
 from __future__ import annotations
 
 import _winapi
+import json
 import os
+import random
 import shutil
 from pathlib import Path
 
 import pytest
 
 from gupkg import packing
+from gupkg.engine import packtrial
 from gupkg.packing import dictionary_size
 from gupkg.services.unpack.sevenzip import SevenZip
+from gupkg.system.fake import ProcessCall
 from gupkg.system.port import ProcessResult
 from gupkg.tomlio import read_toml
 from tests.support.cli import CliWorld
@@ -254,6 +259,96 @@ def test_the_dictionary_is_halved_until_compressing_fits_in_the_memory() -> None
     """2048 MB needs about 21 GB, so a 16 GiB machine gets 1024; data smaller than the dictionary needs less."""
     gib = 1024**3
 
-    assert dictionary_size(60 * gib, 32 * gib) == 2048
-    assert dictionary_size(60 * gib, 16 * gib) == 1024
-    assert dictionary_size(gib, 16 * gib) == 2048
+    assert dictionary_size(60 * gib, 32 * gib, 2048) == 2048
+    assert dictionary_size(60 * gib, 16 * gib, 2048) == 1024
+    assert dictionary_size(gib, 16 * gib, 2048) == 2048
+
+
+# ---------------------------------------------------------------------------
+# Levels, and trying them
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.process
+def test_every_level_makes_an_archive_that_installs_again(cli_world: CliWorld, tmp_path: Path) -> None:
+    """Pack one version with each level: ``store`` keeps the size, the others shrink it, each copy brings back the same files, and ``normal`` is the default."""
+    folder = cli_world.publish_shipped("Teardown", "v1.0", files=GAME)
+    original, sizes = contents(folder / "App"), {}
+    unnamed = cli_world.cli("pkg", "pack", "Teardown", "-o", str(tmp_path / "unnamed"))
+    assert "level normal:" in unnamed.out + unnamed.err
+
+    for level in ("store", "fast", "normal", "high", "max"):
+        packed = cli_world.cli("pkg", "pack", "Teardown", "-o", str(tmp_path / level), "--level", level)
+        assert packed.code == 0 and f"level {level}:" in packed.out + packed.err, packed.out + packed.err
+        sizes[level] = (tmp_path / level / "Teardown" / "v1.0" / "App.7z").stat().st_size
+        shutil.rmtree(folder)
+        restored = cli_world.cli("install", str(tmp_path / level / "Teardown" / "v1.0"))
+        assert restored.code == 0, restored.err
+        assert contents(folder / "App") == original
+
+    assert sizes["store"] > sum(map(len, original.values())) > max(sizes[level] for level in ("fast", "normal", "high", "max"))
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    ("compressible", "suggested"), [pytest.param(False, {"store"}, id="packed-data"), pytest.param(True, {"fast", "normal", "high", "max"}, id="text")],
+)
+def test_a_test_measures_every_level_and_changes_nothing(cli_world: CliWorld, compressible: bool, suggested: set[str]) -> None:
+    """Data that is compressed already is only worth storing, text is worth compressing, and the package stays as it was."""
+    chooser = random.Random(0)
+    data = "".join(chooser.choices("abcdefgh" if compressible else [chr(code) for code in range(256)], k=1_500_000))
+    folder = cli_world.publish_shipped("Teardown", "v1.0", files=GAME)
+    (folder / "App" / "level 2.pak").write_bytes(data.encode("latin-1"))
+    before = contents(folder)
+
+    result = cli_world.cli("pkg", "pack", "Teardown", "--test", "--json")
+
+    assert result.code == 0, result.err
+    details = json.loads(result.out)["results"][0]["details"]
+    assert [row["level"] for row in details["levels"]] == ["store", "fast", "normal", "high", "max"]
+    assert all(row["ratio"] and row["bytes_per_second"] for row in details["levels"])
+    assert details["suggested"] in suggested and f"--level {details['suggested']}" in result.err
+    assert contents(folder) == before and not list((folder.parent / ".gupkg" / "work").iterdir())
+
+
+@pytest.mark.unit
+def test_the_fastest_level_that_is_nearly_as_small_is_suggested(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``normal`` wins over ``high``, which saves only 1% more; ``max`` does not finish in time, so it has no size and does not count."""
+    # Arrange: a 7-Zip whose archives have fixed sizes, and a clock that only it moves.
+    world, now = CliWorld(tmp_path), [0.0]
+    world.publish_shipped("Teardown", "v1.0", files={"a.pak": "x" * 100_000})
+    monkeypatch.setattr(packtrial.time, "monotonic", lambda: now[0])
+
+    def seven_zip(call: ProcessCall) -> ProcessResult:
+        """Write an archive of the size of the level, and take 61 seconds for the slowest."""
+        words = " ".join(call.argv)
+        percent = 100 if "-mx=0" in words else 60 if "-mx=1" in words else 50 if "-mx=5" in words else 49 if "-mmt=2" in words else 40
+        now[0] += 61 if percent == 40 else 1
+        Path(call.argv[-2]).write_bytes(b"x" * (percent * 1000))
+        return ProcessResult(0)
+
+    world.fake.processes["7z"] = seven_zip
+
+    result = world.cli("pkg", "pack", "Teardown", "--test")
+
+    assert result.code == 0, result.err
+    said = result.out + result.err
+    assert "suggestion: --level normal" in said
+    assert any(line.split()[:2] == ["max", "?"] and "not finished in time" in line for line in said.splitlines())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("words", "message"),
+    [
+        pytest.param(("Teardown", "--test", "--level", "fast"), "tries every level", id="test-with-a-level"),
+        pytest.param(("--all", "--test"), "tries every level", id="test-of-all"),
+        pytest.param(("Teardown", "--seconds", "5"), "--seconds needs --test", id="seconds-without-test"),
+        pytest.param(("Teardown", "--test", "--seconds", "0"), "from 1 to 3600", id="no-time"),
+    ],
+)
+def test_options_that_contradict_a_test_are_usage_errors(cli_world: CliWorld, words: tuple[str, ...], message: str) -> None:
+    """A test tries every level of named packages, so options that say otherwise are refused before anything runs."""
+    result = cli_world.cli("pkg", "pack", *words)
+
+    assert result.code == 2 and message in result.err

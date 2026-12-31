@@ -33,7 +33,7 @@ from ..model.version import ARCHIVE_NAME, command_name
 from ..report.events import Progress, Step, Warning, emit, phase
 from ..services.safepath import UnsafePath, check_member_set, is_reparse_point, remove_tree
 from ..services.unpack import LOCAL_ARCHIVE_LIMITS, UnpackPlan, unpack_artifact
-from ..services.unpack.sevenzip import SevenZip, SevenZipError
+from ..services.unpack.sevenzip import DEFAULT_PACK_LEVEL, PACK_LEVELS, SevenZip, SevenZipError
 from .appbuild import Populated, move_into_place
 from .context import Engine, require_trusted_tools, require_work_folder
 from .discard import discard, put_aside
@@ -53,8 +53,6 @@ from .filelog import (
 from .portable import create_markers, hand_back, named_items, scratch_name
 from .receipts import read_receipt, update_receipt
 
-# The largest dictionary, in MiB: the bigger it is, the farther apart repeated data is still found.
-MAX_DICTIONARY_MB = 2048
 # What 7-Zip needs to compress, as a multiple of the dictionary (its own dialog shows 21 GB for 2048 MB).
 _MEMORY_PER_DICTIONARY = 10.5
 # The part of the physical memory that compressing may use.
@@ -92,6 +90,7 @@ class Settled:
 
 def pack_app(
     engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, *, into: Path | None = None,
+    level: str = DEFAULT_PACK_LEVEL,
 ) -> int:
     """Compress the ``App`` of a version into ``App.7z`` beside it, or in another folder, and return the size of the archive.
 
@@ -111,6 +110,8 @@ def pack_app(
         The files of the package.
     into : Path, optional
         An unfinished folder of a source that gets the archive directly, without a copy on the disk of the root.
+    level : str
+        The name of one of ``PACK_LEVELS``.
 
     Returns
     -------
@@ -145,10 +146,10 @@ def pack_app(
         work.mkdir()
         made = (into or work) / ARCHIVE_NAME
         unpacked = sum(item.size for item in files.values())
-        dictionary = dictionary_size(unpacked, engine.system.physical_memory())
-        emit(Step(f"compressing {len(files)} files (LZMA2, dictionary {dictionary} MB, one thread; this can take hours)"))
+        dictionary = dictionary_size(unpacked, engine.system.physical_memory(), PACK_LEVELS[level].dictionary_mb)
+        emit(Step(f"compressing {len(files)} files ({describe_level(level, dictionary)})"))
         tool = SevenZip(engine.system, engine.seven_zip_path())
-        tool.pack(app, made, dictionary, progress_bar("compressing", unpacked), exclude=skip)
+        tool.pack(app, made, dictionary, progress_bar("compressing", unpacked), exclude=skip, level=PACK_LEVELS[level])
         prove(tool, made, files)
         if list_app(app, skip) != before:
             raise PackError(f"files of {name} {version} changed while it was being packed; close the program and pack again. Nothing was kept")
@@ -386,8 +387,26 @@ def compare_times(files: Mapping[str, FileRecord], log: Mapping[str, FileRecord]
 # ---------------------------------------------------------------------------
 
 
-def dictionary_size(unpacked: int, memory: int) -> int:
-    """Return the dictionary size in MiB: 2048, halved until compressing fits in 80% of the memory.
+def describe_level(level: str, dictionary: int) -> str:
+    """Return the settings of a level in words, for the line that announces the compression.
+
+    Parameters
+    ----------
+    level : str
+        The name of one of ``PACK_LEVELS``.
+    dictionary : int
+        The dictionary in MiB that this machine and this program get.
+
+    Returns
+    -------
+    str
+        For example ``level normal: LZMA2, up to 8 threads, dictionary 32 MB``.
+    """
+    return f"level {level}: {PACK_LEVELS[level].summary}" + (f", dictionary {dictionary} MB" if dictionary else "")
+
+
+def dictionary_size(unpacked: int, memory: int, largest: int) -> int:
+    """Return the dictionary size in MiB: the largest of the level, halved until compressing fits in 80% of the memory.
 
     Parameters
     ----------
@@ -395,6 +414,8 @@ def dictionary_size(unpacked: int, memory: int) -> int:
         The bytes to compress; 7-Zip never uses a dictionary larger than its data.
     memory : int
         The physical memory of the machine in bytes.
+    largest : int
+        The dictionary of the level in MiB: the bigger it is, the farther apart repeated data is still found.
 
     Returns
     -------
@@ -403,13 +424,13 @@ def dictionary_size(unpacked: int, memory: int) -> int:
 
     Examples
     --------
-    A large game on a machine with 32 GiB and on one with 16 GiB, and a small program on the latter:
+    The largest level for a large game on a machine with 32 GiB and on one with 16 GiB, and for a small program on the latter:
 
     >>> gib = 1024**3
-    >>> dictionary_size(60 * gib, 32 * gib), dictionary_size(60 * gib, 16 * gib), dictionary_size(gib, 16 * gib)
+    >>> dictionary_size(60 * gib, 32 * gib, 2048), dictionary_size(60 * gib, 16 * gib, 2048), dictionary_size(gib, 16 * gib, 2048)
     (2048, 1024, 2048)
     """
-    size = MAX_DICTIONARY_MB
+    size = largest
     while size > 64 and min(size * 1024**2, unpacked) * _MEMORY_PER_DICTIONARY > memory * _MEMORY_SHARE:
         size //= 2
     return size

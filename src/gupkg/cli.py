@@ -47,6 +47,7 @@ from .engine.context import Engine, stop_marker
 from .engine.errors import describe
 from .engine.fingerprint import LINK_MARK
 from .engine.filelog import compare_app, read_log, settled_log, skipped_paths
+from .engine.packtrial import TRIAL_SECONDS
 from .engine.receipts import read_receipt, receipt_checksum
 from .engine.sourcing import require_outside_roots
 from .model.checksum import ChecksumInvalid, parse_skip_flag
@@ -67,6 +68,7 @@ from .report.session import RunSession
 from .selfmgmt.location import RunningGupkg, locate_running_gupkg
 from .selfmgmt.status import self_status
 from .scope import build_scope, build_scope_and_layers, default_folders
+from .services.unpack.sevenzip import DEFAULT_PACK_LEVEL, PACK_LEVELS
 from .settingsload import LayerReport, settings_file
 from .system.fake import FakeSystem
 from .system.port import Mode, System
@@ -262,6 +264,10 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
             return _usage_error(tokens, "pkg pack needs the name of a package, or --all")
         if args.as_version is not None and (args.output is None or into_store or len(args.names) != 1):
             return _usage_error(tokens, "--as takes one NAME@VERSION and -o")
+        if args.test and (into_store or args.all or args.level is not None or args.as_version is not None):
+            return _usage_error(tokens, "pkg pack --test takes names of packages; it tries every level and packs nothing")
+        if args.seconds is not None and not args.test:
+            return _usage_error(tokens, "--seconds needs --test")
         args.directory, args.into_store = args.names[0] if args.names else ".", into_store
         targets = [] if into_store else list(args.names)
     for target in targets:
@@ -380,6 +386,13 @@ def _overwrite_kinds(text: str) -> tuple[str, ...]:
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def _trial_seconds(text: str) -> int:
+    """Parse ``--seconds``: a whole number from 1 to 3600."""
+    if not text.isascii() or not text.isdigit() or not 1 <= int(text) <= 3600:
+        raise argparse.ArgumentTypeError("a whole number of seconds from 1 to 3600 is needed")
+    return int(text)
+
+
 def _start_menu_subfolder(text: str) -> str:
     """Parse ``--prefix``: a folder below the root's Start Menu folder; a full path or a ``..`` is a usage error."""
     try:
@@ -476,8 +489,9 @@ def _execute(
     args = run.args
 
     # Consequential: a plan with several targets is confirmed once (decision D25); --yes answers, --no-input is exit code 5.
-    # A verify without --fix and an update --check-only change nothing, so they ask nothing.
+    # A verify without --fix, an update --check-only and a pack --test change nothing, so they ask nothing.
     changes = not (command == "verify" and not getattr(args, "fix", False)) and not getattr(args, "check_only", False)
+    changes = changes and not getattr(args, "test", False)
     if changes and len(targets) > 1 and not args.yes:
         question = f"{command} {len(targets)} packages ({', '.join(targets[:5])}{', ...' if len(targets) > 5 else ''})?"
         if args.no_input:
@@ -1119,8 +1133,11 @@ def _cmd_pkg(run: _Run) -> int:
             if args.into_store:
                 return _pkg_pack(run)
             names = args.names or [view.name for view in _catalog(run).list(ListFilter()).views if view.local is not None and view.name.casefold() != "gupkg"]
+            # A test packs nothing, so where the archive would go does not matter.
+            if args.test:
+                return _lifecycle(run, command, names, lambda target: Request("pack", target, try_seconds=args.seconds or TRIAL_SECONDS))
             output = _source_folder(run, args.output) if args.output is not None else None
-            code = _lifecycle(run, command, names, lambda target: Request("pack", target, output=output, as_version=args.as_version))
+            code = _lifecycle(run, command, names, lambda target: Request("pack", target, output=output, as_version=args.as_version, level=args.level))
             # `info` and the message about an unplugged drive read these notes; a run without them has still copied everything.
             if output is not None:
                 with suppress(OSError):
@@ -1266,7 +1283,7 @@ def _pkg_pack(run: _Run) -> int:
 
     # The work is shown like a run: steps, and a bar at a terminal.
     with use_reporter(ConsoleReporter(sys.stderr if run.json else None, color=run.scope.settings["ui.color"])):
-        packed = pack_version(run.system, folder, store, scope=scope)
+        packed = pack_version(run.system, folder, store, scope=scope, level=run.args.level or DEFAULT_PACK_LEVEL)
 
     # Say where the archive is and how to install it; what may be deleted is the user's decision.
     root = root_of_path(folder) or folder.parent.parent
@@ -1281,8 +1298,8 @@ def _pkg_pack(run: _Run) -> int:
         )),
         f"To free the space here, delete {folder / 'App'}. To get it back:",
         f'  gupkg --root "{root}" install "{folder.parent.relative_to(root).as_posix()}@{version}"',
-        "Files that change in App from now on (saves, settings, mods) are not in the archive. Unpacking needs up to "
-        f"{packed.dictionary_mb} MB of memory.",
+        "Files that change in App from now on (saves, settings, mods) are not in the archive."
+        + (f" Unpacking needs up to {packed.dictionary_mb} MB of memory." if packed.dictionary_mb else ""),
     )))
     _document(run, results.envelope(
         "pkg pack", ok=True, exit_code=EXIT_OK, package=name, version=version, archive=str(packed.archive), sha256=packed.sha256,
@@ -1938,15 +1955,19 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Compress the App of every old version of a package into App.7z beside it, then delete that App once the archive has "
                     "been read back and compared. `gupkg switch NAME VERSION` unpacks it, without the vendor. The active version is not "
                     "packed. With -o, compress the App of one shipped version (an adopted game) into a store instead: `gupkg install` and "
-                    "`gupkg update` find it in the folders of the setting store.paths, and its App is not deleted. 7-Zip runs with Ultra, "
-                    "LZMA2, a 2048 MB dictionary (less when it would need over 80% of the memory), word size 64, solid and one thread. "
-                    "This can take hours.",
-        epilog="example:\n  gupkg pkg pack gimp\n  gupkg pkg pack gimp@3.0\n  gupkg pkg pack --all\n"
+                    "`gupkg update` find it in the folders of the setting store.paths, and its App is not deleted. --level "
+                    "chooses between time and size: store (no compression), fast, normal (the default), high, and max, which can take hours "
+                    "and about 21 GB of memory (less on a smaller machine). --test tries them all on a sample of the program, packs nothing, "
+                    "and suggests one.",
+        epilog="example:\n  gupkg pkg pack gimp\n  gupkg pkg pack gimp@3.0\n  gupkg pkg pack --all\n  gupkg pkg pack gimp --test\n  gupkg pkg pack gimp --level max\n"
                "  gupkg pkg pack C:\\Games\\Teardown\\v1.0 -o D:\\GameStore",
     )
     leaf.add_argument("names", nargs="*", metavar="NAME[@VERSION]", help="packages whose old versions are packed; with -o every version, or a version directory")
     leaf.add_argument("--all", action="store_true", help="pack the old versions of every package of the root")
     leaf.add_argument("-o", "--output", metavar="SOURCE", help="copy to this source (its name) or folder instead; the root stays as it is")
+    leaf.add_argument("--level", choices=tuple(PACK_LEVELS), help=f"how hard to compress, from the fastest to the smallest (default: {DEFAULT_PACK_LEVEL})")
+    leaf.add_argument("--test", action="store_true", help="only try every level on a sample, and show size, time and a suggestion")
+    leaf.add_argument("--seconds", type=_trial_seconds, metavar="N", help=f"with --test: the longest time for each level (default: {TRIAL_SECONDS})")
     leaf.add_argument("--as", dest="as_version", metavar="VERSION", help="with -o: the version number of the copy, for files that you changed")
     _options(leaf, mutating=True, events=True)
     leaf = actions.add_parser(
