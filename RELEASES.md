@@ -99,6 +99,7 @@ row.
 
 | Version | Commit | Date | SHA-256 | Notes |
 |---|---|---|---|---|
+| 1.1.27 | `d0147277d6f24db1b50e8b130bcf25e3e0a8ca28` | 2026-12-30 | 684585320e15cb82cc8c51671cae959d4d4cb4d14743dcbfbb2e70d1d518f75c | pkg pack: --level (store, fast, normal, high, max; default now normal) and --test, which tries every level on a sample and suggests one |
 | 1.1.26 | `557a5a01b79207e86c4f77bd2f244b42b39de044` | 2026-12-27 | dd06bc9aa114815db97976beab30a914b941221f1b54f333a529570d49f9b5bd | The log of a run that finds no package goes to the root it acts on |
 | 1.1.25 | `af9c5259cf9a99287796b426a5ac16f7afb05585` | 2026-12-27 | 1f834565ccf541d3ddb4b3d76ec37e010e8301a35bd7ebb3c511a5ddaf684fd8 | AutoHotkey-style installer links are accepted; the registry tool supports packages with hooks |
 | 1.1.24 | `bbfd1bbb843fbe4147339f00ca950e1b3bb5d981` | 2026-12-26 | 62159772e84e88476af670d2670b4f1704184919574181f63ab749bbf8a410a2 | gupkg 1.1.24 |
