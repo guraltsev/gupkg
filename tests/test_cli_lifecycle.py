@@ -470,8 +470,8 @@ def test_cleanup_plan_names_everything_that_cleanup_deletes(cli_world: CliWorld)
     # Act and assert: the plan names all of it and deletes nothing.
     planned = cli_world.cli("cleanup", "--keep", "0", "--plan")
     assert planned.code == 0, planned.err
-    for line in ("remove the App of 1.0.0", "remove the leftover work folder unpack-crashed", "keep the App of 2.0.0: current",
-                 f"remove 1 old log file in {log.parent}", f"remove the old registry copy {tree}"):
+    for line in ("remove the App of 1.0.0", f"remove the work folder {leftover} (0 B)", "keep the App of 2.0.0: current",
+                 f"remove 1 old log file in {log.parent}", f"remove the old cache copy {tree}"):
         assert line in planned.out
     assert all(path.exists() for path in doomed)
 
@@ -522,7 +522,7 @@ def test_a_populate_hook_that_needs_an_unavailable_module_fails_naming_it_and_st
 
 
 def test_a_registry_that_cannot_be_reached_is_warned_about_and_its_copy_is_used(cli_world: CliWorld) -> None:
-    """update synchronises the registry first; when that fails the user is told and the cached recipe still serves."""
+    """update pulls the remote sources first; when that fails the user is told and the cached recipe still serves."""
     cli_world.tracker("tool")
     cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
     cli_world.announce("tool", "2.0.0")
@@ -530,10 +530,10 @@ def test_a_registry_that_cannot_be_reached_is_warned_about_and_its_copy_is_used(
     result = cli_world.cli("update", "tool", "--download-only")
 
     assert result.code == 0, result.out + result.err
-    assert "could not be synchronised" in result.err and (cli_world.user / "tool" / "2.0.0" / "App").is_dir()
+    assert "could not be pulled" in result.err and (cli_world.user / "tool" / "2.0.0" / "App").is_dir()
 
 
-def test_an_update_plan_writes_nothing_and_synchronises_nothing(cli_world: CliWorld) -> None:
+def test_an_update_plan_writes_nothing_and_pulls_nothing(cli_world: CliWorld) -> None:
     """update --download-only --plan shows the look at the vendor and a skipped switch; it writes no version and syncs no registry."""
     cli_world.tracker("tool")
     cli_world.registry({"tool": {"versions": {"1.0.0": {"app.exe": "x"}}}})
@@ -543,7 +543,7 @@ def test_an_update_plan_writes_nothing_and_synchronises_nothing(cli_world: CliWo
 
     assert planned.code == 0, planned.out + planned.err
     assert "look for a new version at the vendor" in planned.out and "Activate (skipped)" in planned.out
-    assert "synchronised" not in planned.err
+    assert "pulled" not in planned.err
     assert not (cli_world.user / "tool" / "2.0.0").exists()
 
 

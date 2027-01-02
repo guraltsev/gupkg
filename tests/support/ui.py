@@ -32,6 +32,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from gupkg.cli import _build_parser
 from gupkg.selfmgmt.location import RunningGupkg
 from gupkg.system.fake import FakeSystem
 from gupkg.report.events import API_VERSION
@@ -150,6 +151,8 @@ if events is not None and name is not None:
             with open(base / "calls.jsonl", "a", encoding="utf-8") as handle:
                 handle.write(json.dumps({"saw_stop": os.path.lexists(stop_file), "stop_file": stop_file}) + "\n")
             stopped = True
+    for text in events.get("warnings", []):
+        put(glob, {"event": "warning", "text": text})
     if events.get("run_end", True):
         put(glob, {"event": "run_end", "summary": "", "exit_code": (doc or {}).get("exit_code", 0), "result": events.get("result", doc)})
     glob.close()
@@ -257,6 +260,8 @@ class FakeGupkg:
     def calls(self) -> list[dict[str, Any]]:
         """Return the calls the double received, in order (each has ``argv``, ``key``, ``targets`` and ``options``).
 
+        The double answers any words, so every call is put to the argument parser of gupkg here: one that gupkg would refuse fails the test.
+
         Returns
         -------
         list[dict[str, Any]]
@@ -264,7 +269,10 @@ class FakeGupkg:
         """
         path = self.dir / "calls.jsonl"
         lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-        return [item for item in map(json.loads, lines) if "argv" in item]
+        calls = [item for item in map(json.loads, lines) if "argv" in item]
+        for call in calls:
+            _build_parser().parse_args(call["argv"])
+        return calls
 
     def stop_events(self) -> list[dict[str, Any]]:
         """Return what the double saw of its stop marker (``saw_stop``).
@@ -773,7 +781,7 @@ class RealWorld:
         for version in versions:
             folder = (root or self.user) / name / version
             (folder / "App").mkdir(parents=True)
-            (folder / "pkg.toml").write_text(f'format = 2\ndescription = "{name}"\n[source]\nshipped = true\n', encoding="utf-8")
+            (folder / "pkg.toml").write_text(f'format = 2\ndescription = "{name}"\n', encoding="utf-8")
             (folder / "App" / "app.exe").write_text(version, encoding="utf-8")
 
     def run(self, launcher: str, *args: str, timeout: float = 120) -> subprocess.CompletedProcess:

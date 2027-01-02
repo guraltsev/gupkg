@@ -113,8 +113,8 @@ def test_one_invalid_package_version_or_tracker_is_reported_and_skipped(system, 
 @pytest.mark.parametrize(
     ("registry", "reason"),
     [
-        pytest.param({}, "unsupported registry format", id="no-registry-file"),
-        pytest.param({"format": 1}, "unsupported registry format", id="format-1"),
+        pytest.param({}, "unsupported format", id="no-registry-file"),
+        pytest.param({"format": 1}, "unsupported format", id="format-1"),
         pytest.param({"format": 2, "fingerprints": {"foo/1.0": "not-a-hash"}}, "fingerprints", id="malformed-fingerprint"),
     ],
 )

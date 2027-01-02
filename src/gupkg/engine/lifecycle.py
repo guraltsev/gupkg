@@ -29,28 +29,31 @@ from __future__ import annotations
 import os
 import shutil
 import traceback
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 from ..catalog.catalog import (
     Candidate,
     Catalog,
     CatalogError,
     ListFilter,
-    NeedsRepair,
     NoValidVersion,
     NoVersionKnown,
     NotFound,
     NotInstalled,
+    needs_repair,
+    not_installed,
     manifest_modes,
 )
-from ..catalog.local import DATA_DIR_NAME, GROUP_MARKER, is_inside
-from ..catalog.record import read_install_record, write_install_record
+from ..catalog.local import DATA_DIR_NAME, GROUP_MARKER, is_inside, scan_package
+from ..catalog.record import mark_uninstalled, read_install_record, why_maybe_installed, write_install_record
 from ..catalog.registry import cache_state, registry_cache_dir
 from ..distcopy import COPIED, DIVERGED, CopyResult, DistributionRefused, copy_distribution
+from ..model.checksum import ChecksumError
 from ..model.manifest import (
     APP_MISSING_ERROR,
     NEEDS_NEWER_GUPKG,
@@ -74,21 +77,25 @@ from ..model.plan import (
     effect_key,
 )
 from ..model.scope import InputNeeded, Scope, check_supported
-from ..model.settings import Settings
+from ..model.settings import LAYER_ROOT, Settings
 from ..system.port import Mode
 from ..model.state import InstallRecord, Link, PackageView, Root
 from ..core import write_bytes_atomic
-from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, command_name, compare_versions
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, TRACKER_DIR_NAME, command_name, compare_versions, is_own_version
 from ..targets import ResolvedTarget, TargetRequest, resolve_target
 from ..report.events import Diagnostic, Error, Prompt, Step, Warning, emit, package_scope
 from ..report.logfile import expired_logs, prune_logs
+from ..services.hooks import ScriptFailed
 from ..services.safepath import is_reparse_point, remove_tree
 from ..services.unpack.sevenzip import DEFAULT_PACK_LEVEL
+from ..services.workfolder import WORK_IS_YOUNG, work_rest
+from .appbuild import registry_known_hash, with_known_hash
+from .backup import backup_versions, plan_backup
 from .context import Engine
 from .definitions import definition_record, definition_state, refresh_definition
 from .discard import replaced_folder
 from .lookup import UNUSABLE_COPY, VENDOR_UNREACHABLE, look_one, plan_first_look, plan_one
-from .sourcing import find_copy
+from .sourcing import find_changed, find_copy, find_raw, prove_raw
 from .effects import desired_effects, effect_context, find_unowned, verify_each
 from .errors import describe, failure, with_details
 from .effects import launchers_find_gupkg
@@ -100,11 +107,14 @@ from .executor import (
     prune_empty_package,
     sync_registry_tracker,
 )
-from .filelog import LOG_NAME, FileLogError, compare_published, read_published, scan_app, skipped_paths
+from .filelog import LOG_NAME, FileLogError, compare_published, may_have_accepted_files, read_published, scan_app, skipped_paths
 from .health import Diagnosis, diagnose, outdated_files, unknown_keys
-from .keeping import accept_files, copy_versions, pack_versions, persist_paths, try_levels
+from .keeping import copy_versions, pack_as, pack_versions, persist_paths, try_levels
 from .locks import PackageBusy, package_lock
+from .places import Places, find_places
 from .planner import (
+    ActiveUnknown,
+    CannotBeMade,
     Chosen,
     CleanupFacts,
     CleanupPlan,
@@ -115,15 +125,20 @@ from .planner import (
     check_names,
     check_names_between,
     check_unowned,
+    from_vendor,
+    needs_app,
     plan_cleanup,
     plan_install,
     plan_uninstall,
 )
 from .purging import judge_purge
 from .receipts import list_receipts, read_receipt, update_receipt
+from .versionfolder import has_recipe, require_free_folder, take_back_version
 
 # A work entry younger than this is never removed by ``cleanup`` (it may belong to a run that is still going).
 WORK_MIN_AGE = timedelta(hours=24)
+# The newest gupkg that refuses a settings file with ``install.keep_sources``.
+_LAST_WITHOUT_KEEP_SOURCES = "1.1.29"
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +148,7 @@ WORK_MIN_AGE = timedelta(hours=24)
 
 def install(
     engine: Engine, selectors: Sequence[str], *, refresh: bool = False, skip: str | None = None, overwrite: Sequence[str] = (),
+    ignore_saved: bool = False,
 ) -> BatchResult:
     """Install the named packages (a package that is installed is repaired); a tracker is never run.
 
@@ -148,6 +164,8 @@ def install(
         The checksum-skip option of the command line.
     overwrite : sequence of str
         The kinds of unowned file that may be replaced (``--overwrite=KINDS``).
+    ignore_saved : bool
+        Make the ``App`` from the address or the script, and use no ``src``.
 
     Returns
     -------
@@ -155,7 +173,7 @@ def install(
         One ``PackageResult`` per target, in order.
     """
     return run_batch(engine, [
-        Request("install", item, refresh=refresh, skip=skip, overwrite=tuple(overwrite)) for item in selectors
+        Request("install", item, refresh=refresh, skip=skip, overwrite=tuple(overwrite), ignore_saved=ignore_saved) for item in selectors
     ])
 
 
@@ -337,11 +355,12 @@ def repair(engine: Engine, selectors: Sequence[str], *, skip: str | None = None,
 
 
 class _Target:
-    """One resolved target of a call: its request, the resolved mode and the catalog of its settings."""
+    """One resolved target of a call: its request, the resolved mode and the catalog of its settings; *later* is what a look leaves to be kept."""
 
     def __init__(self, request: Request, resolved: ResolvedTarget, catalog: Catalog) -> None:
         self.request, self.resolved, self.catalog = request, resolved, catalog
         self.names = _RootNames(catalog)
+        self.later: list[Callable[[], tuple[dict[str, Any], tuple[str, ...]]]] = []
 
 
 class _RootNames:
@@ -467,6 +486,8 @@ def plan(engine: Engine, requests: Sequence[Request]) -> list[InstallPlan | Pack
             found.append(_plan_one(engine, target))
         except _UpToDate as nothing:
             found.append(PackageResult(nothing.view.name, request.operation, True, "up-to-date", nothing.view.installed.version if nothing.view.installed else None, mode=nothing.mode))
+        except (ActiveUnknown if request.sweep else ()) as unknown:
+            found.append(_left_alone(request.selector, unknown))
         except Exception as error:  # noqa: BLE001 - a plan that cannot be made is that target's result
             found.append(failure(request.selector, request.operation, error))
     return found
@@ -578,11 +599,12 @@ def _run_one(engine: Engine, target: _Target, sole: bool) -> PackageResult:
         path = view.path if view is not None and view.path is not None else context.package_dir(name) if _safe_name(name) else context.root
     # An operation that cannot create a package leaves a missing folder missing: no package log, no lock (the run log has it all).
     absent = request.operation not in ("install", "repair", "switch") and not Path(path).exists()
+    idle = path != context.root and _is_known_idle(engine, path)
     # Run under the package's log scope and lock; every outcome, including failure, becomes the result.
     with package_scope(name, path, root=str(context.root), sole=sole, **({"log": False} if absent else {})) as scope:
         try:
-            with nullcontext() if absent else _held(engine, request, context, name, path):
-                result = _dispatch(engine, target)
+            with nullcontext() if absent else _held(engine, request, context, name, path), _staying_idle(engine, path) if idle else nullcontext():
+                result = _dispatch_and_keep(engine, target)
         except PackageBusy as busy:
             # A sweep over a whole root leaves a busy package alone; a package the user named, like every other operation,
             # fails naming the holder.
@@ -594,6 +616,10 @@ def _run_one(engine: Engine, target: _Target, sole: bool) -> PackageResult:
                 result = PackageResult(
                     name, "cleanup", True, "locked", mode=context.mode, warnings=(str(busy),), details={"locked": True},
                 )
+        # Nor does it stop at a package of which it may not delete anything; after an older gupkg that can be every uninstalled one.
+        except (ActiveUnknown if request.sweep else ()) as unknown:
+            emit(Step(str(unknown), "detail"))
+            result = _left_alone(name, unknown)
         # Nothing newer than ``current`` is a success, not a failure.
         except _UpToDate as nothing:
             emit(Step(f"{nothing.view.name} is up to date", "detail"))
@@ -617,6 +643,30 @@ def _run_one(engine: Engine, target: _Target, sole: bool) -> PackageResult:
     return result
 
 
+def _left_alone(name: str, error: ActiveUnknown) -> PackageResult:
+    """Return the result of a sweep for a package of which it deletes nothing, because its active version is not known."""
+    return PackageResult(name, "cleanup", True, "active-unknown", details={"why": str(error)})
+
+
+def _is_known_idle(engine: Engine, path: Path) -> bool:
+    """Return whether a package is known not to be installed, before the run writes a log that looks like an installation."""
+    if not os.path.lexists(path):
+        return True
+    local, read = scan_package(path, engine.system), read_install_record(path)
+    return local.current.status == "absent" and read.problem is None and why_maybe_installed(local, read) is None
+
+
+@contextmanager
+def _staying_idle(engine: Engine, path: Path) -> Iterator[None]:
+    """Note afterwards that a package is still not installed, when what the run wrote, such as a record, a receipt or a log, says otherwise."""
+    try:
+        yield
+    finally:
+        if os.path.lexists(path) and why_maybe_installed(scan_package(path, engine.system), read_install_record(path)) is not None:
+            with suppress(OSError, ValueError):
+                mark_uninstalled(path)
+
+
 def _held(engine: Engine, request: Request, context: Scope, name: str, path: Path):
     """Return the lock one operation holds on one package: every operation that changes it, never a read-only verify."""
     changes = request.operation != "verify" or request.fix
@@ -630,11 +680,30 @@ def _safe_name(name: str) -> bool:
     return bool(name) and not any(part in ("", ".", "..") for part in name.split("/")) and ":" not in name and "\\" not in name
 
 
+def _dispatch_and_keep(engine: Engine, target: _Target) -> PackageResult:
+    """Run the operation of a target, and then keep what a look downloaded for it, also when the version could not be activated."""
+    try:
+        result = _dispatch(engine, target)
+    except Exception:
+        for keep in target.later:
+            keep()
+        raise
+    for keep in target.later:
+        kept, warnings = keep()
+        # The result of an update has the details of its look apart.
+        details = {"look": {**result.details["look"], **kept}} if "look" in result.details else kept
+        result = with_details(replace(result, warnings=(*result.warnings, *warnings)), details)
+    return result
+
+
 def _dispatch(engine: Engine, target: _Target) -> PackageResult:
     """Run the operation of the request on its resolved target."""
     # Route the request to the handler of its operation; ``verify`` is the default. An update of a bare name asks the vendor
     # first; ``name@version`` switches to that local version.
     operation = target.request.operation
+    view = target.resolved.resolved.view if target.resolved.resolved is not None else None
+    if operation in ("install", "update", "switch", "repair") and view is not None and view.path is not None:
+        _name_old_work(engine, view.path)
     if operation == "update" and not _names_version(target):
         return _update(engine, target)
     if target.request.refresh_definition:
@@ -672,7 +741,7 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
         return _cleanup(engine, target)
     if operation == "link":
         return _link(engine, target)
-    if operation in ("pack", "accept", "persist"):
+    if operation in ("pack", "backup", "persist"):
         # These work on the version that the target names, or on the package.
         selection = target.resolved.resolved
         view, version = _view(target), selection.version if selection.named_version else None
@@ -681,18 +750,25 @@ def _dispatch(engine: Engine, target: _Target) -> PackageResult:
                 return try_levels(engine, view, version, target.request.try_seconds, target.resolved.scope.mode)
             level = target.request.level or DEFAULT_PACK_LEVEL
             if target.request.output is not None:
-                # A source knows a package by its last folder name only.
-                short = view.name.rsplit("/", 1)[-1].casefold()
-                other = next((item.name for item in target.catalog.list(ListFilter()).views
-                              if item.local is not None and item.name != view.name and item.name.rsplit("/", 1)[-1].casefold() == short), None)
-                if other is not None:
-                    raise PlanError(f"{view.name} and {other} would share the folder {short} in a source; rename one of them first")
+                _require_own_folder(target, view)
                 return copy_versions(engine, target.resolved.scope, view, version, target.request.output, target.request.as_version, level, target.request.check)
+            if target.request.as_version is not None:
+                return pack_as(engine, view, version, target.request.as_version, target.resolved.scope, level)
             return pack_versions(engine, view, version, target.resolved.scope, level)
-        if operation == "accept":
-            return accept_files(engine, view, version, target.resolved.scope.mode)
+        if operation == "backup":
+            _require_own_folder(target, view)
+            return backup_versions(engine, target.resolved.scope, view, version, target.request.output, target.request.move)
         return persist_paths(engine, view, target.request.paths, target.resolved.scope.mode)
     return _verify(engine, target)
+
+
+def _require_own_folder(target: _Target, view: PackageView) -> None:
+    """Refuse to write a package into a source when another one of this root has the same last folder name, which is all a source knows."""
+    short = view.name.rsplit("/", 1)[-1].casefold()
+    other = next((item.name for item in target.catalog.list(ListFilter()).views
+                  if item.local is not None and item.name != view.name and item.name.rsplit("/", 1)[-1].casefold() == short), None)
+    if other is not None:
+        raise PlanError(f"{view.name} and {other} would share the folder {short} in a source; rename one of them first")
 
 
 def _plan_one(engine: Engine, target: _Target) -> InstallPlan:
@@ -728,6 +804,11 @@ def _plan_one(engine: Engine, target: _Target) -> InstallPlan:
         cleanup_plan, steps = _describe_cleanup(engine, target, view)
         extra = {"cleanup": cleanup_plan.to_data()}
         phases = (*phases, Phase("Cleanup", steps))
+    if request.operation == "backup":
+        _require_own_folder(target, view)
+        selection = target.resolved.resolved
+        steps = plan_backup(context, view, selection.version if selection.named_version else None, request.output, request.move)
+        phases = (*phases, Phase("Backup", steps))
     if request.operation == "link":
         extra = {"link": {"to": request.link_to, "unlink": request.unlink}}
     return InstallPlan(
@@ -759,6 +840,13 @@ def _view(target: _Target) -> PackageView:
 # ---------------------------------------------------------------------------
 
 
+def _name_old_work(engine: Engine, package_path: Path) -> None:
+    """Warn about the work folders of runs that were stopped; only ``cleanup`` deletes them."""
+    work = package_path / DATA_DIR_NAME / "work"
+    for name in sorted(_old_entries(engine, work)):
+        emit(Warning(f"{work_rest(work / name)} was left by a run that was stopped; `gupkg cleanup {command_name(package_path.name)}` deletes it"))
+
+
 def _install_like(engine: Engine, target: _Target) -> PackageResult:
     """Plan and run ``install``, ``update``, ``switch`` or ``repair`` for one target."""
     undo: list[Callable[[], None]] = []
@@ -766,40 +854,36 @@ def _install_like(engine: Engine, target: _Target) -> PackageResult:
     fresh = False
     try:
         prepared = _prepare_install(engine, target, execute=True, undo=undo)
-        fresh = not (prepared.plan.package_path / prepared.chosen.candidate.version).exists()
+        fresh = not has_recipe(prepared.plan.package_path / prepared.chosen.candidate.version)
         return execute_install(engine, prepared)
     except BaseException as error:
         # A distribution that an elevated run copied before it could plan is removed again when nothing was installed.
         for step in reversed(undo):
             step()
 
-        # A packed version whose archive is unusable was only just copied in: take it out again, or it would be chosen for good.
+        # A version whose App cannot be made was only just copied in: take it out again, or it would be chosen for good.
         copied = prepared.plan.copy_in if prepared is not None else None
-        used = prepared.chosen.state if prepared is not None else None
-        if (copied is None and used is not None and used.packed and used.path.parent != prepared.plan.package_path
-                and isinstance(error, UNUSABLE_COPY)):
-            # Files that were missing here came from a damaged copy: the next source, or the vendor, may have them.
-            emit(Warning(f"the copy in {used.path} cannot be used: {error}"))
-            target.catalog.unusable_copies.append(used.path)
-            try:
-                return _install_like(engine, target)
-            except (CatalogError, PlanError):
-                raise error from None
         if not fresh or copied is None or copied.origin != "store" or not isinstance(error, UNUSABLE_COPY):
             raise
-        remove_tree(prepared.plan.package_path / prepared.chosen.candidate.version)
+        take_back_version(prepared.plan.package_path / prepared.chosen.candidate.version)
         prune_empty_package(prepared.plan.package_path)
 
         # A version that was named is only taken from the next source; otherwise the next best is taken, if there is any.
         if target.request.operation == "switch":
             raise
-        if _names_version(target):
-            emit(Warning(f"the copy in {copied.source} cannot be used: {error}"))
-        target.catalog.leave_out(prepared.view, prepared.chosen.candidate.version, str(error))
+        _leave_out(target, prepared.view, prepared.chosen.candidate.version, copied, error)
         try:
             return _install_like(engine, target)
-        except CatalogError:
+        except (CatalogError, *UNUSABLE_COPY):
             raise error from None
+
+
+def _leave_out(target: _Target, view: PackageView, version: str, copied: CopyIn, error: BaseException) -> None:
+    """Stop offering the version of a source that cannot be made; the next choice says which was left out and why."""
+    reason = describe(error)[1]["message"]
+    if _names_version(target):
+        emit(Warning(f"the copy in {copied.source} cannot be used: {reason}"))
+    target.catalog.leave_out(view, version, reason)
 
 
 def _refresh_definition(engine: Engine, target: _Target) -> PackageResult:
@@ -864,14 +948,18 @@ def _install_newest(engine: Engine, target: _Target, wanted: str | None = None) 
             return
         for state in local.versions if local is not None else ():
             if not state.populated and not state.packed:
-                remove_tree(state.path)
+                take_back_version(state.path)
         if not own_recipe and package_path.is_dir() and not any(item.name not in (TRACKER_DIR_NAME, DATA_DIR_NAME) for item in package_path.iterdir()):
             remove_tree(package_path / TRACKER_DIR_NAME)
             prune_empty_package(package_path)
 
     # Look: write and prepare the newest version. A vendor that cannot be asked is no reason to install nothing.
     try:
-        looked = look_one(engine, request, _reread(target).resolved, target.catalog, target.resolved.settings, wanted=wanted)
+        looked = look_one(engine, request, _reread(target).resolved, target.catalog, target.resolved.settings, wanted=wanted, later=target.later)
+    except ScriptFailed:
+        # A failed script of the package is no vendor that cannot be asked, and it may have changed the machine.
+        take_back()
+        raise
     except VENDOR_UNREACHABLE as error:
         take_back()
         if wanted is not None or not (view.registry.versions or target.catalog.store_candidates(view)):
@@ -883,7 +971,7 @@ def _install_newest(engine: Engine, target: _Target, wanted: str | None = None) 
         except BaseException:
             take_back()
             raise
-        return replace(result, warnings=(message, *result.warnings))
+        return with_details(replace(result, warnings=(message, *result.warnings)), {"vendor": "unreachable"})
     except BaseException:
         take_back()
         raise
@@ -897,7 +985,7 @@ def _install_newest(engine: Engine, target: _Target, wanted: str | None = None) 
     installed = _install_like(engine, fresh)
     return with_details(
         replace(installed, warnings=(*looked.warnings, *installed.warnings)),
-        {"look": {key: value for key, value in looked.details.items() if key != "notes"}},
+        {"look": {key: value for key, value in looked.details.items() if key != "notes"}, "vendor": looked.details.get("vendor")},
     )
 
 
@@ -936,7 +1024,7 @@ def _fetch_named(engine: Engine, target: _Target) -> PackageResult | None:
         if view.local is None or catalog.check_updates_plan(view).action != "run":
             raise
         missing = error
-    looked = look_one(engine, target.request, target.resolved, catalog, target.resolved.settings, wanted=version)
+    looked = look_one(engine, target.request, target.resolved, catalog, target.resolved.settings, wanted=version, later=target.later)
     if looked.version is None or looked.version.casefold() != version.casefold():
         raise NotFound(f"{missing}; the vendor offers {looked.version or 'nothing'}")
     return None if looked.ok else replace(looked, operation="install")
@@ -952,7 +1040,7 @@ def _update(engine: Engine, target: _Target) -> PackageResult:
     view = _require_updatable(target)
 
     # Look: the vendor's newest version is written and prepared; a refusal, --check-only and --download-only stop here.
-    looked = look_one(engine, request, target.resolved, target.catalog, target.resolved.settings)
+    looked = look_one(engine, request, target.resolved, target.catalog, target.resolved.settings, later=target.later)
     if not looked.ok or looked.status != "prepared" or request.check_only or request.download_only:
         return looked
 
@@ -963,7 +1051,7 @@ def _update(engine: Engine, target: _Target) -> PackageResult:
     switched = _install_like(engine, fresh)
     return with_details(
         replace(switched, warnings=(*looked.warnings, *switched.warnings)),
-        {"look": {key: value for key, value in looked.details.items() if key != "notes"}},
+        {"look": {key: value for key, value in looked.details.items() if key != "notes"}, "vendor": looked.details.get("vendor")},
     )
 
 
@@ -984,12 +1072,9 @@ def _require_updatable(target: _Target) -> PackageView:
     view = _view(target)
     if not (request.check_only or request.download_only):
         if view.broken_reasons:
-            raise NeedsRepair(
-                f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); run `gupkg verify {command_name(view.name)} --fix` or "
-                f"`gupkg install {command_name(view.name)}`"
-            )
+            raise needs_repair(view)
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
+            raise not_installed(view)
     return view
 
 
@@ -1076,7 +1161,7 @@ def _prepare_install(
         # Continue from the destination package, whatever it looks like now.
         view = _describe_destination(catalog, name, context)
         here = view.local.version(version) if view.local is not None else None
-        if state is None or (state.packed and here is not None and (here.populated or here.packed)):
+        if state is None or (not state.populated and here is not None):
             # The root's own files of the version come before an archive elsewhere.
             state = here
         chosen = Chosen(candidate, manifest, state)
@@ -1100,9 +1185,7 @@ def _prepare_install(
         if candidate.source != "local":
             manifest = parse_manifest((candidate.path / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
             registry = _Registry(candidate.registry, candidate.fingerprint, candidate.path) if candidate.source == "registry" else registry
-            # A version folder of a store with its own archive is unpacked from there.
-            stored = catalog.stored_version(view, candidate.version) if candidate.source == "store" else None
-            state = stored if stored is not None and stored.packed else None
+            state = None
         else:
             state = view.local.version(candidate.version) if view.local is not None else None
             # A version for a newer gupkg is exit code 6; any other invalid version is refused with its problems.
@@ -1119,17 +1202,6 @@ def _prepare_install(
             other = [problem for problem in state.problems if problem != APP_MISSING_ERROR]
             if other:
                 raise InvalidVersion(f"{view.name} {candidate.version} is not valid: {'; '.join(other)}", version=candidate.version, problems=other)
-            # Files that are missing here come from a store that has the same ones, before the vendor is asked.
-            if not state.populated and not state.packed:
-                copy = find_copy(context, view.name, state, catalog.unusable_copies)
-                if copy is not None:
-                    state = replace(state, path=copy, packed=True)
-                # Without an address only a drive that is not connected can have them.
-                elif not state.manifest.source.recoverable:
-                    away = next((source for version, source in catalog.offline_versions(view.name) if version.casefold() == state.name.casefold()), None)
-                    if away is not None:
-                        raise NotFound(f"the files of {view.name} {state.name} are in {away}, which is not connected")
-
             # Remember what the followed registry publishes for this version, for the fingerprint check.
             manifest = state.manifest
             published = view.registry.version(candidate.version) if view.registry is not None else None
@@ -1138,12 +1210,26 @@ def _prepare_install(
         chosen = Chosen(candidate, manifest, state)
         package_path = view.path if view.path is not None else context.package_dir(view.name)
 
+    # Nothing may be made in a folder that is not a version: no later run could use it.
+    if copy_in is not None:
+        try:
+            require_free_folder(package_path / candidate.version)
+        except PlanError as error:
+            if copy_in.origin != "store" or _names_version(target) or request.operation == "switch":
+                raise
+            _leave_out(target, view, candidate.version, copy_in, error)
+            try:
+                return _prepare_install(engine, target, execute=execute, undo=undo)
+            except (CannotBeMade, CatalogError):
+                raise error from None
+
     # A package for a newer gupkg is refused with exit code 6, before any effect is planned (design 21.3).
     require_gupkg_version(manifest.requires_gupkg, engine.version, f"{view.name} {candidate.version}")
 
     # Effects the version declares for this mode, and what a repair found missing on the machine.
     desired, notes = desired_effects(manifest, effect_context(context, package_path, engine.effect_env))
-    notes = (*notes, *resolved.warnings)
+    refused_setting = _setting_that_a_gupkg_refuses(context, view.name, candidate.version) if not request.download_only else []
+    notes = (*notes, *resolved.warnings, *(refused_setting if not execute else ()))
 
     # A name another installed package provides refuses the version before any question is asked (plan_install holds the same check).
     # Then a file that no installed package owns is refused too, unless --overwrite names its kind.
@@ -1167,12 +1253,29 @@ def _prepare_install(
     url_from = "pkg.toml"
     if copy_in is not None:
         url_from = {"registry": f"registry {copy_in.registry}", "store": "store"}.get(copy_in.origin, "distribution folder")
-    install_plan = plan_install(
-        request, view, context, chosen, desired, notes=notes, copy_in=copy_in, package_path=package_path,
-        url_from=url_from, drifted=drifted, allow_installer=bool(resolved.settings["hooks.allow_vendor_installers"]),
-        owners=owners,
+    places = _find_places(
+        target, view, chosen, package_path / candidate.version,
+        recipe=distribution or (candidate.path if candidate.source != "local" else None), given=distribution,
     )
+    try:
+        install_plan = plan_install(
+            request, view, context, chosen, desired, places=places, notes=notes, copy_in=copy_in, package_path=package_path,
+            url_from=url_from, drifted=drifted, allow_installer=bool(resolved.settings["hooks.allow_vendor_installers"]),
+            owners=owners,
+        )
+    except CannotBeMade as error:
+        # What a source offers and nobody can make here gives way to the next version.
+        if copy_in is None or copy_in.origin != "store" or request.operation == "switch":
+            raise
+        _leave_out(target, view, candidate.version, copy_in, error)
+        try:
+            return _prepare_install(engine, target, execute=execute, undo=undo)
+        except (CannotBeMade, CatalogError):
+            raise error from None
     ignored = [unknown_keys(view.name, candidate.version, manifest)] if manifest.unknown else []
+    if not install_plan.populate.needed:
+        ignored += install_plan.populate.refused
+    ignored += refused_setting
     if execute:
         for text in ignored:
             emit(Warning(text))
@@ -1181,7 +1284,38 @@ def _prepare_install(
     return ExecutionInput(
         install_plan, context, view, chosen, request, resolved.settings, tracker, distribution, registry.fingerprint,
         registry.name, registry.path, precopied=precopied,
-        warnings=[*resolved.warnings, *store_notes, *ignored], replacing=replacing,
+        warnings=[*resolved.warnings, *store_notes, *ignored], replacing=replacing, places=places,
+    )
+
+
+def _setting_that_a_gupkg_refuses(context: Scope, name: str, version: str) -> list[str]:
+    """Return a warning when the gupkg that becomes active is too old for a key in the settings file of the root, else nothing."""
+    if name.casefold() != "gupkg" or compare_versions(version, _LAST_WITHOUT_KEEP_SOURCES) > 0 or context.settings.source_of("install.keep_sources") != LAYER_ROOT:
+        return []
+    return [f"gupkg {version} refuses the setting install.keep_sources, so none of its commands will work. "
+            f"Delete the line with keep_sources from {context.root / DATA_DIR_NAME / 'settings.toml'}; what was kept stays where it is"]
+
+
+def _find_places(
+    target: _Target, view: PackageView, chosen: Chosen, version_dir: Path, *, recipe: Path | None = None, given: Path | None = None,
+) -> Places:
+    """Return where the run makes ``App`` from, or no places when it stays as it is, so that no slow drive is asked for nothing."""
+    request, version = target.request, chosen.candidate.version
+    if chosen.state is not None and chosen.state.populated and not request.refresh:
+        return Places()
+
+    # A saved file must have the checksum that the run will ask for. Checksums that disagree are the run's to report.
+    try:
+        manifest = with_known_hash(chosen.manifest, view.name, version, registry_known_hash(view, version))
+    except ChecksumError:
+        manifest = chosen.manifest
+
+    # What `shipped = true` protects an App from is the vendor, who may have other files by now.
+    protected = chosen.state is not None and chosen.state.populated and manifest.source.shipped and manifest.source.recoverable
+    return find_places(
+        target.resolved.scope, view.name, version, manifest.source, folder=version_dir, recipe=recipe, given=given,
+        ignore_saved=request.ignore_saved, without=target.catalog.unusable_copies, damaged=target.catalog.damaged_files, only_archives=protected,
+        allow_installer=bool(target.resolved.settings["hooks.allow_vendor_installers"]),
     )
 
 
@@ -1212,7 +1346,7 @@ def _choose(engine: Engine | None, target: _Target, view: PackageView, execute: 
     if request.operation == "switch":
         # switch: an installed package and an explicit version.
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
+            raise not_installed(view)
         if not request.version:
             raise PlanError("switch needs the version to activate")
         candidate = _pick_named(catalog, view, request.version)
@@ -1228,7 +1362,7 @@ def _choose(engine: Engine | None, target: _Target, view: PackageView, execute: 
     # A repair re-applies the active version.
     elif request.operation == "repair":
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
+            raise not_installed(view)
         candidate = Candidate(view.installed.version, "local", view.installed.path)
     # A bare install takes the best known version; a tracker-only registry entry is copied in before stopping.
     elif named:
@@ -1292,7 +1426,7 @@ def _warn_about_newer_invalid_versions(view: PackageView, chosen: Candidate) -> 
     if view.installed is not None or view.local is None:
         return
     for state in view.local.versions:
-        if not state.valid and state.problems and compare_versions(state.name, chosen.version) > 0:
+        if not state.valid and state.problems and not is_own_version(state.name) and compare_versions(state.name, chosen.version) > 0:
             reason = "its declared sha256 is malformed" if invalid_checksum_problem(state.problems) else "; ".join(state.problems)
             emit(Warning(f"{view.name} {state.name} is newer than {chosen.version} but not valid ({reason}), so {chosen.version} is installed instead."))
 
@@ -1301,10 +1435,8 @@ def _pick_named(catalog: Catalog, view: PackageView, version: str) -> Candidate:
     """Return the candidate of ``name@version``; a local version directory that is invalid is refused with its problems."""
     if view.local is not None:
         state = view.local.version(version)
-        # A version that only misses its files is as good as any when a source has the same ones.
-        if state is not None and state.problems == (APP_MISSING_ERROR,) and (
-            find_copy(catalog.scope, view.name, state, catalog.unusable_copies) is not None or catalog.offline_versions(view.name)
-        ):
+        # A version that only misses its files is as good as any when a source has them, which the plan finds out.
+        if state is not None and state.problems == (APP_MISSING_ERROR,):
             return Candidate(state.name, "local", state.path)
         if state is not None and not state.valid:
             raise InvalidVersion(f"{view.name} {state.name} is not valid: {'; '.join(state.problems)}", version=state.name, problems=state.problems)
@@ -1338,7 +1470,7 @@ def _link(engine: Engine, target: _Target) -> PackageResult:
         request = replace(request, link_to=f"{request.link_to}/{view.name}") if request.link_to.casefold() in known else request
         wanted = target.catalog.resolve(request.link_to)
         if wanted.view.registry is None:
-            raise NotFound(f"registry entry '{request.link_to}' was not found")
+            raise NotFound(f"'{request.link_to}' was not found in any source")
         follow = Link(registry=wanted.view.registry.registry, name=wanted.view.registry.name)
         status = "linked"
     else:
@@ -1348,7 +1480,7 @@ def _link(engine: Engine, target: _Target) -> PackageResult:
     record = view.record or InstallRecord()
     write_install_record(view.path, InstallRecord(record.mode, follow, record.effects))
     # Report the new link on screen and in the result.
-    where = "no registry entry" if request.unlink else (request.link_to or f"the registry entry named {view.name}")
+    where = "no source" if request.unlink else (request.link_to or "the first source that has it")
     emit(Step(f"{view.name} follows {where}", "ok"))
     return PackageResult(
         view.name, "link", True, status, view.installed.version if view.installed else None, None, context.mode,
@@ -1371,7 +1503,7 @@ def _uninstall(engine: Engine, target: _Target) -> PackageResult:
 
     # Deleting the package root and its data always needs an explicit confirmation.
     if request.purge:
-        report = judge_purge(context, view)
+        report = judge_purge(context, view, compare=not engine.yes and not engine.no_input and engine.confirm is not None)
         for step in report.steps:
             emit(Step(step.text, step.kind))
         _confirm(engine, report.question)
@@ -1411,9 +1543,12 @@ def _confirm(engine: Engine, question: str, *, allowed: bool = False, flag: str 
 def _cleanup(engine: Engine, target: _Target) -> PackageResult:
     """Plan and run ``cleanup`` for one package (never automatically, decision D43)."""
     view = _view(target)
-    cleanup_plan = _cleanup_plan(engine, target, view)
+    cleanup_plan, scope = _cleanup_plan(engine, target, view), target.resolved.scope
     return execute_cleanup(
-        engine, view, cleanup_plan, _another_gupkg_found(engine, target.resolved.scope), _copies_in_sources(target, view, cleanup_plan),
+        engine, view, cleanup_plan, _another_gupkg_found(engine, scope), _copies_in_sources(target, view, cleanup_plan),
+        lambda state: prove_raw(scope, view.name, state), scope.stores,
+        {version: _first_copies(found) for version in cleanup_plan.drop_apps if (found := find_raw(scope, view.name, view.local.version(version)))},
+        _unasked(scope),
     )
 
 
@@ -1433,25 +1568,42 @@ def _copies_in_sources(target: _Target, view: PackageView, cleanup_plan: Cleanup
             if state.name in cleanup_plan.drop_apps and (copy := find_copy(target.resolved.scope, view.name, state)) is not None}
 
 
+def _unasked(scope: Scope) -> str:
+    """Return the end of a line about an ``App`` that no connected source has: which sources may have it, and were not there."""
+    names = [scope.source_name(store) for store in scope.offline_stores]
+    return f"; {', '.join(names)} {'are' if len(names) > 1 else 'is'} not connected, so not asked" if names else ""
+
+
+def _first_copies(found: Mapping[str, Sequence[Path]]) -> str:
+    """Return the first copy of each file that ``find_raw`` found, for a message."""
+    return " and ".join(str(paths[0]) for paths in found.values())
+
+
 def _describe_cleanup(engine: Engine, target: _Target, view: PackageView) -> tuple[CleanupPlan, tuple[PlanStep, ...]]:
     """Return what ``cleanup --plan`` shows for one package: the plan, and a line for everything that goes or stays."""
     cleanup_plan = _cleanup_plan(engine, target, view)
     copies = _copies_in_sources(target, view, cleanup_plan)
     steps: list[PlanStep] = []
 
-    # The files of versions: the unneeded one of two copies, then each App that can come back.
-    for version, needed in cleanup_plan.settle:
-        gone, stays = (ARCHIVE_NAME, "App") if needed else ("App", ARCHIVE_NAME)
-        steps.append(PlanStep(f"remove the {gone} of {version}, once {stays} is known to have the same files", "remove"))
-    for version in cleanup_plan.drop_apps:
-        why = f"its files are in {copies[version]}" if version in copies else "from then on this version depends on the vendor still having it"
+    # Each App that can come back: from the archive beside it, from a source, from the file that it is made from, or from the vendor.
+    for version, own in cleanup_plan.saved_as.items():
+        steps.append(PlanStep(f"remove the App of {version}, once {own} is known to have its files as they are now", "remove"))
+    for version in (item for item in cleanup_plan.settle if item not in cleanup_plan.saved_as):
+        steps.append(PlanStep(f"remove the App of {version}, once {ARCHIVE_NAME} is known to have the same files", "remove"))
+    for version in (item for item in cleanup_plan.drop_apps if item not in cleanup_plan.saved_as):
+        state = view.local.version(version)
+        raw, source = find_raw(target.resolved.scope, view.name, state), state.manifest.source
+        on_drive = _first_copies({file: paths for file, paths in raw.items() if file in source.drive_files})
+        why = (f"its files are in {copies[version]}" if version in copies
+               else f"it can be made again from {on_drive}, once that has the download checksum,{from_vendor(source)}".rstrip(",") if on_drive else "from then on this version depends on the vendor still having it" + (f", or on {_first_copies(raw)}" if raw else "") + _unasked(target.resolved.scope))
         steps.append(PlanStep(f"remove the App of {version}: {why}", "remove"))
     if steps:
         steps.append(PlanStep("(the run keeps an App that is in use, or whose files differ from the installed ones)"))
 
     # What gupkg itself left behind, and the bundled copies, which go only when a launcher would find another gupkg.
     steps += [PlanStep(f"remove the receipt of {version}", "remove") for version in cleanup_plan.drop_receipts]
-    steps += [PlanStep(f"remove the leftover work folder {name}", "remove") for name in cleanup_plan.drop_work]
+    work = view.path / DATA_DIR_NAME / "work"
+    steps += [PlanStep(f"remove {work_rest(work / name)}", "remove") for name in cleanup_plan.drop_work]
     if cleanup_plan.drop_bundled:
         own = view.name.casefold() == "gupkg"
         if own or not _another_gupkg_found(engine, target.resolved.scope):
@@ -1464,6 +1616,7 @@ def _describe_cleanup(engine: Engine, target: _Target, view: PackageView) -> tup
     if cleanup_plan.empty:
         steps.append(PlanStep("nothing to remove"))
     steps += [PlanStep(f"keep the App of {version}: {why}") for version, why in cleanup_plan.kept_apps]
+    steps += [PlanStep(f"keep {work_rest(work / name)}: {WORK_IS_YOUNG}") for name in cleanup_plan.kept_work]
     return cleanup_plan, tuple(steps)
 
 
@@ -1492,12 +1645,20 @@ def _cleanup_plan(engine: Engine, target: _Target, view: PackageView) -> Cleanup
     # Collect the disk facts the planner cannot learn: receipts, old work entries, script inputs and bundled copies.
     path = view.path
     work = path / DATA_DIR_NAME / "work"
+    old = sorted(_old_entries(engine, work))
     facts = CleanupFacts(
-        tuple(list_receipts(path)), tuple(sorted(_old_entries(engine, work))),
+        tuple(list_receipts(path)), tuple(old),
         {state.name: _inputs_present(path, state) for state in view.local.versions},
         tuple(state.name for state in view.local.versions if (state.path / "gupkg").exists()),
         {state.name: target.resolved.scope.source_name(copy.parent.parent) for state in view.local.versions
          if state.populated and (copy := find_copy(target.resolved.scope, view.name, state)) is not None},
+        {state.name: tuple(file for file in state.manifest.source.drive_files if file not in raw) for state in view.local.versions
+         if state.populated and state.manifest is not None and (raw := find_raw(target.resolved.scope, view.name, state)) is not None},
+        frozenset(state.name for state in view.local.versions if may_have_accepted_files(path, view.name, state.name, state.manifest)),
+        tuple(sorted(item.name for item in work.iterdir() if item.name not in old)) if work.is_dir() else (),
+        _unasked(target.resolved.scope),
+        {state.name: str(own) for state in view.local.versions if state.populated and not needs_app(view, state.name)
+         and (own := find_changed(target.resolved.scope, view, state)) is not None},
     )
     return plan_cleanup(target.request, view, facts)
 
@@ -1611,7 +1772,15 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
         return _verify_against(view, context, request.against)
     owners = target.names.index().owners(view.name)
     places = effect_context(context, view.path, engine.effect_env) if view.path is not None else None
-    diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners, context=places)
+
+    def _look(view: PackageView) -> Diagnosis:
+        """Diagnose the package as it is now."""
+        return diagnose(
+            engine.system, view, mode=context.mode, full=request.full, owners=owners, context=places, sources=context.stores,
+            places=_places_of_active(target, view),
+        )
+
+    diagnosis = _look(view)
     # With ``--fix``, run the repair plan for the fixable problems, then diagnose the repaired package again.
     fixed: list[str] = []
     if request.fix and diagnosis.installed and diagnosis.fixable:
@@ -1620,10 +1789,10 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
         if _take_registry_files(view, context):
             target = _reread(target)
             resolved, view = target.resolved, target.resolved.resolved.view
-            diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners, context=places)
+            diagnosis = _look(view)
         # The repair runs as a "repair" request sharing the name index; a failed repair is the result.
         if any(item.fixable for item in diagnosis.problems):
-            # Files that differ are taken from App.7z, which is the only reason they can be fixable.
+            # Files that differ are taken from an App.7z, here or in a source, which is the only reason they can be fixable.
             damaged = any(item.fixable and item.kind.startswith("app-") for item in diagnosis.problems)
             fixing = _Target(replace(request, operation="repair", fix=False, refresh=damaged), resolved, target.catalog)
             fixing.names = target.names
@@ -1632,8 +1801,19 @@ def _verify(engine: Engine, target: _Target) -> PackageResult:
                 return outcome
         # Diagnose the repaired package again so the result shows what is left.
         view = target.catalog.describe(view.name)
-        diagnosis = diagnose(engine.system, view, mode=context.mode, full=request.full, owners=owners, context=places)
+        diagnosis = _look(view)
     return _verify_result(view, context, diagnosis, fixed)
+
+
+def _places_of_active(target: _Target, view: PackageView) -> Places:
+    """Return where the ``App`` of the active version could be made from again."""
+    state = view.local.version(view.installed.version) if view.local is not None and view.installed is not None else None
+    if state is None or state.manifest is None:
+        return Places()
+    return find_places(
+        target.resolved.scope, view.name, state.name, state.manifest.source, folder=state.path,
+        allow_installer=bool(target.resolved.settings["hooks.allow_vendor_installers"]),
+    )
 
 
 def _verify_against(view: PackageView, context: Scope, against: str) -> PackageResult:
@@ -1649,7 +1829,7 @@ def _verify_against(view: PackageView, context: Scope, against: str) -> PackageR
         places += [view.registry.path] if view.registry is not None else []
         path = next((place / state.name / LOG_NAME for place in places if (place / state.name / LOG_NAME).is_file()), None)
     if path is None:
-        raise NotFound(f"no connected source has a file log of {view.name} {state.name}; name a file: --against FILE")
+        raise NotFound(f"no connected source has a file list of {view.name} {state.name}; name a file: --against FILE")
 
     # Changed and missing files are a fault; files that the log does not name are only mentioned, since a log may be partial.
     skip = skipped_paths(state.manifest, view.local.kept)
@@ -1680,7 +1860,7 @@ def _take_registry_files(view: PackageView, context: Scope) -> bool:
         return False
     # An elevated run takes only a definition that no standard user could have changed.
     reference = view.registry.version(state.name).path
-    context.require_trusted(reference, "the registry's copy")
+    context.require_trusted(reference, "the cache of the source")
     known = definition_state(view.path, state)
 
     # Keep every old file, then write the new one; a launcher that no longer exists is only taken away.
@@ -1696,7 +1876,7 @@ def _take_registry_files(view: PackageView, context: Scope) -> bool:
             old.unlink()
     if known is not None and MANIFEST_NAME in names:
         update_receipt(view.path, state.name, {"definition": definition_record(known["by"], known["source"], state.path)})
-    emit(Step(f"{view.name} {state.name}: took {', '.join(names)} from registry {view.registry.registry}; the old files are in {kept}", "ok"))
+    emit(Step(f"{view.name} {state.name}: took {', '.join(names)} from source {view.registry.registry}; the old files are in {kept}", "ok"))
     return True
 
 
@@ -1716,24 +1896,22 @@ def _repair(engine: Engine, target: _Target, diagnosis: Diagnosis) -> PackageRes
         view.name, find_unowned(engine.system, desired, target.names.index().owners("")),
         command=f"gupkg install {command_name(view.name)} --overwrite=", verb="repaired",
     )
-    # Plan the repair of the active version, explaining the one error that a shipped App can produce.
+    # Plan the repair of the active version, explaining the one error that a version without an upstream can produce.
+    places = _find_places(target, view, chosen, state.path)
     try:
         repair_plan = plan_install(
-            target.request, view, context, chosen, desired, notes=notes, package_path=view.path, drifted=diagnosis.drifted,
+            target.request, view, context, chosen, desired, places=places, notes=notes, package_path=view.path, drifted=diagnosis.drifted,
             allow_installer=bool(target.resolved.settings["hooks.allow_vendor_installers"]),
         )
     except PlanError as error:
-        if str(error) != APP_MISSING_ERROR:
+        if not str(error).startswith(APP_MISSING_ERROR) or state.manifest.source.recoverable:
             raise
-        # Only a version whose App ships with it (no download or script) reaches this error, and `install` plans the same way and fails the same.
-        raise PlanError(
-            f"{APP_MISSING_ERROR.rstrip('.')}: its files ship with the version. Restore the App folder of {view.installed.version} "
-            f"(copy the package files back), or install another version; `gupkg install {command_name(view.name)}` cannot rebuild a shipped App."
-        ) from error
+        # `install` plans the same way and fails the same, so it is not offered.
+        raise PlanError(f"{error} Copy the App folder or the {ARCHIVE_NAME} of {view.installed.version} back, or install another version.") from error
     # Execute the repair plan like an install.
     run = ExecutionInput(
         repair_plan, context, view, chosen, target.request, target.resolved.settings,
-        warnings=list(target.resolved.warnings),
+        warnings=list(target.resolved.warnings), places=places,
     )
     return execute_install(engine, run)
 

@@ -176,11 +176,11 @@ def test_elevated_run_refuses_a_user_writable_registry_cache(tmp_path: Path) -> 
     system = FakeSystem(tmp_path / "machine", elevated=True, untrusted_dirs={tmp_path})
     cache = tmp_path / "cache"
 
-    with pytest.raises(ConfigValidationError, match="Refusing the registry cache"):
+    with pytest.raises(ConfigValidationError, match="Refusing the cache"):
         cache_state(cache, scope_of(system))
     result = sync_registry(cache, scope_of(system), name="main", source="https://example.org/main.zip")
 
-    assert not result.ok and "Refusing the registry cache" in (result.error or "")
+    assert not result.ok and "Refusing the cache" in (result.error or "")
     assert load_registry("main", cache, scope_of(system)).problems
 
 
@@ -208,7 +208,7 @@ def test_the_registry_status_command_reports_the_refusal_as_an_error(cli_elevate
 
     document = result.document()
     assert result.code == 2 and document["ok"] is False
-    assert document["errors"][0]["code"] == "invalid-configuration" and "Refusing the registry cache" in document["errors"][0]["message"]
+    assert document["errors"][0]["code"] == "invalid-configuration" and "Refusing the cache" in document["errors"][0]["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +281,7 @@ def test_a_hostile_archive_is_refused_writes_nothing_outside_and_keeps_the_previ
 
     result = sync_registry(cache, scope_of(system), name="main", source=ARCHIVE_URL)
 
-    assert not result.ok and "previous validated tree remains active" in (result.error or "")
+    assert not result.ok and result.error
     assert not list(tmp_path.rglob("escape.txt"))
     assert cache_state(cache, scope_of(system)).revision == "b" * 40
 

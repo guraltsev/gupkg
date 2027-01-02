@@ -9,7 +9,7 @@ needs a newer gupkg.
 ## First steps for any problem
 
 ```bat
-gupkg verify                    :: drift, App fingerprint, registry fingerprint, unverified installs
+gupkg verify                    :: drift, changed files of App, fingerprint of the source, unverified installs
 gupkg pkg check <path>          :: lists every problem of a package definition at once
 gupkg logs <package> --path     :: the newest log of the failed run
 gupkg self status               :: is gupkg's own installation healthy?
@@ -29,7 +29,7 @@ gupkg self status               :: is gupkg's own installation healthy?
 | `declares more than one [source]` / `[[origin.versions]]` | A version has exactly one `[source]`. Another version is another folder with its own `pkg.toml`. |
 | `modes: "portable" does not say where a package installs` | `portable` is listed next to `system` or `user`. Remove it from `modes`; the `[portable]` table makes a package portable. |
 | `a SHA-256 ... must be exactly 64 hexadecimal digits` (`checksum-invalid`) | A malformed `sha256`. A malformed value makes the version invalid and is never skippable. |
-| `App is missing and no way to recover it.` | The version has no `App` and no `download_url`, populate script or shipped files. Restore the files, or add a `[source]` that fills them. `gupkg verify --fix` says the files ship with the version, and that `gupkg install <name>` cannot rebuild a shipped App: copy the App folder back, or install another version. |
+| `App is missing and no way to recover it.` | The version has no `App`, and there is nothing to make it from: no `App.7z` or named file in `src`, here or in a local source, and no `download_url` or populate script. The rest of the message names what was refused and the sources that are not connected. Connect the drive, restore the files, or add a `[source]` that fills them. Without an upstream, copy the `App` folder or the `App.7z` back, or install another version. |
 | `... is not valid: ...` (`invalid-package`) | A version directory failed validation; the problems follow. Fix them and run `gupkg pkg check <folder>`. |
 | `the tracker is invalid: ...` | `_check_updates\pkg.toml` has a problem; run `gupkg pkg check <package folder>`. A tracker must have `[track]`; a version directory must not. |
 | `Error loading TOML config ...` / a syntax error with a line | `pkg.toml` or `settings.toml` is not valid TOML. |
@@ -38,15 +38,14 @@ gupkg self status               :: is gupkg's own installation healthy?
 
 | Message | Code | What it means and what to do |
 | --- | --- | --- |
-| `package 'x' was not found in the root or any registry` / `Path does not exist: ...` | `not-found` | Check the name or path. A name searches the root and the synced registries (`gupkg registry sync`). |
+| `package 'x' was not found in the root or any source` / `Path does not exist: ...` | `not-found` | Check the name or path. A name searches the root, the local sources and the caches of the remote ones (`gupkg source pull` refreshes those). |
 | `... is not a version directory: its name is reserved or not a safe folder name` | `not-found` | The folder is `current`, starts with `.` or `_`, or has an unsafe name. Give the version folder. |
 | `'x' is not installed; use gupkg install x` | `not-installed` | `switch`, `uninstall` and `update` only act on installed packages; `update` never installs. `update --check-only` and `update --download-only` also work on a package folder that is not installed. |
 | `'x' is not a local package, so there is nothing to update; use gupkg install x` | `not-installed` | `update` needs a package folder in the root. Install the package first. |
-| `'x' has no tracker to run` | `cannot-plan` | The package has no `_check_updates\pkg.toml` and no registry entry gives one. Add one, or use `install` for a version that is already there. |
-| The name matches several registries | `ambiguous` | Use `registry/name` (`main/firefox`). |
+| `'x' has no tracker to run` | `cannot-plan` | The package has no `_check_updates\pkg.toml` and no remote source gives one. Add one, or use `install` for a version that is already there. |
 | `'x' has no version directory and none was written: ...` / `no valid version` | `no-version-known`, `no-valid-version` | The package root has no version and the vendor offered none (the reason follows). `gupkg update x --check-only` shows what the vendor offers and writes nothing. Or every known version is invalid: see `gupkg info x`. |
 | `'x' is broken (...); run gupkg verify x --fix or gupkg install x` | `needs-repair` | The active version's integration or `current` is broken; a full `update` refuses it. Run `gupkg verify x --fix` or `gupkg install x`. |
-| `registry entry 'x' was not found` | `not-found` | `gupkg link` names an entry that is not in any synced registry. |
+| `'main/x' was not found in the cache of any source` / `'main/x' was not found in any source` | `not-found` | No remote source of that name has the package. `gupkg source list` shows the names; `gupkg source pull` refreshes the caches. |
 
 ### Scopes, modes and trust (`refused`, `untrusted-location`, `name-conflict`, exit 2 or 5)
 
@@ -74,16 +73,16 @@ never starts an elevated copy of itself, so none of these messages can be answer
 | `<name> has other version directories that are broken or not supported: ...` (exit 5 with `--no-input`) | Fix or delete those folders, or pass `--allow-other-broken-versions` (or `--yes`) to install anyway. |
 | `The bundled Python is missing: ...` or an `ImportError` in gupkg itself | The install is damaged. `gupkg self status` shows which files differ from `MANIFEST.sha256`; install the release ZIP again with `gupkg-bootstrap.cmd`. gupkg never repairs or downloads its runtime. |
 | A mode prefix in front of a name (`a target no longer names a mode`) | Remove the prefix. The mode of a run is the mode of its shell. |
-### Checksums (exit 2 or 3)
+### Download checksums (exit 2 or 3)
 
 | Code and message | What it means and what to do |
 | --- | --- |
-| `checksum-missing` (status `skipped`): `<name> <version> was skipped: <url> has no SHA-256 for this version, and checksum.missing = "refuse". Run again with --skip-checksum to install it unverified once.` | Nothing vouches for the version (no hash from the tracker, the registry's pin of that version or the version's `pkg.toml`), and `checksum.missing` is `refuse`, or `ask` with nobody to ask (no terminal, `--no-input`, a schedule) or answered no. Pin a hash (`sha256` in `[source]`, or `gupkg pkg pin` after an unverified install), add `--skip-checksum` to that one call, or set `checksum.missing` to `install`. Under the default `install` this is not an error: the version is installed and recorded as unverified. |
-| `checksum-missing` with `skippable: false` (`--skip-checksum works only for https:// addresses`) | The address is plain `http://`. It is never skippable: add a `sha256`. |
-| `checksum-changed` (exit 3): `<name> <version>: the vendor changed the file of version <version> without changing its version: ...` | Two known hashes of the version disagree (the tracker, the registry's pin and the version's `pkg.toml`), or the download matches none of them. Nothing was installed, and **nothing overrides this.** Retry once (a corrupt or interrupted download); if it fails again the file changed upstream or was tampered with. For a repair or reinstall of an old version the message adds that this version can no longer be downloaded, and to run `gupkg update <name>` for the vendor's current version. Otherwise fix the declared hash after you verified the file yourself. |
+| `checksum-missing` (status `skipped`): `<name> <version> was skipped: <url> has no SHA-256 for this version, and checksum.missing = "refuse". Run again with --skip-checksum to install it unverified once.` | Nothing vouches for the version (no hash from the tracker, from the recipe that a remote source has of that version, or from the version's `pkg.toml`), and `checksum.missing` is `refuse`, or `ask` with nobody to ask (no terminal, `--no-input`, a schedule) or answered no. Pin a hash (`sha256` in `[source]`, or `gupkg pkg pin` after an unverified install), add `--skip-checksum` to that one call, or set `checksum.missing` to `install`. Under the default `install` this is not an error: the version is installed and recorded as unverified. |
+| `checksum-missing` with `skippable: false` (`a download without one is taken only from an https:// address`) | The address is plain `http://`, or a file on a drive or in a source. It is never skippable: add a `sha256`. |
+| `checksum-changed` (exit 3): `<name> <version>: the vendor changed the file of version <version> without changing its version: ...` | Two known hashes of the version disagree (the tracker, the recipe of a remote source and the version's `pkg.toml`), or the download matches none of them. Nothing was installed, and **nothing overrides this.** Retry once (a corrupt or interrupted download); if it fails again the file changed upstream or was tampered with. For a repair or reinstall of an old version the message adds that this version can no longer be downloaded, and to run `gupkg update <name>` for the vendor's current version. Otherwise fix the declared hash after you verified the file yourself. |
 | `checksum-mismatch` | The download is not what the version declares. **Nothing overrides this.** Retry once; if it fails again, treat it as `checksum-changed`. |
 | `checksum-invalid` | A malformed hash, flag value or receipt record. The `version` and `field` are in the error. |
-| `registry-fingerprint-mismatch` | A distribution folder (or a registry package) is not the version the registry fingerprints. Do not install it; get the distribution again from its source. |
+| `registry-fingerprint-mismatch` | A distribution folder is not the version that the source publishes under that number. Do not install it; get the distribution again from its source. |
 | `checksum-discovery` | The tracker's `[source.checksum]` found no digest for the version (a missing sums file or entry, a fetch that failed). The version is written without `App` (D46); report it to the package author, or pin a hash yourself. |
 | `<name> <version> runs vendor installer, and hooks.allow_vendor_installers is false` / a vendor installer without a pinned hash | A vendor installer runs only from a download that matches a pinned `sha256`, and only when `[hooks] allow_vendor_installers` is not `false`. It is never skippable. |
 
@@ -91,29 +90,52 @@ never starts an elevated copy of itself, so none of these messages can be answer
 
 | Code and message | What it means and what to do |
 | --- | --- |
-| `app-build-failed`: `... already holds an App; use --refresh to rebuild it` | Install with `--refresh` to rebuild an `App` that can be rebuilt. A shipped `App` is never replaced. |
+| `app-build-failed`: `... already holds an App; use --refresh to rebuild it` | Install with `--refresh` to rebuild an `App` that can be rebuilt. An `App` without an upstream is replaced only from an `App.7z` with the same files. |
 | `app-build-failed`: `the populate step of x 1.0 left an empty App` | A populate script or `[[prepare]]` step produced nothing. Run it by hand; read the log of the run. |
-| `app-build-failed`: `... ships its App and has nothing to populate it from` | A shipped version with no `App` and no way to recover it. Restore the files. |
+| `app-build-failed`: `... has no upstream to make its App from` | The recipe names no address, file or script, and the files of `App` are not here. Restore them. |
 | `unpack-failed` | The archive was refused or damaged: an entry that leaves `App`, a link, a device or stream name, encryption, or more than the entry, size or nesting limits (the message names it); or `require` files are missing. Do not extract it by hand into `App`. |
-| `not-packed`: `... its files differ from the installed ones` | `App` holds something that was not installed. If it is data, move it with `gupkg pkg persist`; if you changed it on purpose, `gupkg pkg accept NAME@VERSION`; if it is damage, `gupkg install NAME@VERSION --refresh`. Then pack again. |
-| `damaged-archive`: `... App.7z does not hold the files that were packed` | The archive of an old version is damaged. The active version was not changed. If the version can be downloaded, delete its `App.7z` (in `src`) and run the command again. |
+| `not-packed`: `... its files differ from the installed ones` | `App` holds something that was not installed. If it is data, move it with `gupkg pkg persist`; if it is damage, `gupkg install NAME@VERSION --refresh`; then pack again. If you changed it on purpose, `gupkg pkg pack NAME@VERSION --as VERSION.local.1` packs it under a version of its own. |
+| `... is not what pkg.toml writes there, and no archive has it` | You changed a marker of a portable program. gupkg writes markers from the recipe, so `App.7z` has none of them. The pack itself is complete. To keep your change with the program, run the command that the message names: `gupkg pkg pack NAME@VERSION --as VERSION.local.1`. When a `.local.` version has the change already, the message names that one and `gupkg cleanup NAME`. |
+| `not-packed`: `... are version VERSION.local.N already ...` | The files of today are packed already, so no second archive was made. `gupkg cleanup NAME` deletes the changed `App` when its version is not active (with `--keep 0` when the archive is only in a source); `gupkg switch NAME VERSION.local.N` uses the packed one. If that archive is damaged, move its version folder away and pack again. |
+| `not-packed`: `... there are other files under this version already ...` | There is an `App.7z` of this version with other files, here or in a source. gupkg never replaces it. Pack the files of today with `--as`, or move the old archive away yourself. |
+| `not-copied`: `<folder> has another recipe than ...`, `<file> is another file (...) than ...` (`gupkg pkg backup`, `pkg pack -o`) | The source has this version already with other contents, and nothing there is replaced. Neither side was changed. Look which one is right, move the other folder or file away, and run the command again. |
+| `not-copied`: `... is not known to be the same as ..., and <source> is asked before <source> ...` (`gupkg pkg backup --move`) | After the move an installation would take the file of the first source. Nothing was deleted. Move that file away, or change the order with the command that the message names. |
+| `not-copied`: `nothing was copied: ... active or next in line ...` (`gupkg pkg backup --move`) | `--move` takes only old versions. Run the command without `--move` to copy this one. |
+| `gupkg cannot look for updates of itself, because ...\gupkg\_check_updates is missing` (`gupkg self update`, `U` in the manager) | An older bootstrap installed gupkg for one user without that folder. Copy the folder `gupkg\_check_updates` from the [release ZIP](https://github.com/guraltsev/gupkg/releases) into `<root>\gupkg`. When there is a newer release, `gupkg-bootstrap.cmd` does it too; without one it can refuse, because the version that `gupkg self update` installed "already exists and differs". |
+| `it is not known whether it is installed (...)` (`list`, `info`, `verify`; `maybe installed` in the manager) | `current` is missing, and neither a note of an uninstall nor a shim or shortcut tells whether the package is in use. gupkg 1.1.29 and older left no such note, so this is no fault. `gupkg install NAME@VERSION` if you use it, `gupkg uninstall NAME` if not: either one settles it, and no version is deleted. |
+| `nothing was deleted, because gupkg cannot tell which version is active (...)` (`cleanup`, `pkg backup --move`, `uninstall`) | `current` is missing or broken, and nothing says that the package was uninstalled; or `current` cannot be read. gupkg would not know which `App` is in use. If you use the program, run `gupkg install NAME@VERSION` with the version that you use (`gupkg verify NAME --fix` does not repair that). If you do not, run `gupkg uninstall NAME`: it deletes no version, and `cleanup` works afterwards. A package that gupkg 1.1.29 or older uninstalled is asked about once in this way. When `current` is an ordinary folder, move it away first; when it cannot be read, try again, and restart Windows if it stays so. |
+| `not-copied`: `<source> is not connected, or that folder is not there` | Connect the drive. When another drive has its letter, nothing is written to that one; `gupkg source set NAME FOLDER` names the present place. |
+| warning `... was not kept: ...` after an install or update | The program is installed; only the copy of its download could not be saved (`install.keep_sources`). The message says why. When that is solved: `gupkg pkg backup NAME`. |
+| every command of an older gupkg fails with `unknown key 'install.keep_sources'` (`gupkg switch gupkg VERSION` warns of it) | You went back to gupkg 1.1.29 or older, which does not know this setting. Delete the line with `keep_sources` from `<root>\.gupkg\settings.toml`. Do not go back and forth between 1.1.29 and a newer gupkg on the same root: 1.1.29 deletes `src\App.7z` after `switch` unpacked it, and its `update` takes a `.local.` version by itself. |
+| `its file list may name files that were changed and then accepted ...` | `gupkg pkg accept` of an older gupkg may have put changed files into `App.files`, so `cleanup` keeps this `App` unless an `App.7z`, of this version or of a `VERSION.local.N`, has exactly the same files. `gupkg install NAME@VERSION --refresh` installs the original, keeps the old files in `.gupkg\replaced` and makes that version the active one (`gupkg switch NAME VERSION` goes back); `gupkg pkg pack NAME@VERSION --as VERSION.local.1` keeps them as a version of their own. |
+| `it has no file list, so gupkg cannot tell ...` | gupkg did not install these files, or an old gupkg did. The same two commands help; for a version without an upstream, `gupkg pkg pack NAME@VERSION` makes a list. |
+| `The App stays as it is: nothing is here to make it from again.` (exit 2) | `--refresh` found no `App.7z` and no named file that it may use. Nothing was changed. Connect the sources that the message names, or put the file into `src` of the version. |
+| `There is no a.zip, no b.zip in ...` (after `App is missing ...` or `The App stays as it is ...`) | Files of `[[source.extra]]` that the recipe needs are in no `src`, here or in a connected source, and have no address. Nothing ran and nothing was changed. Put each file into `src` of the version, or connect the source that the message names. |
+| `cannot-plan`: `<folder> is in the way: it has no pkg.toml ...` | A folder with the name of the new version is there, but it is no version. gupkg writes nothing into it and deletes nothing. Move it away, or delete it if you do not need its files, and run the command again. An empty folder, or one with only a `src`, is not in the way. When there is another newer version, `update` takes that one, and this is a warning. |
+| `<folder> has no pkg.toml, so it is no version` | The version you named has only a folder in the root, and nobody offers it. Put its `pkg.toml` there, or connect the source that has it. |
+| warning `version 2.0 is passed over: <folder>\pkg.toml is not valid: ...` or `<folder>\pkg.toml of the active version is not valid: ...` | `update` leaves that version out, so "up to date" does not count it. Correct the file (`gupkg pkg check <folder>` shows what is wrong) or delete the version folder. |
+| warning `<folder> could not be deleted and still has ...` or `the work folder <folder> (...) was left by a run that was stopped` | Files of a run that is over. A program held them open, or gupkg was stopped. The installed versions are complete without them. `gupkg cleanup NAME` deletes them a day after their last change. |
+| `<file> is not used: a program has it open for writing` | The file in `src` may still be copied or downloaded there. Wait until that is done, or close the program, and run the command again. |
+| warning `<file> has a path of 263 characters while it is unpacked in this root` (`gupkg pkg pack`) | The archive is good, but a computer without Windows long paths cannot unpack it in this root. Enable long paths there, or use a root with a shorter path. |
+| `damaged-archive`: `... App.7z does not hold the files of its App.files` | The archive is damaged or belongs to other files, and there was no other place to take `App` from. The active version was not changed. Restore the archive from a copy. |
 | `... is in use or cannot be changed; close the program ...` | A program from that `App` is running (or its folder is protected). Nothing was deleted. Close it, its launcher and its tray icon, and run the command again. |
 | `package-files`: `... persist.toml ...` | The list of a package's data folders cannot be read, so nothing is replaced or deleted. Correct the file named in the message; `gupkg pkg persist` writes `format = 1` and `persist = [...]`. |
 | `update` stays on a version though a newer one is here | You went back from it, so `update` waits for something newer. `gupkg update NAME@VERSION` takes it. |
-| `archive-not-found`: `... cannot be unpacked: ...` | The file that `download_url` names (`$Src/`, `source:` or `store:`) is not there, or an installer lacks a file of `[source.installer] files`. The message lists the folders it looked in and those that are not connected. Connect the drive or correct the list of sources (`gupkg source list`). An administrator does not see drives that were mapped in a normal session. |
+| `archive-not-found`: `... cannot be unpacked: ...` | The file that `file` or `download_url` (`source:` or `store:`) names is not there, or an installer lacks a file of `[source.installer] files`. The message lists the folders it looked in and those that are not connected. Connect the drive or correct the list of sources (`gupkg source list`). An administrator does not see drives that were mapped in a normal session. |
 | `checksum-changed`: `... changed or is damaged: its SHA-256 is ..., but pkg.toml names ...` | No store has the archive this version was packed into, but one has another file of that name. gupkg never deletes it; restore the archive from a backup or pack the game again. |
 | `prepare-failed` | A `[[prepare]]` step failed (`rename` and `copy` need exactly one match and never overwrite). The staged `App` was deleted; nothing is half-installed. |
 | `track-failed` / `network-error` | The tracker could not read its source (offline, a changed page, a rate limit; set `GITHUB_TOKEN` for GitHub). Nothing was written. A regular-expression that exceeds its deadline is reported with the pattern and address. |
-| `hook-error` | A hook raised, imported something it may not, or its folder is not admin-only in an elevated run. Hooks may import only the standard library, what the bundle ships, `gupkg.hooklib` and their own `pkg.local` folder. |
-| `installer-failed` | The vendor installer failed or timed out; the stage is discarded. |
+| `hook-error` | A hook or populate script raised or failed, imported something it may not, or its folder is not admin-only in an elevated run. Hooks may import only the standard library, what the bundle ships, `gupkg.hooklib` and their own `pkg.local` folder. |
+| `installer-failed` | The vendor installer failed or timed out, or it ended without an error but a file of `require` is missing. The stage is discarded, and the installer is not run again with another copy or for another version. |
 | `integrate-failed`: `These effects were not applied: ...` | The files are in place but a shortcut, shim, variable or `PATH` entry failed (listed). Fix the cause and run `gupkg install <name>` again. |
 | `verify`: `shortcut X.lnk is declared by <version> but was not applied` (or `was not updated`, `was not removed`) | An earlier install could not make this change, or `pkg.toml` was edited since. `gupkg verify <name> --fix` or `gupkg install <name>` applies it. |
 | `effect-error` / `portable-error` | An effect or portable data hand-over was refused (for example a link in the way). The message names the path. |
 | `package-busy`: `x is being changed by ... Wait for it to finish and run the command again.` | Another gupkg run holds the package. If it is gone, the next run removes the stale lock (`<package>\.gupkg\locks\package.lock`) once its process has ended. |
+| `cannot-write` | The disk of the root is full or too small for what comes, or gupkg may not write to the folder. The message names the drive or the folder. No other copy and no other version is tried. Free some space, or close the program that uses the folder, and run the command again. |
 | `io-error` | A file operation failed (permissions, a file in use, a path that is too long). The message names it; enable long paths and keep roots short for deep packages. |
 | `io-error`: `<file> is in use by another program. The package is uninstalled: ... its folder ... is still there.` (`uninstall --purge`) | The integration and `current` are already removed; only the folder is left. Close the program, then run `gupkg uninstall <name> --purge` again. |
 | `io-error`: `the Finish step failed: ... The package is now on <new>: `current` points to <new>; version <old> is kept.` (`update`, `install`, `switch`) | A step after `current` moved failed. `current` is not rolled back. `gupkg verify <name>` shows the state; `gupkg switch <name> <old>` returns to the old version. |
-| `verify`: `<name> has versions ... but no active version (`current` is missing) and the shim ... is still in `bin`.` | The `current` junction was deleted. `gupkg install <name>` activates a version again (`gupkg switch` refuses a package with no active version, and `verify --fix` does not activate one). `gupkg self status` says the same of gupkg itself: run `gupkg install gupkg`, or the bootstrap again if gupkg does not start. |
+| `verify`: `<name> has versions ... but no active version (`current` is missing) and the shim ... is still in `bin`.` | The `current` junction was deleted. `gupkg install <name>@<version>` activates a version again, and `gupkg uninstall <name>` settles a program that you do not use (`gupkg switch` refuses a package with no active version, and `verify --fix` does not activate one). `gupkg self status` says the same of gupkg itself: run `gupkg install gupkg`, or the bootstrap again if gupkg does not start. |
 | `needs-real-run` | A `--sandbox` run met a step that needs a real process (not git or 7-Zip). Run without `--sandbox`. |
 | A new command or variable is "not found" | Windows gives new environment values only to new processes. Open a new terminal. |
 | `fatal: ... Filename too long` while cloning (git packages) | `git config --global core.longpaths true`, and keep the package root path short. |
@@ -143,15 +165,15 @@ never starts an elevated copy of itself, so none of these messages can be answer
 | `these places outside App changed while the installer of ... ran` | A warning. The program is installed; a cleanup script can undo the changes. |
 | `the data file ... is missing` / `has the SHA-256 ...` | The drive is not connected, or the file is not the one that `files` in `pkg.toml` pins. |
 
-### Settings and registries
+### Settings and sources
 
 | Message | What it means and what to do |
 | --- | --- |
 | `settings` errors (`unknown key`, `must be one of ...`) | `settings.toml` failed the schema; `gupkg settings show` names the layer, `settings path` the file. `settings set` validates before it writes. |
-| `Registry synchronization failed: ...` | The download or validation failed; the previous catalogue stays active. Check network access and the `[[registry]]` source; `--offline` uses the cache. |
-| `No validated registry cache is available` | Run `gupkg registry sync`, or drop `--offline`. |
-| `Registry selectors cannot be paths` | Give the registry name, such as `vscode`, not a folder. |
-| A registry package is skipped | Validation is per package; the sync prints which one and why. The others are usable. |
+| `source main could not be pulled, so its cache stays as it was: ...` / `..., so its cache is used: ...` | The download or its validation failed; the reason follows. Everything works with the recipes of the last pull. Check network access and the address (`gupkg source list`). |
+| `there is no cache yet, and --offline asks nobody` | The source was never pulled. Run `gupkg source pull`, or drop `--offline`. |
+| `source backup is a local folder: it is read directly and needs no pull` | Nothing is wrong. Only a remote source has a cache to refresh. |
+| `source main: N packages with problems were skipped` | Each package is checked by itself. The others are usable. |
 
 ### The manager and UI programs
 
@@ -177,7 +199,9 @@ on none, and `Unblock-File` on the ZIP before extracting (or ticking Unblock in 
 
 ## Cleaning up
 
-`gupkg cleanup` removes old `App` folders, receipts, work folders, registry trees and logs, and never runs on its own. By hand,
+`gupkg cleanup` removes old `App` folders, receipts, work folders, old caches of remote sources and logs, and never runs on its own. It removes no `App.7z`
+and nothing else in `src`. A work folder goes when it did not change for a day; younger ones are named with their size.
+An old `App` that stays for a reason that you can change, such as a source that is not connected or a missing download checksum, is named with that reason; `gupkg cleanup --plan` gives the reason for every version. By hand,
 when no `gupkg` is running:
 
 - `<package>\.gupkg\work\` &mdash; disposable download and staging space.

@@ -8,9 +8,9 @@ recognised and refused, and one that is admin-only is accepted; a source that do
 ``gupkg-bootstrap.ps1`` next to the ``.cmd`` is downloaded after confirmation.
 
 Real: the wrapper, the real PowerShell script and a real release ZIP built by ``tools/build_standalone.py`` (the
-``release_bundle`` fixture). ``-SkipInstall`` is passed wherever the script would run ``install.cmd``, so no test changes the
-registry, ``PATH`` or Start Menu, and no network is used. Out of scope: the install itself (``install.cmd`` and gupkg, covered by
-the engine tests and manual smoke tests 033-2 to 033-6), the default source (``RELEASES.md`` and the GitHub asset) and creating
+``release_bundle`` fixture). One test runs ``install.cmd`` for a user of its own (``_home``: a folder below the test's, with settings that
+switch the integration off); every other one passes ``-SkipInstall``. So no test changes the registry, ``PATH`` or Start Menu, and no
+network is used. Out of scope: the integration of an install (the engine tests and manual smoke tests 033-2 to 033-6), the default source (``RELEASES.md`` and the GitHub asset) and creating
 ``C:\\opt`` (needs an elevated shell: manual smoke test 033-3).
 """
 
@@ -64,6 +64,47 @@ def test_verified_release_is_unpacked_with_its_install_cmd_and_runs_on_its_own_p
     assert (version_dir / "install.cmd").is_file() and (version_dir / "pkg.toml").is_file()
     version = subprocess.run([str(version_dir / "gupkg" / "gupkg.cmd"), "--version"], capture_output=True, text=True)
     assert version.stdout.strip() == f"gupkg {release_bundle.version}"
+
+
+def _home(tmp_path: Path) -> dict[str, str]:
+    """Return the environment of a user whose folders are all below *tmp_path* and whose settings forbid changes outside the root."""
+    home = tmp_path / "home"
+    for folder in ("opt/.gupkg", "roaming", "local", "tmp"):
+        (home / folder).mkdir(parents=True)
+    (home / "opt" / ".gupkg" / "settings.toml").write_text('schema = 5\n\n[integration]\nintegrate = "none"\n', encoding="utf-8")
+    kept = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PROGRAMDATA", "PROGRAMFILES", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
+    windows = os.environ["SYSTEMROOT"]
+    return {
+        **{name: os.environ[name] for name in kept if name in os.environ}, "GUPKG_NO_PAUSE": "1",
+        "PATH": f"{windows}\\System32;{windows};{windows}\\System32\\WindowsPowerShell\\v1.0",
+        "USERPROFILE": str(home), "HOME": str(home), "HOMEDRIVE": home.drive, "HOMEPATH": str(home)[len(home.drive):],
+        "APPDATA": str(home / "roaming"), "LOCALAPPDATA": str(home / "local"), "TEMP": str(home / "tmp"), "TMP": str(home / "tmp"),
+    }
+
+
+@pytest.mark.skipif(_elevated(), reason="user scope refuses an elevated shell")
+def test_a_user_install_can_look_for_updates_and_running_the_bootstrap_again_repairs_one_that_cannot(tmp_path: Path, release_bundle) -> None:
+    """The staging folder is deleted, so gupkg must have taken the folder with its tracker from it; an install that lacks it gets it by the same command."""
+    environment = _home(tmp_path)
+    package = tmp_path / "home" / "opt" / "gupkg"
+    command = [str(BOOTSTRAP), "-Scope", "user", "-Source", str(release_bundle.zip), "-Sha256", release_bundle.sha256]
+
+    first = subprocess.run(command, capture_output=True, text=True, timeout=300, env=environment)
+
+    tracker = package / "_check_updates"
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert (tracker / "pkg.toml").is_file() and (tracker / "pkg.local" / "track.py").is_file() and (tracker / "check-updates.cmd").is_file()
+
+    # Arrange: the state that an older bootstrap left.
+    shutil.rmtree(tracker)
+    gupkg = str(package / "current" / "App" / "gupkg.cmd")
+
+    blind = subprocess.run([gupkg, "self", "update", "--check-only"], capture_output=True, text=True, timeout=300, env=environment)
+    again = subprocess.run(command, capture_output=True, text=True, timeout=300, env=environment)
+
+    assert blind.returncode != 0 and "cannot look for updates" in blind.stdout + blind.stderr and "up to date" not in blind.stdout
+    assert again.returncode == 0 and (tracker / "pkg.local" / "track.py").is_file(), again.stdout + again.stderr
+    assert subprocess.run([gupkg, "--version"], capture_output=True, text=True, env=environment).stdout.strip() == f"gupkg {release_bundle.version}"
 
 
 @pytest.mark.skipif(_elevated(), reason="user scope refuses an elevated shell")

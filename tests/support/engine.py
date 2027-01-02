@@ -57,7 +57,10 @@ def zip_bytes(members: dict[str, str]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, content in members.items():
-            archive.writestr(name, content)
+            # A fixed date: the same members give the same bytes, and so the same digest, whenever they are served.
+            member = zipfile.ZipInfo(name, (2024, 1, 1, 0, 0, 0))
+            member.external_attr = (0o40775 << 16 | 0x10) if name.endswith("/") else 0o600 << 16
+            archive.writestr(member, content, zipfile.ZIP_DEFLATED)
     return buffer.getvalue()
 
 
@@ -65,7 +68,7 @@ def pkg_text(
     url: str | None, *, sha256: str | None = None, top: str = "", source: str = "", tables: str = "", shipped: bool | None = None,
     script: str | None = None,
 ) -> str:
-    """Return the text of a pinned ``pkg.toml``: top-level keys, the ``[source]`` table, then further tables.
+    """Return the text of a pinned ``pkg.toml``: top-level keys, the ``[source]`` table when it has a key, then further tables.
 
     Parameters
     ----------
@@ -90,7 +93,9 @@ def pkg_text(
         Text of the manifest.
     """
     # Assemble the manifest line by line; the optional keys appear only when asked for.
-    lines = ["format = 2", 'description = "a test package"', top.rstrip(), "[source]"]
+    lines = ["format = 2", 'description = "a test package"', top.rstrip()]
+    if url is not None or script is not None or sha256 is not None or shipped is not None or source.strip():
+        lines.append("[source]")
     if url is not None:
         lines.append(f'download_url = "{url}"')
     if script is not None:
@@ -344,7 +349,7 @@ class World:
         self, name: str, version: str, *, mode: str = "user", files: dict[str, str] | None = None, download: bool = False,
         hashed: bool = True, tables: str = "", top: str = "", root: Path | None = None,
     ) -> Path:
-        """Write a version whose ``App`` ships inside the version directory (with a ``download_url`` when *download* is true).
+        """Write a version that comes with its ``App`` and has no upstream; *download* adds an address, and ``shipped = true``, which keeps the ``App``.
 
         Parameters
         ----------
@@ -377,7 +382,7 @@ class World:
         folder = (root or self.root(mode)) / name / version
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "pkg.toml").write_text(
-            pkg_text(url, sha256=digest if hashed else None, top=top, tables=tables, shipped=True), encoding="utf-8"
+            pkg_text(url, sha256=digest if hashed else None, top=top, tables=tables, shipped=download or None), encoding="utf-8"
         )
         # Ship the version's ``App`` files inside the version directory.
         for relative, content in (files if files is not None else {"app.exe": f"{name} {version} shipped\n"}).items():

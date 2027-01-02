@@ -1,9 +1,9 @@
 """Provide the shared configuration error and the atomic file readers and writers.
 
-The module holds the three small utilities that every other domain of gupkg shares: ``ConfigValidationError`` (a problem in
+The module holds the few small utilities that every other domain of gupkg shares: ``ConfigValidationError`` (a problem in
 a configuration or registry that the user can fix), ``read_toml_file`` (a TOML file as plain data, a UTF-8 byte order mark
-accepted) and the atomic writers ``write_text_atomic`` and ``write_bytes_atomic``. Filesystem writes use same-directory
-temporary files so replacements remain atomic on the destination volume.
+accepted), ``format_bytes`` (a size for a person) and the atomic writers ``write_text_atomic`` and ``write_bytes_atomic``.
+Filesystem writes use same-directory temporary files so replacements remain atomic on the destination volume.
 
 Usage and API
 -------------
@@ -117,3 +117,44 @@ def write_bytes_atomic(path: Path, content: bytes) -> None:
     except BaseException:
         tmp_name.unlink(missing_ok=True)
         raise
+
+
+def format_bytes(value: int) -> str:
+    """Render a byte count compactly, for example ``74.0 MiB``.
+
+    Parameters
+    ----------
+    value : int
+        Number of bytes.
+
+    Returns
+    -------
+    str
+        The count with a binary unit.
+
+    Examples
+    --------
+    Basic usage:
+
+    >>> format_bytes(512)
+    '512 B'
+    >>> format_bytes(2048)
+    '2.0 KiB'
+    >>> format_bytes(74 * 1024 * 1024)
+    '74.0 MiB'
+
+    Edge cases:
+
+    >>> format_bytes(0)
+    '0 B'
+    >>> format_bytes(1024 ** 4)
+    '1.0 TiB'
+    """
+    if value < 1024:
+        return f"{value} B"
+    amount = float(value)
+    for unit in ("KiB", "MiB", "GiB"):
+        amount /= 1024
+        if amount < 1024:
+            return f"{amount:.1f} {unit}"
+    return f"{amount / 1024:.1f} TiB"

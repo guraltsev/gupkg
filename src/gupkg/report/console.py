@@ -33,6 +33,7 @@ import sys
 import threading
 from typing import Any, TextIO
 
+from ..core import format_bytes
 from .events import Diagnostic, Progress, event_to_dict
 from .layout import Layout, Line, joined, rich_line, styled
 
@@ -43,47 +44,6 @@ PROBLEM_ROLES = frozenset({"warning", "error", "hint"})
 # ---------------------------------------------------------------------------
 # Text shared by every renderer
 # ---------------------------------------------------------------------------
-
-
-def format_bytes(value: int) -> str:
-    """Render a byte count compactly, for example ``74.0 MiB``.
-
-    Parameters
-    ----------
-    value : int
-        Number of bytes.
-
-    Returns
-    -------
-    str
-        The count with a binary unit.
-
-    Examples
-    --------
-    Basic usage:
-
-    >>> format_bytes(512)
-    '512 B'
-    >>> format_bytes(2048)
-    '2.0 KiB'
-    >>> format_bytes(74 * 1024 * 1024)
-    '74.0 MiB'
-
-    Edge cases:
-
-    >>> format_bytes(0)
-    '0 B'
-    >>> format_bytes(1024 ** 4)
-    '1.0 TiB'
-    """
-    if value < 1024:
-        return f"{value} B"
-    amount = float(value)
-    for unit in ("KiB", "MiB", "GiB"):
-        amount /= 1024
-        if amount < 1024:
-            return f"{amount:.1f} {unit}"
-    return f"{amount / 1024:.1f} TiB"
 
 
 def format_progress(event: Progress) -> str:
@@ -290,6 +250,8 @@ class ConsoleReporter:
     def _write_plain(self, line: Line) -> None:
         """Write one laid-out line as plain text: an open line keeps its line end for later, a problem may go to its own stream."""
         main = self._stream or sys.stdout
+        # The mark of a shortened text is three bytes, which a program that reads the pipe in another code page shows as three characters.
+        line = dataclasses.replace(line, text=line.text.replace("…", "..."))
         line = self._settle(line, lambda: self._write(main, "\n"))
         if line is None:
             return
@@ -418,7 +380,7 @@ def _named(line: Line) -> Line:
 def _ascii(line: Line) -> Line:
     """Return *line* with the Unicode marks of a terminal replaced by their ASCII forms (for a terminal that cannot draw them)."""
     text = line.text
-    for unicode, plain in (("✓ ", "ok"), ("−", "-"), ("✗", "x"), ("–", "-"), ("│", "|"), ("→", "->"), ("·", ";"), ("━", "=")):
+    for unicode, plain in (("✓ ", "ok"), ("−", "-"), ("✗", "x"), ("–", "-"), ("│", "|"), ("→", "->"), ("·", ";"), ("━", "="), ("…", "...")):
         text = text.replace(unicode, plain)
     return dataclasses.replace(line, text=text)
 

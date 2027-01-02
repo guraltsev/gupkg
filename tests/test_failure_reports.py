@@ -148,7 +148,7 @@ def test_verify_reports_a_package_whose_current_is_missing_and_fix_changes_nothi
         message = result.error["message"]
         assert "tool has versions 1.0.0 but no active version (`current` is missing)" in message
         assert "the shim `tool.exe` is still in `bin`" in message
-        assert "`gupkg install tool`" in message
+        assert "`gupkg install tool@1.0.0`" in message and "`gupkg uninstall tool`" in message
         assert shim_file(world_with_shipped_tool).is_file() and not (package / "current").exists()
 
     # Reinstalling repairs it.
@@ -200,7 +200,7 @@ def test_self_status_of_a_source_checkout_does_not_look_for_current(tmp_path: Pa
 
 
 def test_verify_fix_of_a_missing_shipped_app_says_how_to_restore_it(world_with_shipped_tool: World) -> None:
-    """With the App gone and the shim deleted, --fix cannot rebuild a shipped App: the line says so and names the reinstall command."""
+    """With the App gone and the shim deleted, --fix cannot make a shipped App again: the line says where it looked and what to copy back."""
     import shutil
 
     shutil.rmtree(world_with_shipped_tool.user / "tool" / "1.0.0" / "App")
@@ -210,7 +210,7 @@ def test_verify_fix_of_a_missing_shipped_app_says_how_to_restore_it(world_with_s
 
     assert not result.ok and result.exit_code == 2
     assert result.error["message"] == (
-        "App is missing and no way to recover it: its files ship with the version. Restore the App folder of 1.0.0 "
-        "(copy the package files back), or install another version; `gupkg install tool` cannot rebuild a shipped App."
+        f"App is missing and no way to recover it. There is no App.7z in {world_with_shipped_tool.user / 'tool' / '1.0.0' / 'src'}. "
+        "Copy the App folder or the App.7z of 1.0.0 back, or install another version."
     )
     assert "Reinstall with" not in result.error["message"]

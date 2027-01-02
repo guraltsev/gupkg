@@ -32,10 +32,12 @@ import stat
 from collections.abc import Sequence
 from pathlib import Path
 
+from ..model.checksum import ChecksumError
 from ..model.manifest import PrepareCopy, PrepareModule, PrepareRemove, PrepareRename, PrepareStep, PrepareWrite
 from ..report.events import Step, emit
 from .hooks import HookContext, HookError, call_prepare, load_hook
 from .safepath import UnsafePath, check_member_name, confine, is_reparse_point, remove_tree
+from .unpack import UnpackError
 
 # Largest number of glob matches accepted for one pattern, so a wild pattern cannot exhaust memory.
 _MAX_MATCHES = 100_000
@@ -85,7 +87,8 @@ def run_prepare(steps: Sequence[PrepareStep], app: Path, context: HookContext | 
                 _write(root, step)
             elif isinstance(step, PrepareModule):
                 _module(root, step, context)
-        except (UnsafePath, OSError, HookError, PrepareError) as error:
+        # So does what a hook passes on from the services of gupkg: it must not look as if the download were at fault.
+        except (UnsafePath, OSError, HookError, PrepareError, ChecksumError, UnpackError) as error:
             raise PrepareError(f"{_describe(step)} failed: {error}") from error
 
 

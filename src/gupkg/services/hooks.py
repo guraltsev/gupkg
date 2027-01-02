@@ -33,7 +33,7 @@ import importlib.util
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -44,7 +44,7 @@ from ..model.manifest import LOCAL_DIR, TrackResult
 from ..report.events import Step, Warning, emit, subprocess_lines
 from ..model.scope import Scope
 from ..selfmgmt.elevation import UntrustedLocationError
-from ..system.port import System, run_checked
+from ..system.port import Mode, System, program_environment, run_checked
 from .http import HttpClient
 from .safepath import UnsafePath, confine
 
@@ -54,6 +54,10 @@ PKG_MODULE_API = 2
 
 class HookError(RuntimeError):
     """Report a hook that cannot be loaded, declares the wrong API, or returns something invalid."""
+
+
+class ScriptFailed(HookError):
+    """Report a script of the package that failed. It may have changed the machine, so nothing else is tried after it."""
 
 
 class HookReporter:
@@ -108,6 +112,9 @@ class HookPaths:
         A scratch folder that is deleted after the run.
     cache : Path or None
         The download cache folder.
+    files : mapping of str to Path
+        The files of ``[[source.extra]]`` by their names there. They are where the user has them, or in the work folder for a download, and
+        Windows refuses to change, rename or delete them while the hook runs.
     """
 
     package_root: Path
@@ -116,6 +123,7 @@ class HookPaths:
     artifact: Path | None = None
     work: Path | None = None
     cache: Path | None = None
+    files: Mapping[str, Path] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -128,6 +136,10 @@ class HookContext:
         Run a child process that must succeed and return its stripped standard output.
     seven_zip
         Return the bundled 7-Zip executable (or a system one when the bundle lacks it).
+    environment
+        Return the environment for a child process, with a temporary folder of its own.
+    unpack
+        Unpack an archive or an Inno Setup installer into a folder below ``App`` or the work folder.
     to_json
         Return the context as the JSON document a non-Python populate script reads on standard input.
 
@@ -151,6 +163,10 @@ class HookContext:
         The named values found so far (the version and the provider captures).
     reporter : HookReporter
         Reports messages and warnings to the run's events.
+    unpacker : callable, optional
+        What ``unpack`` does; ``None`` where no ``App`` is made, as in a tracker.
+    files : mapping of str to Path
+        Return the files of ``[[source.extra]]``, by their names in the recipe.
     api : int
         Return the hook API version this context implements.
     """
@@ -164,6 +180,12 @@ class HookContext:
     options: Mapping[str, Any] = field(default_factory=dict)
     captures: Mapping[str, str] = field(default_factory=dict)
     reporter: HookReporter = field(default_factory=HookReporter)
+    unpacker: Callable[[str | Path, str | Path], Path] | None = None
+
+    @property
+    def files(self) -> Mapping[str, Path]:
+        """Return the files of ``[[source.extra]]``, by their names in the recipe."""
+        return self.paths.files
 
     @property
     def api(self) -> int:
@@ -183,7 +205,7 @@ class HookContext:
         cwd : Path, optional
             The working directory of the child process.
         env : mapping, optional
-            The environment of the child process.
+            The environment of the child process; the one of gupkg when omitted. Take it from ``environment``.
         timeout : float, optional
             Seconds after which the process is stopped.
 
@@ -199,6 +221,63 @@ class HookContext:
         """
         command = [str(part) for part in argv]
         return run_checked(self.system, command, cwd=cwd, env=env, on_line=subprocess_lines(command), timeout=timeout)
+
+    def environment(self, **variables: str) -> dict[str, str]:
+        """Return the environment for a child process, with ``TEMP`` and ``TMP`` in the work folder.
+
+        Programs run code from their temporary files, and every program of the user can write into the usual folder. In an
+        administrator run nothing of the user's environment is in it: only the folders of Windows, and of ``PATH`` those that only
+        administrators can change.
+
+        Parameters
+        ----------
+        **variables : str
+            Variables to add.
+
+        Returns
+        -------
+        dict of str to str
+            The whole environment, for ``run`` and ``system.run``.
+
+        Raises
+        ------
+        HookError
+            If this hook has no work folder.
+        """
+        if self.paths.work is None:
+            raise HookError("ctx.environment needs a work folder, which this hook does not have")
+        temp = self.paths.work / "temp"
+        temp.mkdir(exist_ok=True)
+        if self.scope.mode is Mode.SYSTEM:
+            return {**program_environment(self.system, Mode.SYSTEM, temp), **variables}
+        return {**os.environ, "TEMP": str(temp), "TMP": str(temp), **variables}
+
+    def unpack(self, file: str | Path, folder: str | Path = "") -> Path:
+        """Unpack an archive or an Inno Setup installer into a folder, with the tools and the limits of gupkg; nothing of it runs.
+
+        Parameters
+        ----------
+        file : str or Path
+            The name of a file in ``files``, or the full path of any file.
+        folder : str or Path
+            A folder in ``paths.app`` or ``paths.work``, which is created when it is not there; a relative one is meant below
+            ``paths.app``. What is in it stays, except for files of the same names, which are replaced.
+
+        Returns
+        -------
+        Path
+            The folder.
+
+        Raises
+        ------
+        HookError
+            If the folder is somewhere else or behind a link, there is no such file, it is no archive, or no ``App`` is being made.
+        UnpackError, InstallerError
+            If the file is damaged, unsafe or too large.
+        """
+        if self.unpacker is None:
+            raise HookError("ctx.unpack is there only while an App is made")
+        return self.unpacker(file, folder)
 
     def seven_zip(self) -> Path:
         """Return the bundled 7-Zip executable (or a system one when the bundle lacks it).
@@ -216,12 +295,13 @@ class HookContext:
         Returns
         -------
         str
-            A JSON object with the API version, package, version, paths, options and captures.
+            A JSON object with the API version, package, version, paths, the extra files by name, options and captures.
         """
         # Render paths as text (or null) so the document is plain JSON.
-        paths = {name: (str(value) if value is not None else None) for name, value in vars(self.paths).items()}
+        paths = {name: (str(value) if value is not None else None) for name, value in vars(self.paths).items() if name != "files"}
         return json.dumps(
             {"api": self.api, "package": self.package, "version": self.version, "paths": paths,
+             "files": {name: str(path) for name, path in self.files.items()},
              "options": _jsonable(self.options), "captures": dict(self.captures)},
             sort_keys=True,
         )

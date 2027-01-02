@@ -1,13 +1,14 @@
-"""Cover how the files of the versions in a root are kept: ``App.7z``, the file log ``App.files``, ``persist`` and going back.
+"""Cover how the files of the versions in a root are kept: ``App.7z``, the file list ``App.files``, ``persist`` and going back.
 
-Behaviour covered: an old version is packed in place and comes back without the vendor, with the package's data; of two copies only
-the one that is not needed goes, and only when the other is good, whatever a stopped run left behind; an ``App`` that differs from
+Behaviour covered: a version is packed in place and comes back without the vendor, with the package's data; only ``cleanup`` deletes an
+``App``, and only when the archive beside it is good, whatever a stopped run left behind; an ``App`` that differs from
 its log, is in use, or cannot be fetched again is never deleted; the log of an older gupkg's version is made from its receipt only when
 that still agrees; data is moved out of ``App`` without ever being in fewer than one place; ``update`` does not return to a version
 that the user went back from.
 
 Real: the engine, real folders and, in the ``process`` tests, the bundled 7-Zip. Mocked: ``FakeSystem``.
-Out of scope: packing into a store (``test_cli_pack.py``) and archives as large as a game.
+Out of scope: what may be packed, and versions of the user's own (``test_engine_own_versions.py``), packing into a store
+(``test_cli_pack.py``) and archives as large as a game.
 """
 
 from __future__ import annotations
@@ -47,6 +48,14 @@ def two_versions(world: World, **options) -> Path:
     return world.user / "tool"
 
 
+def lose_vendor(world: World) -> dict:
+    """Take every address away, also from the download cache of the root, and return the addresses."""
+    known = dict(world.fake.urls)
+    world.fake.urls.clear()
+    shutil.rmtree(world.user / ".gupkg" / "cache", ignore_errors=True)
+    return known
+
+
 def forms(folder: Path) -> str:
     """Return which copies of its files a version folder has."""
     return "+".join(name for name in ("App", "App.7z") if (folder / name).exists() or (folder / "src" / name).exists())
@@ -59,7 +68,7 @@ def forms(folder: Path) -> str:
 
 @pytest.mark.process
 def test_an_old_version_is_packed_in_place_and_comes_back_without_the_vendor(world: World) -> None:
-    """Pack 1.0, go back to it offline: the program is the old one, the data is today's, and the archive is gone."""
+    """Pack 1.0, clean up, go back to it offline: the program is the old one, the data is today's, and the archive is still there."""
     # Arrange: a program whose log folder and settings file are data; the vendor then disappears.
     package = two_versions(world, members={"app.exe": "MZ", "sub/lib ü.dll": "lib", "saves/first.txt": "vendor's"})
     assert do(world, "persist", "tool", paths=("saves",)).ok
@@ -67,14 +76,15 @@ def test_an_old_version_is_packed_in_place_and_comes_back_without_the_vendor(wor
     definition = (package / "1.0" / "pkg.toml").read_bytes()
     world.fake.urls.clear()
 
-    # Act: pack every old version, then switch back.
+    # Act: pack every old version, delete what that makes needless, then switch back.
     packed = do(world, "pack", "tool")
     after_pack = forms(package / "1.0"), forms(package / "2.0")
+    cleaned = do(world, "cleanup", "tool").details["apps"], forms(package / "1.0")
     back = do(world, "switch", "tool", version="1.0")
 
-    # Assert: only the old version changed its form, its definition did not, and going back used the archive up.
-    assert packed.ok and packed.details["packed"] == ["1.0"] and after_pack == ("App.7z", "App")
-    assert back.ok and current(package) == "1.0" and forms(package / "1.0") == "App" and "packed copy is gone" in back.details["note"]
+    # Assert: only the old version was packed, its definition did not change, and going back deleted nothing.
+    assert packed.ok and packed.details["packed"] == ["1.0"] and after_pack == ("App+App.7z", "App") and cleaned == (["1.0"], "App.7z")
+    assert back.ok and current(package) == "1.0" and forms(package / "1.0") == "App+App.7z" and "App.7z stays" in back.details["note"]
     assert (package / "1.0" / "App" / "sub" / "lib ü.dll").read_text(encoding="utf-8") == "lib"
     assert (package / "1.0" / "App" / "saves" / "game.sav").read_text(encoding="utf-8") == "mine"
     assert (package / "1.0" / "pkg.toml").read_bytes() == definition
@@ -82,57 +92,51 @@ def test_an_old_version_is_packed_in_place_and_comes_back_without_the_vendor(wor
 
 
 @pytest.mark.process
-def test_cleanup_ends_what_a_stopped_run_left_and_never_deletes_the_last_good_copy(world: World) -> None:
-    """Of two good copies the one that is not needed goes; a damaged archive goes before a good App; a changed App stays."""
+def test_cleanup_deletes_the_app_of_an_old_version_only_beside_a_good_archive_and_no_archive_at_all(world: World) -> None:
+    """A packed old App goes whatever --keep says; beside a damaged archive, or when it was changed, it stays, and so does that of the active one."""
     package = two_versions(world)
     old, new = package / "1.0", package / "2.0"
-    assert do(world, "pack", "tool").ok
+    assert do(world, "pack", "tool").ok and do(world, "pack", "tool@2.0").ok
     archive = (old / "src" / "App.7z").read_bytes()
 
-    # Stopped after the archive was made and before App was deleted: the old version keeps the archive.
-    (old / "App").mkdir()
-    (old / "App" / "app.exe").write_bytes(b"tool 1.0\n")
-    assert do(world, "cleanup", "tool").details["apps"] == ["1.0"] and forms(old) == "App.7z"
+    # The old one goes although one old version may be kept; the active one is needed.
+    assert do(world, "cleanup", "tool", keep=5).details["apps"] == ["1.0"] and (forms(old), forms(new)) == ("App.7z", "App+App.7z")
 
-    # Stopped after activating: the active version keeps App.
-    assert do(world, "switch", "tool", version="1.0").ok
-    (old / "src").mkdir(exist_ok=True)
-    (old / "src" / "App.7z").write_bytes(archive)
-    assert do(world, "cleanup", "tool").details["archives"] == ["1.0"] and forms(old) == "App"
-
-    # The archive is damaged: it goes, and App of the old version stays though it is not needed.
-    assert do(world, "switch", "tool", version="2.0").ok
-    (old / "src").mkdir(exist_ok=True)
+    # The archive is damaged: both copies stay, and the reason is said.
+    assert do(world, "switch", "tool", version="1.0").ok and do(world, "switch", "tool", version="2.0").ok
     (old / "src" / "App.7z").write_bytes(archive[:-20] + b"x" * 20)
-    assert do(world, "cleanup", "tool", keep=1).details["archives"] == ["1.0"] and forms(old) == "App"
+    damaged = do(world, "cleanup", "tool", keep=0)
+    assert forms(old) == "App+App.7z" and "App.7z is no copy of it" in damaged.warnings[0]
 
     # App of the old version was changed: nobody but the user knows which copy is right.
-    (old / "src").mkdir(exist_ok=True)
     (old / "src" / "App.7z").write_bytes(archive)
     (old / "App" / "app.exe").write_text("modded", encoding="utf-8")
     kept = do(world, "cleanup", "tool", keep=0)
-    assert forms(old) == "App+App.7z" and "changed: app.exe" in kept.warnings[0] and forms(new) == "App"
+    assert forms(old) == "App+App.7z" and "changed: app.exe" in kept.warnings[0] and "--as 1.0.local.1" in kept.warnings[0]
 
 
 @pytest.mark.process
 @pytest.mark.parametrize("needs", ["switch", "fix"], ids=["switch-to-damaged", "fix-from-archive"])
 def test_a_damaged_archive_changes_nothing_and_a_good_one_repairs_a_changed_app(world: World, needs: str) -> None:
-    """A damaged archive never becomes the active version; `verify --fix` takes changed files from a good one."""
+    """A damaged archive never becomes the active version, and the vendor is asked next; `verify --fix` takes changed files from a good one."""
     package = two_versions(world)
-    assert do(world, "pack", "tool").ok
+    assert do(world, "pack", "tool").ok and do(world, "cleanup", "tool").ok
     archive = package / "1.0" / "src" / "App.7z"
     if needs == "switch":
-        archive.parent.mkdir(exist_ok=True)
         archive.write_bytes(archive.read_bytes()[:-20] + b"x" * 20)
+        known = lose_vendor(world)
         result = do(world, "switch", "tool", version="1.0")
         assert not result.ok and current(package) == "2.0" and forms(package / "1.0") == "App.7z" and do(world, "verify", "tool").ok
+        assert str(archive) in result.error["message"]
+
+        # With the vendor there, its download makes the App, and the damaged archive is left alone.
+        world.fake.urls.update(known)
+        again = do(world, "switch", "tool", version="1.0")
+        assert again.ok and again.details["files"]["kind"] == "address" and forms(package / "1.0") == "App+App.7z"
         return
 
     # Active, with the archive still beside it, and a file that went bad.
-    content = archive.read_bytes()
     assert do(world, "switch", "tool", version="1.0").ok
-    archive.parent.mkdir(exist_ok=True)
-    archive.write_bytes(content)
     (package / "1.0" / "App" / "app.exe").write_text("damaged", encoding="utf-8")
     assert not do(world, "verify", "tool").ok
     assert do(world, "verify", "tool", fix=True).ok and (package / "1.0" / "App" / "app.exe").read_text(encoding="utf-8") == "tool 1.0\n"
@@ -142,38 +146,16 @@ def test_a_damaged_archive_changes_nothing_and_a_good_one_repairs_a_changed_app(
 @pytest.mark.process
 def test_an_intact_archive_with_other_files_than_the_log_is_not_activated(world: World) -> None:
     """7-Zip finds nothing wrong with an archive of other files; the comparison with the log does."""
-    # Arrange: keep the archive of the first files, then make other files the right ones and pack those.
+    # Arrange: the archive of 2.0 takes the place of that of 1.0.
     package = two_versions(world)
-    archive, program = package / "1.0" / "src" / "App.7z", package / "1.0" / "App" / "app.exe"
-    assert do(world, "pack", "tool").ok
-    first = archive.read_bytes()
-    assert do(world, "switch", "tool", version="1.0").ok
-    program.write_text("patched", encoding="utf-8")
-    assert do(world, "accept", "tool@1.0").ok
-    assert do(world, "switch", "tool", version="2.0").ok and do(world, "pack", "tool").ok
+    assert do(world, "pack", "tool").ok and do(world, "pack", "tool@2.0").ok and do(world, "cleanup", "tool").ok
+    (package / "1.0" / "src" / "App.7z").write_bytes((package / "2.0" / "src" / "App.7z").read_bytes())
+    lose_vendor(world)
 
-    # Act: the earlier, intact archive takes the place of the right one.
-    archive.parent.mkdir(exist_ok=True)
-    archive.write_bytes(first)
     result = do(world, "switch", "tool", version="1.0")
 
-    # Assert
-    assert not result.ok and "does not hold the files that were packed" in result.error["message"]
+    assert not result.ok and "does not hold the files of its App.files" in result.error["message"]
     assert current(package) == "2.0" and forms(package / "1.0") == "App.7z"
-
-
-@pytest.mark.process
-def test_pack_refuses_a_changed_app_and_what_must_stay_as_it_is(world: World) -> None:
-    """A changed old App is not packed until the user accepts it; the active version and gupkg itself never are."""
-    package = two_versions(world)
-    (package / "1.0" / "App" / "mod.dll").write_text("mod", encoding="utf-8")
-
-    refused, active = do(world, "pack", "tool"), do(world, "pack", "tool@2.0")
-
-    assert refused.exit_code == 3 and "added: mod.dll" in refused.error["message"] and "pkg accept tool@1.0" in refused.error["message"]
-    assert not active.ok and "active" in active.error["message"] and forms(package / "1.0") == "App"
-    assert do(world, "accept", "tool@1.0").ok and do(world, "pack", "tool").ok and forms(package / "1.0") == "App.7z"
-    assert do(world, "switch", "tool", version="1.0").ok and (package / "1.0" / "App" / "mod.dll").is_file()
 
 
 @pytest.mark.process
@@ -182,7 +164,7 @@ def test_a_shipped_version_with_only_its_archive_is_valid_and_counts_as_here(wor
     world.publish_shipped("game", "1.0")
     assert do(world, "install", "game").ok
     world.publish_shipped("game", "2.0")
-    assert do(world, "update", "game@2.0").ok and do(world, "pack", "game").ok
+    assert do(world, "update", "game@2.0").ok and do(world, "pack", "game").ok and do(world, "cleanup", "game").ok
 
     purge = do(world, "uninstall", "game", purge=True)
 
@@ -191,7 +173,7 @@ def test_a_shipped_version_with_only_its_archive_is_valid_and_counts_as_here(wor
 
 
 # ---------------------------------------------------------------------------
-# What cleanup keeps, the file log
+# What cleanup keeps, the file list
 # ---------------------------------------------------------------------------
 
 
@@ -200,8 +182,8 @@ def test_a_shipped_version_with_only_its_archive_is_valid_and_counts_as_here(wor
     ("case", "reason"),
     [
         pytest.param("changed", "changed: app.exe", id="changed-file"),
-        pytest.param("no-log", "no file log", id="no-log"),
-        pytest.param("no-hash", "no checksum", id="no-checksum"),
+        pytest.param("no-log", "no file list", id="no-log"),
+        pytest.param("no-hash", "no download checksum", id="no-checksum"),
         pytest.param("in-use", "in use", id="in-use"),
         pytest.param("nothing", None, id="unchanged"),
     ],
@@ -357,7 +339,7 @@ def test_reading_a_large_app_reports_what_is_done_and_how_far_it_is(world: World
     monkeypatch.setattr(fingerprint, "INTERVAL_SECONDS", 0.0)
     world.publish_shipped("game", "1.0", files={"game.exe": "MZ", "data/a.pak": "a" * 100})
 
-    for operation, options, task in (("install", {}, "recording checksums"), ("verify", {"full": True}, "checking files")):
+    for operation, options, task in (("install", {}, "writing the file list"), ("verify", {"full": True}, "checking files")):
         seen = _Seen()
         with use_reporter(seen):
             assert do(world, operation, "game", **options).ok
@@ -417,6 +399,7 @@ def test_persist_moves_data_out_of_app_for_this_and_every_later_version(world: W
     ("case", "message"),
     [
         pytest.param("other-data", "already holds something else", id="other-data"),
+        pytest.param("like-names", "already holds something else", id="like-names"),
         pytest.param("outside", "below App", id="outside-app"),
         pytest.param("missing", "does not exist", id="missing"),
         pytest.param("link-fails", "no link today", id="link-fails"),
@@ -432,6 +415,12 @@ def test_a_persist_that_cannot_be_done_leaves_the_data_where_it_was(
     if case == "other-data":
         (package / "data" / "saves").mkdir(parents=True)
         (package / "data" / "saves" / "a.sav").write_text("another", encoding="utf-8")
+    if case == "like-names":
+        # Two files for Windows, one name for str.casefold: the difference in the first one must not be hidden by the second.
+        for folder, text in ((package / "1.0" / "App" / "saves", "one"), (package / "data" / "saves", "another")):
+            write(folder / "strasse.txt", text)
+            write(folder / "stra\u00dfe.txt", "two")
+        write(package / "data" / "saves" / "a.sav", "a")
     if case == "link-fails":
         def _fail(link: Path, target: Path) -> None:
             raise OSError("no link today")
@@ -441,7 +430,7 @@ def test_a_persist_that_cannot_be_done_leaves_the_data_where_it_was(
 
     assert not result.ok and message in result.error["message"]
     assert (package / "1.0" / "App" / "saves" / "a.sav").read_text(encoding="utf-8") == "a"
-    assert not (package / ".gupkg" / "persist.toml").exists() and do(world, "verify", "game").ok
+    assert not (package / ".gupkg" / "persist.toml").exists() and do(world, "verify", "game").ok is (case != "like-names")
 
 
 @pytest.mark.process
@@ -451,7 +440,7 @@ def test_packing_leaves_out_what_a_pattern_names_and_keeps_the_newer_data(world:
     (package / "1.0" / "App" / "job.dcp").write_text("old", encoding="utf-8")
     write(package / "data" / "job.dcp", "newest")
 
-    assert do(world, "pack", "tool").ok
+    assert do(world, "pack", "tool").ok and do(world, "cleanup", "tool").ok
 
     assert forms(package / "1.0") == "App.7z" and (package / "data" / "job.dcp").read_text(encoding="utf-8") == "newest"
     assert do(world, "switch", "tool", version="1.0").ok
@@ -487,12 +476,12 @@ def test_a_list_of_persisted_paths_that_cannot_be_read_stops_everything_that_rep
 def test_a_packed_folder_kept_elsewhere_installs_into_a_root_without_the_package(world: World, tmp_path: Path) -> None:
     """A copy of a packed version folder brings the version back after the package is gone, also when nothing can be downloaded."""
     package = two_versions(world)
-    assert do(world, "pack", "tool").ok
+    assert do(world, "pack", "tool").ok and do(world, "cleanup", "tool").ok
     backup = tmp_path / "backup" / "tool" / "1.0"
     shutil.copytree(package / "1.0", backup)
     world.engine.yes = True
     assert do(world, "uninstall", "tool", purge=True).ok
-    world.fake.urls.clear()
+    lose_vendor(world)
     good = (backup / "src" / "App.7z").read_bytes()
 
     # A damaged copy leaves nothing in the root.
@@ -613,9 +602,12 @@ def test_persist_puts_aside_what_older_versions_have_under_the_same_path(world: 
 @pytest.mark.process
 def test_saves_inside_an_archive_are_put_aside_when_their_folder_became_data(world: World) -> None:
     """The archive was made before `persist`, so unpacking finds files that the shared data does not have."""
-    package = two_versions(world)
+    for version in ("1.0", "2.0"):
+        world.publish_shipped("tool", version)
+        assert do(world, "install", f"tool@{version}").ok
+    package = world.user / "tool"
     write(package / "1.0" / "App" / "saves" / "old.sav", "old")
-    assert do(world, "accept", "tool@1.0").ok and do(world, "pack", "tool").ok
+    assert do(world, "pack", "tool").ok and do(world, "cleanup", "tool").ok and forms(package / "1.0") == "App.7z"
     write(package / "2.0" / "App" / "saves" / "new.sav", "new")
     assert do(world, "persist", "tool", paths=("saves",)).ok
 
@@ -625,31 +617,26 @@ def test_saves_inside_an_archive_are_put_aside_when_their_folder_became_data(wor
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("case", ["old-with-additions", "active-damaged", "same-size-and-time"], ids=str)
+@pytest.mark.parametrize("case", ["old-with-additions", "same-size-and-time"], ids=str)
 def test_cleanup_keeps_both_copies_when_app_is_not_what_the_archive_holds(world: World, case: str) -> None:
     """Also for a program that installs into its own App, and when size and time say nothing is wrong."""
-    # Arrange: an archive that could not be deleted when its version was activated.
+    # Arrange: an old version that is packed.
     name = "tool" if case == "same-size-and-time" else "msys2"
     world.publish(name, "1.0")
     assert do(world, "install", name).ok
     world.publish(name, "2.0")
     assert do(world, "update", f"{name}@2.0").ok and do(world, "pack", name).ok
     package = world.user / name
-    archive, app = package / "1.0" / "src" / "App.7z", package / "1.0" / "App"
-    content = archive.read_bytes()
-    assert do(world, "switch", name, version="1.0").ok
-    archive.parent.mkdir(exist_ok=True)
-    archive.write_bytes(content)
+    app = package / "1.0" / "App"
 
     # What happened to App since.
     program = app / "app.exe"
     times = program.stat()
     if case == "old-with-additions":
         write(app / "home" / "thesis.txt", "mine")
-        assert do(world, "switch", name, version="2.0").ok
     else:
         program.write_bytes(b"\0" * times.st_size)
-        os.utime(program, ns=(times.st_atime_ns, times.st_mtime_ns if case == "same-size-and-time" else 0))
+        os.utime(program, ns=(times.st_atime_ns, times.st_mtime_ns))
 
     # Act and assert
     result = do(world, "cleanup", name)
@@ -791,13 +778,18 @@ def test_an_unreadable_hold_file_is_only_a_warning(world: World) -> None:
 
 
 @pytest.mark.process
-def test_pack_replaces_a_damaged_archive(world: World) -> None:
-    """`packed` must mean that there is an archive afterwards."""
+@pytest.mark.parametrize("place", ["src/App.7z", "App.7z"], ids=["in-src", "in-the-old-place"])
+def test_pack_replaces_a_damaged_archive(world: World, place: str) -> None:
+    """`packed` must mean that there is a good archive afterwards, and only one; what the user put into ``src`` is not gupkg's."""
     package = two_versions(world)
-    (package / "1.0" / "src").mkdir(exist_ok=True)
-    (package / "1.0" / "src" / "App.7z").write_bytes(b"junk")
+    write(package / "1.0" / place, "junk")
+    write(package / "1.0" / "src" / "setup.exe", "mine")
 
-    assert do(world, "pack", "tool").details["packed"] == ["1.0"] and forms(package / "1.0") == "App.7z"
+    assert do(world, "pack", "tool").details["packed"] == ["1.0"]
+
+    assert sorted(item.name for item in (package / "1.0" / "src").iterdir()) == ["App.7z", "setup.exe"] and not (package / "1.0" / "App.7z").exists()
+    again = do(world, "pack", "tool")
+    assert again.status == "unchanged" and again.details["present"] == ["1.0"]
 
 
 @pytest.mark.unit
@@ -838,18 +830,3 @@ def test_only_work_that_failed_is_logged_as_not_completed(fails: bool) -> None:
     lines += log.finish()
 
     assert any("did not complete" in line for line in lines) is fails, lines
-
-
-@pytest.mark.process
-def test_an_archive_in_the_old_place_goes_with_the_new_one_and_other_files_in_src_stay(world: World) -> None:
-    """Once all of ``App`` was compared, neither archive is needed; what the user put into ``src`` is not gupkg's."""
-    # Arrange: a packed version with its archive in both places and an installer beside the new one.
-    package = two_versions(world)
-    assert do(world, "pack", "tool").ok
-    old = package / "1.0"
-    (old / "App.7z").write_bytes((old / "src" / "App.7z").read_bytes())
-    (old / "src" / "setup.exe").write_bytes(b"mine")
-
-    assert do(world, "switch", "tool", version="1.0").ok
-
-    assert not (old / "App.7z").exists() and [item.name for item in (old / "src").iterdir()] == ["setup.exe"]

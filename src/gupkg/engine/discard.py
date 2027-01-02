@@ -3,7 +3,7 @@
 Usage and API
 -------------
 ``require_unused(app)`` refuses an ``App`` of which a file is in use. ``discard(path, work_root, move)`` deletes a folder or a file.
-``keep_changed(...)`` deletes a replaced ``App`` except for the files that its log does not have; ``put_aside(...)`` does the like for
+``keep_changed(...)`` deletes a replaced ``App`` except for the files that nobody else has; ``put_aside(...)`` does the like for
 paths that hold data. Both keep the files in ``.gupkg\\replaced``, which nothing deletes.
 
 Implementation Approach
@@ -16,14 +16,17 @@ folder, and only there deleted. Whatever stops the deletion leaves a rest in the
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from ..model.version import ARCHIVE_NAME
+from ..payload import archive_of
 from ..report.events import Step, Warning, emit
 from ..services.http import file_digest
 from ..services.safepath import is_reparse_point, remove_tree
-from .filelog import FileRecord, compare_app
+from .filelog import LOG_NAME, Difference, FileRecord, compare_app, name_key
 from .portable import scratch_name
 
 # Where the files go that a rebuild would lose, below the package's data folder.
@@ -172,8 +175,43 @@ def put_aside(
             emit(Warning(f"{moved} files of version {version} under {', '.join(items)} are not in the data of today; they are kept in {target}"))
 
 
-def keep_changed(old: Path, log: Mapping[str, FileRecord] | None, skip: Sequence[str], work_root: Path) -> None:
-    """Delete an ``App`` that waits in ``.gupkg\\replaced``, except for the files that its log does not have.
+def put_archive_aside(version_dir: Path, move: Callable[[Path, Path], None]) -> Path:
+    """Move the ``App.7z`` of a version to ``.gupkg\\replaced``, with the file list that was made with it.
+
+    The list goes first and is a copy, so a stopped run leaves the archive with its list in one of the two places.
+
+    Parameters
+    ----------
+    version_dir : Path
+        The version folder in the root.
+    move : callable
+        Renames a file.
+
+    Returns
+    -------
+    Path
+        The folder that has both now.
+
+    Raises
+    ------
+    OSError
+        If a file is in use or cannot be moved.
+    """
+    target = replaced_folder(version_dir.parent, version_dir.name)
+    target.mkdir(parents=True)
+    if (version_dir / LOG_NAME).is_file():
+        shutil.copyfile(version_dir / LOG_NAME, target / LOG_NAME)
+    move(archive_of(version_dir), target / ARCHIVE_NAME)
+    return target
+
+
+def keep_changed(
+    old: Path, log: Mapping[str, FileRecord] | None, now: Mapping[str, FileRecord] | None, skip: Sequence[str], work_root: Path,
+    markers: Sequence[str] = (),
+) -> None:
+    """Delete an ``App`` that waits in ``.gupkg\\replaced``, except for the files that the new ``App`` does not have and the changed *markers*.
+
+    That a file was installed does not mean that it can be had again: the vendor may have other files under the same version by now.
 
     Without a log nobody can tell which files those are, so everything stays. A failure or an interruption leaves too much, never too little.
 
@@ -182,20 +220,26 @@ def keep_changed(old: Path, log: Mapping[str, FileRecord] | None, skip: Sequence
     old : Path
         The ``App`` that a rebuild replaced, below a name from ``replaced_folder``.
     log : mapping of str to FileRecord, optional
-        Its log.
+        Its log; ``None`` also for one that may name files that the user changed. With an empty one only *markers* are kept.
+    now : mapping of str to FileRecord, optional
+        The log of the ``App`` that replaced it.
     skip : sequence of str
         The paths that are no part of the program; persisted data is saved elsewhere.
     work_root : Path
         The existing work folder of the package.
+    markers : sequence of str
+        The files of ``changed_markers``, which are in *skip* and in no log.
     """
     if log is None:
-        emit(Warning(f"the old App had no file log, so gupkg cannot tell what was changed in it; it is kept in {old}"))
+        emit(Warning(f"gupkg cannot tell which files of the old App were changed, so all of it is kept in {old}"))
         return
     target = old.with_name(f"{old.name}-files")
     try:
         # Links are left out: a link holds nothing of its own.
-        changed = compare_app(old, log, skip, full=True)
-        names = [name for name in (*changed.modified, *changed.extra) if not is_reparse_point(old / name)]
+        again = {name_key(path): item.sha256 for path, item in (now or {}).items()}
+        same = {path: item for path, item in (log or {}).items() if again.get(name_key(path)) == item.sha256}
+        changed = compare_app(old, same, skip, full=True) if log else Difference()
+        names = [name for name in (*changed.modified, *changed.extra, *markers) if not is_reparse_point(old / name)]
         for name in names:
             (target / name).parent.mkdir(parents=True, exist_ok=True)
             os.rename(old / name, target / name)
@@ -206,4 +250,5 @@ def keep_changed(old: Path, log: Mapping[str, FileRecord] | None, skip: Sequence
         return
     delete_leftover(gone)
     if names:
-        emit(Step(f"{len(names)} files of the old App differed from the installed ones; they are kept in {target}", "info"))
+        shown = ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+        emit(Step(f"{len(names)} files of the old App are not in the new one; they are kept in {target}: {shown}", "info"))

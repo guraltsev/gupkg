@@ -5,6 +5,7 @@ reference in the README, under a short explanation. The keys the caller set are 
 commented out with an example value, so a maintainer switches it on by removing the leading ``# `` (of the key and, when
 the table is commented out too, of its header). Keys that do not apply to the file (``[track]`` in a version directory,
 ``[portable]`` in a package that is not portable) are listed as well, and their explanation says where they belong.
+``[source] shipped``, which gupkg only still reads, is not listed.
 
 Usage and API
 -------------
@@ -50,21 +51,19 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
          "which `gupkg verify` compares App with. Default true."),
     )),
     ("source", False,
-     "How the version's App is filled, by one method: download_url (downloaded), script (filled by a script), or\n"
-     "neither (shipped: App is already in the version directory).", (
+     "How the version's App is filled, by one method: file (a file in src) and/or download_url (downloaded), or script\n"
+     "(filled by a script). Without this table the version has no upstream: it is the files that are in App.", (
         ("download_url", '"https://example.org/tool-1.0-win64.zip"',
-         "The artifact of this version: downloaded, verified and unpacked into App. With shipped = true it only rebuilds a\n"
-         'missing App. In a tracker a template such as "${asset_url}". "$Src/setup.exe" is a file in the folder src of\n'
-         "this version, here or in a folder source, and is not copied into the root; \"source:games/Tool/setup.exe\" is a file\n"
-         "in the folder source games. Both need a sha256."),
+         "The artifact of this version: downloaded, verified and unpacked into App.\n"
+         'In a tracker a template such as "${asset_url}".'),
+        ("file", '"setup.exe"',
+         "A file that you put into the folder src of this version, here or in a local source; / separates folders. It needs a\n"
+         "sha256 and is not copied into the root. With a download_url it is taken first, and the address when it is not there."),
         ("script", '"pkg.local/populate.py"',
          "A script that fills App instead: a Python hook, or a .ps1, .cmd, .bat or .exe that gets the context as JSON.\n"
-         "Not together with download_url."),
-        ("shipped", "true",
-         "true: App is already here; nothing populates it and gupkg never drops it.\n"
-         "Default false with a download_url or a script, true otherwise."),
+         "Not together with download_url or file."),
         ("sha256", '"<64 hex digits>"',
-         "The SHA-256 of the download. A mismatch always fails. A tracker has none: update fills it in."),
+         "The download checksum: the SHA-256 of the download or of file. A mismatch always fails. A tracker has none: update fills it in."),
         ("sha256_from", '"manual"', f"Where the sha256 came from: {', '.join(SHA256_FROM)}. Information only."),
         ("kind", '"zip"',
          f"The artifact's kind: {', '.join(SOURCE_KINDS)}. Read from the file; a value given here must agree."),
@@ -91,7 +90,7 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
      "skippable, and [hooks] allow_vendor_installers = false in the settings forbids to run one. _docs/installers.md is the guide.", (
         ("extract", "true", "Unpack an Inno Setup installer (also those of GOG) without running it. Not together with run or cleanup."),
         ("run", '["/VERYSILENT", "/DIR=$Stage"]', "The installer's arguments; $Stage is the folder it must install into."),
-        ("files", '{ "setup-1.bin" = "<64 hex digits>" }', "The data files beside a local installer ($Src/, source: or file://), with their SHA-256."),
+        ("files", '{ "setup-1.bin" = "<64 hex digits>" }', "The data files beside the installer that file names, with their SHA-256. Not with a download_url."),
         ("timeout_minutes", "240", "The longest time the installer may take (default 30)."),
         ("cleanup", '"pkg.local/cleanup.ps1"', "A script that undoes what the installer changed outside App; it gets the list of changes."),
     )),
@@ -107,6 +106,13 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
     ("source.extract", True, "Keep only the matching parts of the artifact; one row per rule.", (
         ("src", '"bin/*.exe"', 'A glob inside the artifact; one that ends in "/" takes the contents of the folders it matches.'),
         ("dest", '"bin"', 'Where the matches go, relative to App ("" for App itself).'),
+    )),
+    ("source.extra", True,
+     "Further files for a step of the package, such as a DLC or the wheels of a Python environment; one row per file. gupkg finds,\n"
+     "downloads and checks them like file, and does not unpack them: a script or a [[prepare]] module does, with ctx.files and ctx.unpack.", (
+        ("file", '"setup_dlc1.exe"', "Its name in the folder src of this version, which is also its name in ctx.files. Always needed."),
+        ("sha256", '"<64 hex digits>"', "Its SHA-256. Always needed."),
+        ("download_url", '"https://example.org/setup_dlc1.exe"', "Where to download it when it is in no src."),
     )),
     ("track", False,
      f"Trackers only ({TRACKER_DIR_NAME}\\pkg.toml): how update discovers new versions. A version directory\n"
@@ -207,11 +213,12 @@ _SECTIONS: tuple[tuple[str, bool, str, tuple[tuple[str, str, str], ...]], ...] =
 def _check_sections() -> None:
     """Stop gupkg from importing when ``_SECTIONS`` and the keys that ``pkg.toml`` validates against differ."""
     # The keys each table of the format takes, as ``gupkg.model.manifest`` checks them; sub-tables are sections of their own.
+    # ``shipped`` is an old key that is read and not offered.
     tables = {name for name, _, _, _ in _SECTIONS}
     track_keys = set(_TRACK_COMMON) | {key for keys in _TRACK_PROVIDERS.values() for key in keys}
     expected = {
         "": set(_TOP_KEYS) - tables,
-        "source": set(_SOURCE_KEYS) - {name.split(".")[1] for name in tables if name.startswith("source.")},
+        "source": set(_SOURCE_KEYS) - {"shipped"} - {name.split(".")[1] for name in tables if name.startswith("source.")},
         "source.checksum": {*_CHECKSUM_KEYS, "optional"},
         "track": track_keys - {name.split(".")[1] for name in tables if name.startswith("track.")},
         "prepare": set(_PREPARE_KEYS),
@@ -251,14 +258,14 @@ def documented_manifest(data: Mapping[str, Any], heading: str = "") -> str:
     Raises
     ------
     ValueError
-        If *data* holds a key or a table that format 2 does not have.
+        If *data* holds a key or a table that format 2 does not have, or the old key ``shipped``.
 
     Examples
     --------
     Basic usage:
 
-    >>> text = documented_manifest({"format": 2, "source": {"shipped": True}})
-    >>> "\\nformat = 2\\n" in text and "\\n[source]\\n" in text and "\\nshipped = true\\n" in text
+    >>> text = documented_manifest({"format": 2, "source": {"script": "pkg.local/populate.py"}})
+    >>> "\\nformat = 2\\n" in text and "\\n[source]\\n" in text and "\\nscript = " in text
     True
     >>> "\\n# download_url = " in text and "\\n# [[shim]]\\n" in text
     True

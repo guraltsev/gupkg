@@ -26,6 +26,7 @@ from __future__ import annotations
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +92,7 @@ def update_receipt(package_path: Path, version: str, sections: Mapping[str, Any]
         The version the receipt describes.
     sections : mapping
         Keys to set. A key replaces the receipt's value of that key whole (so a ``[checksum]`` table is
-        always one install's complete record); other keys stay.
+        always one install's complete record) and ``None`` removes it; other keys stay.
 
     Returns
     -------
@@ -109,6 +110,7 @@ def update_receipt(package_path: Path, version: str, sections: Mapping[str, Any]
     _check_links(package_path, path)
     existing = read_receipt(package_path, version).data or {}
     merged = {"schema": RECEIPT_SCHEMA, **dict(existing), **dict(sections)}
+    merged = {key: value for key, value in merged.items() if value is not None}
     write_toml(path, merged)
     return path
 
@@ -151,6 +153,28 @@ def read_receipt(package_path: Path, version: str) -> ReceiptRead:
     if data.get("schema") != RECEIPT_SCHEMA:
         return ReceiptRead(problem=f"The receipt {path} has an unsupported schema ({data.get('schema')!r})")
     return ReceiptRead(data)
+
+
+def built_at(package_path: Path, version: str) -> float | None:
+    """Return when gupkg built the ``App`` of a version, in seconds since 1970, or ``None`` when its receipt does not say so.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+    version : str
+        The version.
+
+    Returns
+    -------
+    float or None
+        The time.
+    """
+    built = (read_receipt(package_path, version).data or {}).get("built")
+    try:
+        return datetime.fromisoformat(built["time"]).timestamp()
+    except (TypeError, KeyError, ValueError, OSError, OverflowError):
+        return None
 
 
 def receipt_checksum(data: Mapping[str, Any]) -> ChecksumRecord | None:

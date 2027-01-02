@@ -68,7 +68,7 @@ from .local import (
     scan_root,
     strip_extended_prefix,
 )
-from .record import read_install_record, record_path
+from .record import read_install_record, record_path, why_maybe_installed
 from .registry import RegistrySnapshot, load_registry, registry_cache_dir
 from .stores import StoreReading, read_index, read_stores
 
@@ -125,8 +125,21 @@ class NotInstalled(CatalogError):
     """Report that a command needs an installed package."""
 
 
+def not_installed(view: PackageView) -> NotInstalled:
+    """Return the error for a package without an active version, with the reason when one may be active all the same."""
+    if view.unknown_active is None:
+        return NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
+    return NotInstalled(f"'{view.name}' has no active version that gupkg can find: {view.unknown_active}; {view.way_back}")
+
+
 class NeedsRepair(CatalogError):
     """Report that a broken package must be repaired before it can be updated."""
+
+
+def needs_repair(view: PackageView) -> NeedsRepair:
+    """Return the error for a broken package, with what repairs it; ``verify --fix`` cannot choose a version."""
+    way = view.way_back if view.unknown_active is not None else f"run `gupkg verify {command_name(view.name)} --fix` or `gupkg install {command_name(view.name)}`"
+    return NeedsRepair(f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); {way}")
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +477,7 @@ class Catalog:
     _untrusted: tuple[str | None] | None = field(default=None, repr=False)
     _stored: dict[str, StoreReading] = field(default_factory=dict, repr=False)
     unusable_copies: list[Path] = field(default_factory=list, repr=False)
+    damaged_files: dict[tuple[Path | str, str | None], str] = field(default_factory=dict, repr=False)
 
     @property
     def root(self) -> Root:
@@ -512,7 +526,7 @@ class Catalog:
             return local_view
         entry = self._first_entry(name)
         if entry is None:
-            raise NotFound(f"package '{name}' was not found in the root or any registry")
+            raise NotFound(f"package '{name}' was not found in the root or any source")
         return PackageView(name, None, None, registry=entry)
 
     def list(self, filters: ListFilter | None = None) -> Listing:
@@ -622,7 +636,7 @@ class Catalog:
             snapshot = next((item for item in self._snapshots_for() if item.name.casefold() == parsed.registry.casefold()), None)
             entry = snapshot.entry(parsed.name) if snapshot is not None else None
             if entry is None:
-                raise NotFound(f"registry entry '{parsed.registry}/{parsed.name}' was not found")
+                raise NotFound(f"'{parsed.registry}/{parsed.name}' was not found in the cache of any source")
 
             # A local package of that name is shown following the chosen entry.
             path = self._local_path(parsed.name)
@@ -640,8 +654,7 @@ class Catalog:
             entry = self._first_entry(parsed.name)
             stored = self._read_stores(parsed.name) if entry is None else StoreReading()
             if entry is None and not stored.versions:
-                where = "the root or any source" if self.scope.stores or self.scope.offline_stores else "the root or any registry"
-                raise NotFound("; ".join((f"package '{parsed.name}' was not found in {where}", *self._store_notes(parsed.name))))
+                raise NotFound("; ".join((f"package '{parsed.name}' was not found in the root or any source", *self._store_notes(parsed.name))))
 
             # A store knows only the package's own folder name; the grouping folders are those the user typed.
             name = entry.name if entry is not None else "/".join((*parsed.name.split("/")[:-1], stored.versions[0].path.parent.name))
@@ -743,6 +756,10 @@ class Catalog:
             # Of equal versions ``max`` keeps the first: the registry's, which vouches for its definition.
             return max(found, key=cmp_to_key(lambda left, right: compare_versions(left.version, right.version)))
 
+        here = [item.name for item in view.local.valid_versions if is_own_version(item.name)] if view.local is not None else []
+        if here:
+            raise NotFound(f"{view.name} has only versions of your own here, which are taken by their full number: `gupkg install {command_name(view.name, here[-1])}`")
+
         # Nothing usable: say whether versions exist but are all invalid, or none is known.
         if view.local is not None and view.local.versions:
             raise NoValidVersion(
@@ -773,16 +790,13 @@ class Catalog:
         NotInstalled
             If the package is not installed (decision D9).
         NeedsRepair
-            If the package is broken; the hint names ``verify --fix`` and ``install``.
+            If the package is broken; the message says what repairs it.
         """
         # Only a healthy installed package can be updated.
         if view.broken_reasons:
-            raise NeedsRepair(
-                f"'{view.name}' is broken ({'; '.join(view.broken_reasons)}); "
-                f"run `gupkg verify {command_name(view.name)} --fix` or `gupkg install {command_name(view.name)}`"
-            )
+            raise needs_repair(view)
         if view.installed is None:
-            raise NotInstalled(f"'{view.name}' is not installed; use `gupkg install {command_name(view.name)}`")
+            raise not_installed(view)
 
         # Candidates are newest first and only newer than ``current``, so the first local one is the update, if any.
         found = [item for item in self.candidates(view) if item.source == "local"]
@@ -830,6 +844,8 @@ class Catalog:
                        | {item.name for item in (view.registry.versions if view.registry else ())} | {item.version for item in stored})
         raise NotFound("; ".join((
             f"'{view.name}' has no valid version {folded}; known versions: {', '.join(known) or 'none'}", *self._store_notes(view.name),
+            *([f"{folder} has no {MANIFEST_NAME}, so it is no version"] if (folder := (view.path or self.scope.package_dir(view.name)) / version).is_dir()
+              and not os.path.lexists(folder / MANIFEST_NAME) else []),
         )))
 
     def tracker_sync(self, view: PackageView) -> TrackerSync:
@@ -849,24 +865,24 @@ class Catalog:
         """
         # Without a registry tracker there is nothing to copy; without a local one it is copied in.
         if view.registry is None or view.registry.tracker is None:
-            return TrackerSync("none", "the followed registry has no tracker")
+            return TrackerSync("none", "the source has no recipe")
         registry_tracker = view.registry.tracker
         local = view.local.tracker if view.local is not None else None
         if local is None:
-            return TrackerSync("copy", "the package has no tracker", registry_tracker)
+            return TrackerSync("copy", "the package has no recipe", registry_tracker)
 
         # The hash recorded at copy time tells whether the local copy was edited.
         recorded = view.link.tracker_sha256 if view.link is not None else None
         if recorded is None and view.record is None and local.sha256 == registry_tracker.sha256:
             # A first install stopped before it wrote its record; copying again lets the next one record where the recipe is from.
-            return TrackerSync("refresh", "the local tracker is the registry's and no install recorded it yet", registry_tracker)
+            return TrackerSync("refresh", "the local recipe is that of the source and no install recorded it yet", registry_tracker)
         if recorded is None:
-            return TrackerSync("keep", "the local tracker was not copied from the registry")
+            return TrackerSync("keep", "the local recipe was not copied from the source")
         if local.sha256 != recorded:
-            return TrackerSync("keep", "the local tracker was edited since it was copied")
+            return TrackerSync("keep", "the local recipe was edited since it was copied")
         if registry_tracker.sha256 == recorded:
-            return TrackerSync("none", "the local tracker is up to date")
-        return TrackerSync("refresh", "the registry's tracker changed and the local copy is unedited", registry_tracker)
+            return TrackerSync("none", "the local recipe is up to date")
+        return TrackerSync("refresh", "the recipe of the source changed and the local copy is unedited", registry_tracker)
 
     def check_updates_plan(self, view: PackageView) -> CheckPlan:
         """Decide what the look of ``update`` does for a package (design 5.3, third column).
@@ -918,9 +934,10 @@ class Catalog:
         known = [item.name for item in view.local.versions] if view.local is not None else []
         kept = view.kept
 
-        # Find the newest known version, then classify the result against it. A superseded one is newer by its number only.
+        # Find the newest known version, then classify the result against it. A superseded one is newer by its number only, and a version
+        # of the user's own hides nothing of the vendor's while it is not active.
         newest = None
-        for name in known:
+        for name in _in_line(view):
             if name.casefold() not in map(str.casefold, kept.superseded) and (newest is None or compare_versions(name, newest) > 0):
                 newest = name
         if any(name.casefold() == version.casefold() for name in known):
@@ -944,10 +961,8 @@ class Catalog:
         RegistryVersion or None
             The version the registry offers, or ``None`` when it has nothing newer.
         """
-        if view.registry is None or not view.registry.versions:
-            return None
-        newest = view.registry.versions[-1]
-        return newest if self._is_newest(view, newest.name) else None
+        offered = [item for item in view.registry.versions if not is_own_version(item.name)] if view.registry is not None else []
+        return offered[-1] if offered and self._is_newest(view, offered[-1].name) else None
 
     def store_candidates(self, view: PackageView) -> list[Candidate]:
         """Return the packed versions of the root's stores that a package may take, newest first.
@@ -1032,7 +1047,7 @@ class Catalog:
         return None if only.casefold() in known else f"{view.name} takes new versions only from {only}, and there is no such source any more; {ways}"
 
     def is_folder_source(self, name: str | None) -> bool:
-        """Return whether *name* is the name of a folder source, connected or not.
+        """Return whether *name* is the name of a local source, connected or not.
 
         Parameters
         ----------
@@ -1102,10 +1117,10 @@ class Catalog:
         return next((item for item in self._read_stores(view.name).versions if item.name.casefold() == version.casefold()), None)
 
     def leave_out(self, view: PackageView, version: str, reason: str) -> None:
-        """Stop offering a packed version whose archive turned out to be unusable while it was unpacked.
+        """Stop offering a version whose ``App`` turned out to be impossible to make.
 
-        A version folder with an archive of its own is left out alone: the next store that has the version is asked. Archives that a
-        definition names (``store:``) were looked for in every store already.
+        Its folder is left out alone: the next store that has the version is asked. Archives that a definition names (``store:``) were
+        looked for in every store already.
 
         Parameters
         ----------
@@ -1117,10 +1132,10 @@ class Catalog:
             Why, for ``store_problems``.
         """
         reading, state = self._read_stores(view.name), self.stored_version(view, version)
-        if state is not None and state.packed and state.path not in self.unusable_copies:
+        if state is not None and state.path not in self.unusable_copies and (state.packed or state.manifest.source.store_archive is None):
             self.unusable_copies.append(state.path)
             again = read_stores(self.scope, view.name, self.system, self.unusable_copies)
-            problem = f"{state.path} is left out: {reason}"
+            problem = f"source {self.scope.source_name(state.path.parent.parent)}: {state.path} is left out: {reason}"
             self._stored[view.name.casefold()] = replace(again, problems=(*reading.problems, problem))
             return
         self._stored[view.name.casefold()] = StoreReading(
@@ -1139,12 +1154,12 @@ class Catalog:
         Returns
         -------
         VersionState or None
-            The version a failed, refused or skipped download left without its ``App``, or ``None``. A version that ships its
-            ``App`` has no download to repeat, and only the newest version counts: an older one is not on the way to ``update``.
+            The version a failed, refused or skipped download left without its ``App``, or ``None``. A version without an
+            upstream has no download to repeat, and only the newest version counts: an older one is not on the way to ``update``.
         """
-        newest = None
+        newest, counted = None, _in_line(view)
         for item in view.local.versions if view.local is not None else ():
-            if not view.kept.holds(item.name) and (newest is None or compare_versions(item.name, newest.name) > 0):
+            if item.name in counted and not view.kept.holds(item.name) and (newest is None or compare_versions(item.name, newest.name) > 0):
                 newest = item
         if newest is None or newest.populated or newest.packed or newest.manifest is None or newest.problems:
             return None
@@ -1156,7 +1171,7 @@ class Catalog:
         if view.local is None:
             return True
         kept = view.kept
-        here = [item.name for item in view.local.versions if item.name.casefold() not in map(str.casefold, kept.superseded)]
+        here = [name for name in _in_line(view) if name.casefold() not in map(str.casefold, kept.superseded)]
         return not kept.holds(version) and all(compare_versions(name, version) < 0 for name in here)
 
     def offline_versions(self, name: str) -> list[tuple[str, str]]:
@@ -1281,7 +1296,8 @@ class Catalog:
 
         # Assemble the immutable view from everything joined above.
         return PackageView(
-            name, self.root, local, entry, unfollowed, link, installed, diverged, tuple(problems), tuple(warnings), record
+            name, self.root, local, entry, unfollowed, link, installed, diverged, tuple(problems), tuple(warnings), record,
+            maybe_installed=why_maybe_installed(local, read),
         )
 
     def _snapshots_for(self) -> list[RegistrySnapshot]:
@@ -1342,7 +1358,7 @@ class Catalog:
         snapshot = next((item for item in self._snapshots_for() if item.name.casefold() == registry.casefold()), None)
         entry = snapshot.entry(target) if snapshot is not None else None
         if entry is None:
-            return None, None, f"the link to {registry}/{target} cannot be followed: the entry is not in the registry cache"
+            return None, None, f"the link to {registry}/{target} cannot be followed: the cache of that source does not have it"
         return entry, None, None
 
     def _verify(self, effects: Sequence) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1457,6 +1473,12 @@ class Catalog:
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+
+
+def _in_line(view: PackageView) -> list[str]:
+    """Return the names of the local versions without those of the user's own, unless one is active: they stand in no line of updates."""
+    active = view.installed.version if view.installed is not None else None
+    return [item.name for item in view.local.versions if item.name == active or not is_own_version(item.name)] if view.local is not None else []
 
 
 def _package_path(root: Path, name: str) -> Path | None:

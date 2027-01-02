@@ -183,8 +183,9 @@ def _version_starter(name: str, version: str) -> str:
         # A placeholder download URL, to be replaced by the real one.
         "[source]\n"
         f'download_url = "https://example.org/{name}-{version}.zip"\n'
-        "# gupkg refuses a download without a checksum: add the SHA-256 of the file once you have checked it.\n"
+        "# The download checksum: add the SHA-256 of the file once you have checked it. Without one the install is not verified.\n"
         '# sha256 = "..."\n'
+        "# A program without an address needs no [source]: delete the table, and put the files into the folder App.\n"
         "\n"
         "# Add shortcuts, environment variables, PATH entries and command shims here, for example:\n"
         "# [[shim]]\n"
@@ -238,8 +239,8 @@ def adopt_version(
 ) -> AdoptResult:
     """Write the ``pkg.toml`` of a program that is already unpacked in ``<version_dir>\\App`` from the shortcuts its installer made.
 
-    Every ``.lnk`` below the shortcuts folder that starts a program inside ``App`` becomes a ``[[shortcut]]`` of a shipped,
-    format 2 package: its target, arguments, working directory (the program's folder when the link had none or one outside
+    Every ``.lnk`` below the shortcuts folder that starts a program inside ``App`` becomes a ``[[shortcut]]`` of a
+    format 2 package without an upstream (no ``[source]``): its target, arguments, working directory (the program's folder when the link had none or one outside
     ``App``), icon (dropped when outside ``App``) and description are kept, and every path inside ``App`` is written as ``$App``.
     Uninstallers, links to files that are not programs, links outside ``App`` and links to missing files are skipped and
     reported. The package name is the name of the folder above *version_dir* and the version is the name of *version_dir*.
@@ -340,7 +341,7 @@ def adopt_version(
             raise AuthoringError(f"two shortcuts are both called '{name}': rename or remove one in {folder}")
 
     # Games are tens of gigabytes: the App fingerprint (a hash of every file) is left out of the receipt.
-    data: dict[str, object] = {"format": 2, "description": package, "record_manifest": False, "source": {"shipped": True}}
+    data: dict[str, object] = {"format": 2, "description": package, "record_manifest": False}
     if rows:
         data["shortcut"] = rows
     # The file names every other key of the format too, commented out, so it documents what can be added.
@@ -521,7 +522,7 @@ def _shortcut_row(stem: str, prefix: str, target: str, spec: ShortcutSpec, app: 
 def export_distribution(version_dir: Path, output: Path) -> ExportResult:
     """Write a distribution ZIP of one version directory and return its path, SHA-256 and entry count.
 
-    The ZIP holds ``<name>\\<version>\\...`` (the whole version directory, bundled gupkg and shipped ``App`` included) and the
+    The ZIP holds ``<name>\\<version>\\...`` (the whole version directory, bundled gupkg and ``App`` included) and the
     package's ``_check_updates`` folder when it has one, so it unpacks into a root as it stands (design 21.2). The version
     directory must pass ``gupkg pkg check`` and contain no link. A launcher the folder lacks (``install.cmd`` and ``manage.cmd``,
     and ``check-updates.cmd`` in the tracker) is added to the ZIP from the templates, so every distribution carries them.

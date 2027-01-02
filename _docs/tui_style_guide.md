@@ -38,7 +38,7 @@ between a line that says which keys work and a line that says what is going on.
  Name   Version  Status                    Recipe from                           <- the content: frameless
  alpha  1.0.0    update available → 2.0.0  main/alpha
  …
- user · C:\…\opt · 2 packages · 1 update available · 0 need repair · registry main @ 4f2a9c1    <- status line (1 line, always)
+ user · C:\…\opt · 2 packages · 1 update available · 0 need repair · source main @ 4f2a9c1      <- status line (1 line, always)
 ```
 
 - **The key-hint line is the top line.** It lists the keys that work *on this
@@ -49,10 +49,11 @@ between a line that says which keys work and a line that says what is going on.
 - **The status line is the bottom line.** It starts with the scope of the run
   (`user · <root>` or `system · <root>`, the root shortened in the middle so that the last folders stay), because a run has one scope
   and the person must always see which root is managed. It then says what the program knows and is
-  doing: counts (outdated, broken), the registry revision and how long ago it
-  was synchronised, the state of a run (`Running`, `Finished`, `Failed (exit
+  doing: counts (outdated, broken), the revision of each remote source and how long ago it
+  was pulled, the state of a run (`Running`, `Finished`, `Failed (exit
   code N)`), and the path of the latest log. The most important parts come
   first, because a narrow terminal clips the tail with an ellipsis: at 80 columns the status line shows the scope first and clips the rest.
+  A source that was never pulled comes right after the scope, before the counts, because nothing can be installed until it is.
 - **Both lines are plain text on a quiet background.** They are not buttons,
   menus, banners or a title: no product name, no logo.
 - **Dialogs carry the frame too.** A prompt is a full-screen dialog with its own
@@ -126,8 +127,8 @@ when the conflict exists.
 ### Reveal detail progressively
 
 Decision-relevant state stays visible; explanatory detail is available on demand;
-high-volume output gets its own view. The package view shows versions, registry
-versions, tracker, link, data folder, last receipt and log. A package's log has
+high-volume output gets its own view. The package view shows versions, those
+in each source, tracker, link, data folder, last receipt and log. A package's log has
 its own scrollable view (`l`).
 
 ### Text from outside is literal
@@ -198,7 +199,8 @@ shows the keys of the program.
 | Package view of `gupkg-tui` | Exit the application | Exit the application |
 | Run view, finished | Back | Exit the application |
 | Run view, running | Ask "Cancel after the current package?" | The same question |
-| Dialog, log view, help | Back, answering no | (closes it) |
+| Log view, version list, help | Back | Back |
+| Question | Back, answering no | (nothing) |
 
 ## Responsive behavior
 

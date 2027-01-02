@@ -17,6 +17,7 @@ The recipe describes the vendor's newest version, so a program that it names mus
 from __future__ import annotations
 
 import shutil
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -185,4 +186,7 @@ def refresh_definition(view: PackageView, scope: Scope, *, discard_edits: bool =
     write_bytes_atomic(state.path / MANIFEST_NAME, manifest_to_toml(corrected, explicit_modes=True).encode("utf-8"))
     update_receipt(view.path, state.name, {"definition": definition_record(known["by"], known["source"], state.path)})
     emit(Step(f"corrected {state.path / MANIFEST_NAME}; the old one is in {kept}", "add"))
+    before = tomllib.loads((kept / MANIFEST_NAME).read_text(encoding="utf-8-sig")).get("source", {})
+    if corrected.source.file is not None and "file" not in before and "download_url" in before:
+        emit(Step(f'{before["download_url"]} is now written file = "{corrected.source.file}", which gupkg 1.1.29 and older cannot read', "info"))
     return True

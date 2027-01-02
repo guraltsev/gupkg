@@ -144,11 +144,11 @@ def discover_checksum(
         raise
     except HttpError as error:
         kind = "not found" if error.status in (404, 410) else "fetch failed"
-        raise ChecksumAbsent(f"Could not discover the checksum: {error}", kind) from error
+        raise ChecksumAbsent(f"Could not discover the download checksum: {error}", kind) from error
     except (OSError, TrackError) as error:
-        raise ChecksumAbsent(f"Could not discover the checksum: {error}", "fetch failed") from error
+        raise ChecksumAbsent(f"Could not discover the download checksum: {error}", "fetch failed") from error
     except (JsonPathError, PatternError) as error:
-        raise ChecksumDiscoveryError(f"Could not discover the checksum: {error}") from error
+        raise ChecksumDiscoveryError(f"Could not discover the download checksum: {error}") from error
     # No source produced a digest: report an absence that ``optional`` may waive.
     if digest is None:
         raise ChecksumAbsent(f"{where} does not contain a SHA-256 for this download", "not listed")

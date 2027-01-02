@@ -1,7 +1,7 @@
 """Cover installs that download nothing: distribution folders, registry copy-in and the origin label (design 9.2, 21.4).
 
 Behaviour covered: a distribution folder with no registry fingerprint is installed and labelled *origin not verified*; with a
-matching fingerprint it is labelled *verified against registry main*; with a mismatching one the install is refused and the
+matching fingerprint it is labelled *verified against source main*; with a mismatching one the install is refused and the
 machine is unchanged; after an install, changing a file of the version directory makes ``verify`` report the mismatch, except that launchers and a
 ``pkg.toml`` of an older gupkg are only noted, and ``verify --fix`` takes the registry's and applies them (not one that was edited here, or that
 describes other program files); a ``pkg.toml`` that this gupkg cannot read is a problem; the copy
@@ -168,7 +168,7 @@ def test_a_version_directory_that_differs_beyond_its_launchers_is_still_a_finger
 
 
 def test_a_distribution_with_a_matching_fingerprint_is_verified_against_the_registry(world: World) -> None:
-    """A fingerprint published for that package and version that matches labels the install `verified against registry main`."""
+    """A fingerprint published for that package and version that matches labels the install `verified against source main`."""
     folder = distribution(world)
     world.registry({"tool": {"versions": {"1.0.0": folder}}}, fingerprints=[("tool", "1.0.0")])
 
@@ -271,7 +271,7 @@ def test_launchers_carried_forward_into_a_local_version_do_not_make_it_look_edit
     result = world.one("install", "tool")
 
     assert result.ok and result.details["label"] == "registry-fingerprint"
-    assert not [warning for warning in result.warnings if "differs from registry" in warning]
+    assert not [warning for warning in result.warnings if "differs from the fingerprint of source main" in warning]
 
 
 def test_a_real_edit_of_a_local_version_is_still_reported(world: World) -> None:
@@ -286,7 +286,7 @@ def test_a_real_edit_of_a_local_version_is_still_reported(world: World) -> None:
     result = world.one("install", "tool")
 
     assert result.ok and result.details["label"] == "origin-not-verified"
-    assert any("differs from registry" in warning for warning in result.warnings)
+    assert any("differs from the fingerprint of source main" in warning for warning in result.warnings)
 
 
 def test_a_version_without_a_shipped_app_has_no_such_label(world: World) -> None:

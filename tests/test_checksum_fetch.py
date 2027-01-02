@@ -125,13 +125,13 @@ def test_the_policy_matrix_over_fetch_artifact(
     expected = {"present": GOOD, "missing": None, "wrong": WRONG}[hash_state]
     client = make_client(system, tmp_path)
 
-    # A missing hash is refused before any request, and only a skippable refusal names the flag.
+    # A missing hash is refused before any request, and only a skippable refusal, or one of a call that has the flag, names it.
     if outcome in ("missing-skippable", "missing-unskippable"):
         with pytest.raises(ChecksumMissing) as raised:
             fetch_artifact(client, url, expected_sha256=expected, skip=skip)
         assert raised.value.skippable is (outcome == "missing-skippable")
         assert raised.value.exit_code == 3 and raised.value.code == "checksum-missing"
-        assert ("--skip-checksum" in str(raised.value)) is True
+        assert ("--skip-checksum" in str(raised.value)) is (outcome == "missing-skippable" or skip is not None)
         assert system.request_log == [], "the download must never be started"
         assert cached_files(tmp_path) == []
     # A wrong hash is refused and leaves nothing in the cache.
@@ -210,7 +210,7 @@ def test_a_skipped_download_warns_and_a_verified_one_does_not(system: FakeSystem
         skipped = [event for event in reporter.events if isinstance(event, Warning)]
         fetch_artifact(make_client(system, tmp_path), HTTPS, expected_sha256=GOOD)
 
-    assert len(skipped) == 1 and "not verified" in skipped[0].text and SKIPPED_CLI in skipped[0].text
+    assert len(skipped) == 1 and "not verified" in skipped[0].text and "because --skip-checksum was given" in skipped[0].text
     assert len([event for event in reporter.events if isinstance(event, Warning)]) == 1
 
 

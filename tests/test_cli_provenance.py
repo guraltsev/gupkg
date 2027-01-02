@@ -156,7 +156,7 @@ def test_an_app_is_compared_with_a_list_that_somebody_gave_out(cli_world: CliWor
 
     said = run(cli_world, "verify", "tool", "--against", str(listed), code=3)
     assert "1 files correct, 1 differ, 0 missing, 1 not in the log" in said and "app.exe" in said
-    assert "differs from its file log" in run(cli_world, "pkg", "log", "tool", code=2)
+    assert "differs from its file list" in run(cli_world, "pkg", "log", "tool", code=2)
     listed.write_text("", encoding="utf-8")
     assert "names no file" in run(cli_world, "verify", "tool", "--against", str(listed), code=2)
 
@@ -183,14 +183,16 @@ def test_a_published_list_vouches_for_a_download_without_a_hash(cli_world: CliWo
 @pytest.mark.unit
 @pytest.mark.parametrize(("content", "code"), [pytest.param("x", 0, id="same-files"), pytest.param("evil", 3, id="other-files")])
 def test_a_download_that_was_packed_again_needs_the_same_files(cli_world: CliWorld, content: str, code: int) -> None:
-    """The recorded SHA-256 no longer fits: the same files install with a note, any other file is refused as before."""
+    """The recorded SHA-256 no longer fits: the same files install with a note, any other file is refused as before; neither archive is kept."""
     # Arrange: the sidecar has the hash of the first archive; the vendor then serves another one.
     publish_list(publish_recipe(cli_world, "app.exe"), "1.0", {"app.exe": "x", "lib.dll": "y"})
     first = cli_world.announce("tool", "1.0", members={"app.exe": "x", "lib.dll": "y"})
     second = cli_world.announce("tool", "1.0", sidecar=False, members={"lib.dll": "y", "app.exe": content})
     assert first != second
+    run(cli_world, "settings", "set", "install.keep_sources", "root")
 
     said = run(cli_world, "install", "tool", code=code)
 
-    assert (cli_world.user / "tool" / "current").exists() is (code == 0)
+    assert (cli_world.user / "tool" / "current").exists() is (code == 0) and not (cli_world.user / "tool" / "1.0" / "src").exists()
+    assert ("tool-1.0.zip was not kept: the vendor packed it again" in " ".join(said.split())) is (code == 0)
     assert ("packed the download again" if code == 0 else "the vendor changed the file") in said

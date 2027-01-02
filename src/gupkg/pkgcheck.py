@@ -33,6 +33,7 @@ from .model.manifest import (
     Manifest,
     ManifestError,
     ManifestKind,
+    PrepareModule,
     manifest_to_data,
     parse_manifest,
 )
@@ -142,12 +143,19 @@ def check_directory(path: Path, *, package: str | None = None, strict: bool = Fa
 
     # The file that App is built from may be in a source instead, so its absence is no error.
     source = manifest.source
-    if source.payload is not None and source.payload[0] is None and not _has_content(path / "App"):
-        beside = source.installer.files if source.installer is not None else {}
-        file = path / SRC_NAME / source.payload[1]
-        absent = [str(item.relative_to(path)) for item in (file, *(file.parent / name for name in beside)) if not item.is_file()]
+    if not _has_content(path / "App"):
+        needed = [path / SRC_NAME / item.file for item in source.extra if item.download_url is None]
+        if source.file is not None and source.download_url is None:
+            file = path / SRC_NAME / source.file
+            needed = [file, *(file.parent / name for name in (source.installer.files if source.installer is not None else {})), *needed]
+        absent = [str(item.relative_to(path)) for item in needed if not item.is_file()]
         if absent:
-            warnings.append(f"{', '.join(absent)} is not here; the same version folder in the folder sources is asked for it")
+            warnings.append(f"{', '.join(absent)} is not here; the same version folder in the local sources is asked for it")
+
+    # gupkg does nothing with an extra file by itself, so without a step it would be fetched for nothing.
+    if source.extra and source.script is None and not any(isinstance(step, PrepareModule) for step in manifest.prepare):
+        errors.append(f"[[source.extra]] names {', '.join(item.file for item in source.extra)}, but no step could use it: "
+                      "it needs a script, or a [[prepare]] row with a module")
 
     # A tracker's [source] may refer only to values its provider produces.
     if kind is ManifestKind.TRACKER:

@@ -5,7 +5,7 @@ Behavior covered: a sound registry has no problem; each of these is found and na
 none), a missing or wrong fingerprint, a fingerprint of nothing, a changed or missing launcher, a
 launcher in a tracker, a tracker that fails the package checker (an error or only a warning),
 ``ignore_checksum``, CR line endings in a text file, a backup file, a link, a hook file with no
-``Why no service`` note, more than 13 hook files, a script-populated version, and a malformed
+``Why no service`` note, more than 13 hook files, a file on a drive, a ``src`` folder, a script-populated version, and a malformed
 ``_registry.toml``. The fingerprint check is also shown to follow a changed file.
 Real: a registry of two packages written under a temporary folder for these tests, damaged one way
 at a time, and the real checker and fingerprint code. Mocked: nothing. Out of scope: the registry
@@ -184,6 +184,13 @@ def file_on_a_drive(root: Path) -> None:
     refingerprint(root, "gizmo/10.02")
 
 
+def src_folder(root: Path) -> None:
+    """Put a file into a ``src`` folder of ``gizmo/10.02``."""
+    (root / "gizmo" / "10.02" / "src").mkdir()
+    (root / "gizmo" / "10.02" / "src" / "gizmo.zip").write_bytes(b"large")
+    refingerprint(root, "gizmo/10.02")
+
+
 def unpinned_with_hash(root: Path) -> None:
     """List a version that has a hash as unpinned."""
     settings = read_registry_file(root)
@@ -290,6 +297,7 @@ RULES: list[tuple[str, Callable[[Path], None], str]] = [
     ("crlf-text", crlf_toml, "has CR line endings"),
     ("backup-file", backup_file, "backup files do not belong"),
     ("file-on-a-drive", file_on_a_drive, "names a file on a drive"),
+    ("src-folder", src_folder, "has a src folder, which gupkg uses only from a local source"),
     ("script-populated-version", script_version, "populated by the built-in download, not a script"),
     ("unpinned-but-hashed", unpinned_with_hash, "still listed as unpinned"),
     ("unpinned-nothing", unpinned_nothing, "'gizmo/3.0' is listed as unpinned but is not a version directory"),

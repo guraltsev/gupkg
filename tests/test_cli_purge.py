@@ -2,7 +2,8 @@
 
 Behaviour covered: a copy that ``pkg pack -o`` made is certified, in the source, for every machine and after the package is gone; ``--check``
 compares the checksum, certifies a copy without a certificate, and takes the certificate of a damaged one away; other files under the same version are no copy; a source that is not connected is named with
-what it held; changed files of ``App`` and the files in ``data`` are named as being in no copy; ``--plan`` tells the same.
+what it held; changed files of ``App``, edited markers and the files in ``data`` are named as being in no copy; the copy of a raw file is read only when
+somebody is asked; ``--plan`` tells the same.
 
 Real: the command line, the settings, the engine, real folders and the bundled 7-Zip. Mocked: ``FakeSystem``.
 Out of scope: deleting the package (``test_engine_lifecycle.py``) and making the archives (``test_cli_source.py``).
@@ -12,11 +13,14 @@ from __future__ import annotations
 
 import hashlib
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from gupkg.engine import purging
 from tests.support.cli import CliWorld
+from tests.support.engine import zip_bytes
 
 pytestmark = pytest.mark.process
 
@@ -61,6 +65,7 @@ def test_the_certificate_is_in_the_source_and_outlives_the_package(cli_world: Cl
     assert certificate["archive"]["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
     assert not list(cli_world.user.rglob("App.certificate"))
     for text in (fresh, again):
+        assert "to compare the checksum of the archive too" in text
         assert "1.0 has a certified copy in games" in text and "lost for good" not in text
 
 
@@ -163,6 +168,88 @@ def test_the_files_in_src_are_named_before_they_are_deleted(cli_world: CliWorld)
     assert f"{src} (1 file," in text and "gupkg knows of no copy of it" in text
 
 
+@pytest.mark.parametrize(
+    ("there", "words"),
+    [
+        pytest.param(lambda data: data, "the same file is in games, compared now", id="same-file"),
+        pytest.param(lambda data: data[::-1], "gupkg knows of no copy of it", id="other-file-of-the-size"),
+        pytest.param(lambda data: None, "gupkg knows of no copy of it", id="no-file"),
+    ],
+)
+def test_a_raw_file_in_a_source_is_compared_when_somebody_is_asked_and_else_only_named(
+    cli_world: CliWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, there: Callable[[bytes], bytes | None], words: str,
+) -> None:
+    """Reading 80 GB is worth it for an answer, and not for a plan, for ``--yes`` or when nobody can answer."""
+    # Arrange: an installed game whose download is in src, and perhaps in a source.
+    data = zip_bytes({"app.exe": "game"})
+    folder, games, copy = cli_world.user / "game" / "1.0", tmp_path / "Games", there(data)
+    (folder / "src").mkdir(parents=True)
+    (folder / "pkg.toml").write_text(f'format = 2\n[source]\nfile = "game.zip"\nsha256 = "{hashlib.sha256(data).hexdigest()}"\n', encoding="utf-8")
+    (folder / "src" / "game.zip").write_bytes(data)
+    said(cli_world, "install", "game")
+    said(cli_world, "source", "add", "games", str(games))
+    if copy is not None:
+        (games / "game" / "1.0" / "src").mkdir(parents=True)
+        (games / "game" / "1.0" / "src" / "game.zip").write_bytes(copy)
+    read: list[Path] = []
+    monkeypatch.setattr(purging, "hash_file", lambda path, real=purging.hash_file, **options: (read.append(path), real(path, **options))[1])
+
+    # Act and assert: nobody is asked, so nothing is read.
+    silent = [asked(cli_world), said(cli_world, "uninstall", "game", "--purge", "--plan")]
+    assert not read and all(("games has a file of this name and size, which was not read" in text) is (copy is not None) for text in silent)
+
+    # Act and assert: somebody is asked, and declines.
+    declined = cli_world.cli("uninstall", "game", "--purge", stdin="n\n", tty=True)
+    text = " ".join((declined.out + declined.err).split())
+    assert declined.code == 5 and words in text and len(read) == (copy is not None)
+    assert ("1.0: games has the files that it is made from" in text) is (copy is not None) and ("1.0: no copy in a connected source" in text) is (copy is None)
+    assert ("each file has a copy in a source, compared now" in text) is (copy == data)
+    assert folder.is_dir()
+
+
+def test_a_marker_of_a_portable_program_that_was_edited_is_in_no_copy(cli_world: CliWorld, tmp_path: Path) -> None:
+    """An archive has no markers, so an install from the copy writes the text of the recipe again."""
+    marker = '[portable]\nmarkers = [{ path = "portable.ini", content = "a=1" }]\n'
+    cli_world.publish_shipped("game", "1.0", files={"app.exe": "game", "portable.ini": "a=1"}, tables=marker)
+    said(cli_world, "install", "game")
+    said(cli_world, "source", "add", "games", str(tmp_path / "Games"))
+    said(cli_world, "pkg", "pack", "game", "-o", "games")
+    before, ini = asked(cli_world), cli_world.user / "game" / "1.0" / "App" / "portable.ini"
+    ini.write_text("a=2", encoding="utf-8")
+
+    after = asked(cli_world)
+
+    assert "portable.ini" not in before and f"{ini} was changed, and that is in no copy" in after
+
+
+@pytest.mark.parametrize("vendor", [True, False], ids=["vendor", "no-vendor"])
+@pytest.mark.parametrize("output", ["games", None], ids=["in-a-source", "in-the-root"])
+def test_changes_that_are_in_an_own_version_in_a_source_are_in_a_copy(
+    cli_world: CliWorld, tmp_path: Path, output: str | None, vendor: bool,
+) -> None:
+    """An own version in the root does not count: the purge deletes it too."""
+    tables = '[portable]\nmarkers = [{ path = "portable.ini", content = "a=1" }]\n'
+    if vendor:
+        cli_world.publish("game", "1.0", tables=tables)
+    else:
+        cli_world.publish_shipped("game", "1.0", files={"app.exe": "game", "portable.ini": "a=1"}, tables=tables)
+    said(cli_world, "install", "game")
+    said(cli_world, "source", "add", "games", str(tmp_path / "Games"))
+    app = cli_world.user / "game" / "1.0" / "App"
+    (app / "app.exe").write_text("modded", encoding="utf-8")
+    (app / "portable.ini").write_text("a=2", encoding="utf-8")
+    said(cli_world, "pkg", "pack", "game@1.0", "--as", "1.0.local.1", *(("-o", output) if output else ()))
+
+    text = asked(cli_world)
+
+    saved = "1.0 as it is now is in games as version 1.0.local.1" in text
+    assert saved is (output is not None) and ("compared by size and time" in text) is saved and ("in no copy" in text) is (output is None)
+    assert ("The App of 1.0 cannot be rebuilt" in text) is (output is None and not vendor)
+    facts = cli_world.cli("uninstall", "game", "--purge", "--plan", "--json").document()["plans"][0]["plan"]["purge"]["versions"][0]
+    assert facts["changed"] == "changed: app.exe"
+    assert facts["changed_in"] == (str(tmp_path / "Games" / "game" / "1.0.local.1") if output else None)
+
+
 def test_an_archive_behind_a_link_is_no_copy(cli_world: CliWorld, archive: Path) -> None:
     """The link may lead to the very files that the purge deletes."""
     src, moved = archive.parent, archive.parents[4] / "Elsewhere"
@@ -172,3 +259,18 @@ def test_an_archive_behind_a_link_is_no_copy(cli_world: CliWorld, archive: Path)
     text = asked(cli_world)
 
     assert "lost for good" in text and "has a copy" not in text and "certified copy" not in text
+
+
+def test_a_source_that_leads_into_the_root_has_no_copy(cli_world: CliWorld, tmp_path: Path) -> None:
+    """The package would be its own copy, and the purge deletes both."""
+    cli_world.publish_shipped("game", "1.0", files={"app.exe": "game"})
+    said(cli_world, "install", "game")
+    said(cli_world, "pkg", "pack", "game@1.0")
+    (cli_world.user / "game" / "1.0" / "src" / "setup.exe").write_text("installer", encoding="utf-8")
+    said(cli_world, "source", "add", "games", str(tmp_path / "Games"))
+    (tmp_path / "Games").rmdir()
+    cli_world.fake.create_junction(tmp_path / "Games", cli_world.user)
+
+    text = asked(cli_world)
+
+    assert "games does not count as a copy" in text and "lost for good" in text and "has a copy in games" not in text

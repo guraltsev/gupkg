@@ -15,7 +15,7 @@ description = "Teardown"
 modes = ["user"]
 
 [source]
-download_url = "$Src/setup.exe"
+file = "setup.exe"                                          # in the folder src beside pkg.toml
 sha256 = "<sha256 of setup.exe>"
 require = ["teardown.exe"]                                  # proves that everything was unpacked
 
@@ -51,7 +51,7 @@ description = "Teardown"
 modes = ["user"]
 
 [source]
-download_url = "$Src/setup.exe"                             # or source:NAME/..., https://...
+file = "setup.exe"                                          # or download_url = "source:NAME/..." or "https://..."
 sha256 = "<sha256 of setup.exe>"
 require = ["teardown.exe"]                                  # proves that the installation is complete
 
@@ -70,15 +70,18 @@ target = "$App\\teardown.exe"
 | --- | --- |
 | `extract` | `true`: unpack the installer (above). Not together with `run` or `cleanup`. |
 | `run` | The arguments. `$Stage` is the folder to install into; no argument may name another place. |
-| `files` | The data files beside a local installer, each with its SHA-256. gupkg warns about `.bin` files that are named after the installer and not listed. |
+| `files` | The data files beside a local installer (`file`, `source:` or `file:///`), each with its SHA-256. gupkg warns about `.bin` files that are named after the installer and not listed. |
 | `timeout_minutes` | The longest time the installer may take: 1 to 1200, default 30. |
 | `cleanup` | A script in `pkg.local` that undoes what the installer changed elsewhere (below). |
 
 `sha256` and the hashes in `files` are required: `Get-FileHash E:\Games\Teardown\1.0\src\*` prints them.
 
-**Where the installer is.** `$Src/setup.exe` is in the folder `src` beside `pkg.toml`. An installer that should stay in a collection of yours is named through its source:
+**Where the installer is.** `file = "setup.exe"` is in the folder `src` beside `pkg.toml`, or in `src` of the same version in a local source; its data files lie beside it. With data
+files, `file` does not go with a `download_url`, because an address offers one file only. An installer that should stay in a collection of yours is named through its source:
 `gupkg source add games E:\Games`, then `download_url = "source:games/Old World/setup.exe"`. In both cases it runs from where it is, beside its data files, and nothing of it is
-copied into the root. Only an administrator run copies all the files first, into its work folder, and deletes them afterwards; that takes their size on the disk of the root.
+copied into the root. With `run`, an administrator run starts it from its work folder when standard users can change the folder of the files, since they could put a DLL beside
+the installer. On the drive of the root the files get hard links there, which cost nothing; from another drive they are copied, and so they are in any administrator run when they are not on a local
+NTFS drive. The copies take their size on the disk of the root and are deleted afterwards.
 
 ## Steps
 
@@ -120,6 +123,12 @@ are seen only in an elevated run. This is a heuristic:
 
 A new shortcut that starts something in the staging folder is deleted, because it would lead nowhere; use `[[shortcut]]` instead. Everything else goes to the
 cleanup script, and what is left after it is named in a warning and in the log of the run. gupkg undoes nothing else, and `uninstall` does not either.
+
+## Several installers: DLCs and patches
+
+Name the installers of the DLCs as `[[source.extra]]`. gupkg checks them like the main one, and a `[[prepare]] module` adds them with `ctx.unpack("setup_dlc1.exe")`, which unpacks
+an Inno Setup or GOG installer without running it. Its `.bin` parts are extra files too; they lie beside it when the step runs. The
+[cookbook](cookbook.md#put-a-game-together-from-several-files-dlcs-patches) has the recipe.
 
 ## The cleanup script
 

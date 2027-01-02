@@ -198,7 +198,7 @@ def test_the_help_names_every_command(capsys: pytest.CaptureFixture[str]) -> Non
     assert cli.main(["--help"]) == 0
 
     text = capsys.readouterr().out
-    assert all(word in text for word in ("tui", "status", "sync", "update", "verify", "repair", "install", "uninstall"))
+    assert all(word in text for word in ("tui", "status", "pull", "update", "verify", "repair", "install", "uninstall"))
     assert "check-updates" not in text and " check " not in text
 
 
@@ -229,15 +229,16 @@ def test_status_json_is_the_list_of_the_root(fake: FakeGupkg, tmp_path: Path) ->
     assert [(row["name"], row["status"]) for row in document["packages"]] == [("a", "installed")] and fake.calls() == []
 
 
-def test_sync_is_one_registry_sync_call(fake: FakeGupkg, tmp_path: Path) -> None:
-    """``sync`` refreshes the registry's recipes with one ``gupkg registry sync`` call; it reads no package list."""
-    doc = result("registry sync", [])
-    fake.respond("registry", doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": []})
+@pytest.mark.parametrize("word", [pytest.param("pull", id="pull"), pytest.param("sync", id="older-name")])
+def test_pull_is_one_source_pull_call(fake: FakeGupkg, tmp_path: Path, word: str) -> None:
+    """``pull`` (a schedule may still say ``sync``) refreshes the caches with one ``gupkg source pull`` call; it reads no package list."""
+    doc = result("source pull", [])
+    fake.respond("source", doc=doc, events={"dir": logs_of(tmp_path), "result": doc, "packages": []})
 
-    code, _, _ = manager(tmp_path, fake, "sync")
+    code, _, _ = manager(tmp_path, fake, word)
 
     (call,) = fake.calls()
-    assert code == 0 and call["key"] == "registry" and "sync" in call["argv"] and call["targets"] == [] and fake.read_calls() == []
+    assert code == 0 and call["key"] == "source" and "pull" in call["argv"] and call["targets"] == [] and fake.read_calls() == []
 
 
 # -- verify, repair, install, uninstall -------------------------------------------------
@@ -308,6 +309,43 @@ def test_install_takes_named_packages_from_the_registry(fake: FakeGupkg, tmp_pat
 
     (call,) = fake.calls()
     assert code == 0 and "Install 1 package from the sources" in out and call["targets"] == ["copyq"] and fake.read_calls() == ["list", "list --available"]
+
+
+def test_update_all_names_the_packages_that_it_passes_over(fake: FakeGupkg, tmp_path: Path) -> None:
+    """A package that needs repair, and one that may be installed, are left out with the reason; one that is not installed is not mentioned."""
+    document = list_doc([(name, "user", status, None, "1.0", str(tmp_path / name)) for name, status in (("lost", "broken"), ("old", "local"), ("spare", "local"))])
+    document["packages"][1]["maybe_installed"] = "it is not known whether it is installed"
+    fake.respond("list", doc=document)
+
+    code, out, _ = manager(tmp_path, fake, "update", "--all", "--yes")
+    _, status, _ = manager(tmp_path, fake, "status")
+
+    assert code == 0 and "Left out, needs repair: lost\n" in out and "not known whether installed (`gupkg info NAME` says what to do): old\n" in out
+    assert "spare" not in out and fake.calls() == []
+    assert [line.split()[:4] for line in status.splitlines()[1:4]] == [["lost", "unknown", "-", "needs"], ["old", "unknown", "-", "maybe"], ["spare", "-", "-", "local"]]
+
+
+@pytest.mark.parametrize("words", [("--all",), ("lost",)], ids=["all", "named"])
+@pytest.mark.parametrize("others", [True, False], ids=["with-others", "nothing-else"])
+def test_a_repair_leaves_out_what_would_need_a_choice_of_version(fake: FakeGupkg, tmp_path: Path, words: tuple[str, ...], others: bool) -> None:
+    """A plain install may activate another version than the one in use, so the way back is named; nothing repaired is no success."""
+    names = ("tool", "single") if others else ()
+    document = list_doc([("lost", "user", "broken", None, "2.0", str(tmp_path / "roots" / "user" / "lost")), *(
+        (name, "user", "broken", "1.0" if name == "tool" else None, None, str(tmp_path / "roots" / "user" / name)) for name in names)])
+    document["packages"][0]["way_back"] = "run `gupkg install lost@VERSION` with the version that you use"
+    fake.respond("list", doc=document)
+    schedule(fake, tmp_path, "install", list(names), "repaired")
+
+    code, out, _ = manager(tmp_path, fake, "repair", *words, "--yes")
+    repaired = [call["targets"] for call in fake.calls()]
+    _, text, _ = manager(tmp_path, fake, "repair", *words, "--yes", "--json")
+
+    assert "Left out, not known which version was active: lost: run `gupkg install lost@VERSION`" in " ".join(out.split())
+    if others and words == ("--all",):
+        assert code == 0 and repaired == [["tool", "single"]] and "single unknown" in " ".join(out.split())
+    else:
+        assert code == 3 and repaired == [] and "Nothing was repaired" in out
+        assert json.loads(text)["ok"] is False and json.loads(text)["exit_code"] == 3 and "lost@VERSION" in json.loads(text)["errors"][0]["message"]
 
 
 # -- refusals ---------------------------------------------------------------------------

@@ -3,8 +3,8 @@
 ``populate_version`` is the built-in download script and the runner of custom populate scripts. It builds
 ``App`` in a scratch folder below ``<package>\\.gupkg\\work`` and moves the finished folder to
 ``<version>\\App`` with one rename, so a version directory is never half-populated and a failure leaves nothing
-outside the work folder. It applies the checksum policy before a byte is requested (``fetch_artifact``), hashes the
-cached file again right before unpacking (``reverify``), runs ``[[prepare]]`` steps, creates the portable markers, and records the SHA-256 of every file of the finished ``App`` (decision D41).
+outside the work folder. It applies the checksum policy before a byte is requested (``fetch_artifact``), keeps everybody from changing
+a file from then until ``App`` is made (``fetch_held``), runs ``[[prepare]]`` steps, creates the portable markers, and records the SHA-256 of every file of the finished ``App`` (decision D41).
 
 Usage and API
 -------------
@@ -16,10 +16,10 @@ exceptions of the services it calls (``ChecksumError``, ``UnpackError``, ``Prepa
 Implementation Approach
 -----------------------
 The scratch folder is created through ``require_work_folder``, so an elevated run uses it only when it is
-admin-only. A shipped ``App`` is never modified, and ``--refresh`` replaces an existing recoverable ``App`` by moving
-the old folder aside first and restoring it if the new one cannot be put in place. The archive of a packed version
-(``store:``, made by ``gupkg pkg pack``) is unpacked where it is, without a copy; only an elevated run copies it into the
-cache first, and deletes the copy afterwards. The only network addresses fetched
+admin-only. An ``App`` without an upstream is never modified, and ``--refresh`` replaces an existing recoverable ``App`` by moving
+the old folder aside first and restoring it if the new one cannot be put in place. A file on a drive (in a ``src``, or named by
+``store:``) is read once for its hash and then used where it is, while nobody else may write to it; ``gupkg.engine.holding``
+says when an elevated run copies it into the work folder first. The only network addresses fetched
 are those written in the version's ``pkg.toml`` (the built-in download script) or what a custom script fetches itself
 (decision D28). The events of the Fetch, Verify, Unpack and Prepare phases are emitted here, by the code that does
 the work.
@@ -30,7 +30,8 @@ from __future__ import annotations
 import os
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -38,7 +39,7 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from ..catalog.local import DATA_DIR_NAME, is_reparse_point
-from ..catalog.stores import payload_files, payload_places, stored_archives
+from ..catalog.stores import payload_files, stored_archives
 from ..model.checksum import (
     SKIPPED_SETTING,
     USER_APPROVED,
@@ -50,6 +51,8 @@ from ..model.checksum import (
     ChecksumRecord,
     ChecksumSkipped,
     KnownHash,
+    allowed_by,
+    check_before_download,
     git_gate,
     git_record,
     is_https_url,
@@ -57,31 +60,40 @@ from ..model.checksum import (
     settle_known_hashes,
     unverified_note,
 )
+from ..core import format_bytes
 from ..model.manifest import INSTALLER_LABEL, Manifest
 from ..model.scope import Scope
 from ..model.state import PackageView
 from ..model.version import ARCHIVE_NAME, CERTIFICATE_NAME, MANIFEST_NAME, SRC_NAME
 from ..system.port import Mode
 from ..report.events import Prompt, Step, Warning, emit, phase
-from ..services.artifact import ArchiveNotFound, FetchedArtifact, fetch_artifact, fetch_store_archive, reverify
+from ..payload import RawFile, archive_of, drop_empty_src, extra_files, has_archive, raw_files
+from ..services.artifact import ArchiveNotFound, FetchedArtifact, fetch_artifact, fetch_held, fetch_store_archive, take_file
 from ..services.hooks import HookContext, HookPaths, call_cleanup
-from ..services.http import HttpClient
+from ..services.http import Download, HttpClient, file_digest
 from ..services.populate import populate_app, populate_git, prepare_app, run_custom_populate
 from ..services.safepath import remove_tree
-from ..services.unpack import LOCAL_ARCHIVE_LIMITS, Limits
+from ..services.unpack import LOCAL_ARCHIVE_LIMITS, Limits, UnpackError
 from ..services.unpack.gitsource import CommitMismatch
+from ..services.workfolder import remove_work
 from ..redact import redact_url
 from .context import Engine, require_trusted_tools, require_work_folder
-from .discard import delete_leftover, keep_changed, replaced_folder, require_unused
+from .discard import delete_leftover, keep_changed, put_archive_aside, replaced_folder, require_unused
+from .extrafiles import gather_extra, unpacker_for, warn_if_no_room
 from .filelog import (
-    LOG_NAME, FileLogError, FileRecord, compare_published, is_disposable, read_published, scan_app, settled_log, write_log,
+    LOG_NAME, FileLogError, FileRecord, compare_published, is_disposable, may_have_accepted_files, read_log, read_published, same_files,
+    scan_app, settled_log, write_log,
 )
-from .installer import InstallerError, run_installer
+from .holding import InPlace, holding, may_start_files, second_name
+from .installer import InstallerError, WrongDataFile, run_installer, unlisted_data_files
 from .installerextract import extract_installer
-from .portable import create_markers, scratch_name
+from .places import AppNotMade, Place, Places, name_file
+from .portable import changed_markers, create_markers, marker_paths, scratch_name
 
 # Seconds that a cleanup script other than a Python one may run after a vendor installer.
 _CLEANUP_SECONDS = 600.0
+# The folder in the work folder with the files of ``[[source.extra]]``, which every way to make App needs.
+_EXTRA = "files"
 
 
 class AppBuildError(RuntimeError):
@@ -101,10 +113,48 @@ class Populated:
         The keys to merge into the version's receipt.
     checksum : ChecksumRecord | None
         The checksum record of a download or git checkout, or ``None`` for a script.
+    doubtful : bool
+        ``App`` was unpacked from an archive whose log may name files that the user changed (``may_have_accepted_files``). It must go on
+        looking like that, so no new time of building is noted.
+    place : Place | None
+        Where the files came from; ``None`` when the caller named no places.
+    extra : Mapping[str, Place]
+        Where each file of ``[[source.extra]]`` came from.
+    downloads : tuple of (RawFile, Download)
+        What was taken from an address, or from the download cache, with the file of the recipe that it is.
+    came_from : dict
+        Return both for the details of a result.
     """
 
     sections: Mapping[str, Any]
     checksum: ChecksumRecord | None = None
+    doubtful: bool = False
+    place: Place | None = None
+    extra: Mapping[str, Place] = field(default_factory=dict)
+    downloads: tuple[tuple[RawFile, Download], ...] = ()
+
+    @property
+    def came_from(self) -> dict[str, Any]:
+        """Return where the files came from, for the details of a result."""
+        return {
+            **({"files": self.place.to_data()} if self.place is not None else {}),
+            **({"extra": [{"file": file, **place.to_data()} for file, place in self.extra.items()]} if self.extra else {}),
+        }
+
+    def built(self, engine: Engine) -> dict[str, Any]:
+        """Return the receipt sections that say when ``App`` was built, and by which gupkg.
+
+        Parameters
+        ----------
+        engine : Engine
+            The clock and the version of gupkg.
+
+        Returns
+        -------
+        dict
+            ``built``, and the end of a note of an older gupkg about its archive; nothing for a doubtful ``App``.
+        """
+        return {} if self.doubtful else {"built": {"time": engine.now().isoformat(), "gupkg": engine.version}, "packed": None}
 
 
 def populate_version(
@@ -124,6 +174,8 @@ def populate_version(
     stale_hint: str | None = None,
     connect: Callable[[Path], None] | None = None,
     published: Mapping[str, str] | None = None,
+    places: Sequence[Place] | None = None,
+    found: Places | None = None,
 ) -> Populated:
     """Build ``<version_dir>\\App`` from the version's ``[source]`` and return the receipt sections.
 
@@ -147,9 +199,10 @@ def populate_version(
     skip : str, optional
         The ``--skip-checksum`` decision of the call.
     replace : bool
-        Replace an ``App`` that exists (``--refresh``). Files of it that differ from its log are kept in ``.gupkg\\replaced``.
+        Replace an ``App`` that exists (``--refresh``). Files of it that differ from its log are kept in ``.gupkg\\replaced``, and all of
+        it when the log may name files that the user changed.
     persist : sequence of str
-        The paths below ``App`` that hold data; they are no part of the program and not in the file log.
+        The paths below ``App`` that hold data; they are no part of the program and not in the file list.
     allow_installer : bool
         The ``hooks.allow_vendor_installers`` setting; a version that runs a vendor installer is refused when it is false.
     known : sequence of KnownHash
@@ -164,6 +217,10 @@ def populate_version(
         The hashes of the finished files that the recipe's own source gives out (``registry_published_log``). When every file
         matches and none is unlisted, they vouch for a download without a hash, and, unless the run is elevated, for one that the
         vendor packed again. They never do when something of the download runs before the comparison, or for ``http://``.
+    places : sequence of Place, optional
+        Saved files to try before the address or the script, which is used only when it is the last place. Without places it is used.
+    found : Places, optional
+        What *places* are a part of. It says where the files of ``[[source.extra]]`` are; without it they are downloaded.
 
     Returns
     -------
@@ -180,6 +237,8 @@ def populate_version(
         From the services; the staged ``App`` and scratch folder are removed.
     AppBuildError
         If ``App`` is a link, is missing after the build, or cannot be moved into place.
+    AppNotMade
+        If no saved file is good and *places* end without an address, or an extra file cannot be had. A warning said why for each.
     InstallerError
         If a vendor installer is refused (the setting, its arguments), fails, times out or leaves an unacceptable ``App``.
     """
@@ -191,18 +250,23 @@ def populate_version(
         raise AppBuildError(f"{package_path / DATA_DIR_NAME} is a link; refusing to build below it")
     kind = "git" if source.kind == "git" and source.populate == "download" else source.populate
     if kind == "none":
-        raise AppBuildError(f"{name} {version} ships its App and has nothing to populate it from")
+        raise AppBuildError(f"{name} {version} has no upstream to make its App from")
 
     # An App that a program uses cannot be replaced: say so before anything is downloaded. Its log is read before a new one is written.
     markers = manifest.portable.markers if manifest.portable is not None else ()
     no_program, old_log = (*persist, *(marker.path for marker in markers)), None
     if replace and target.is_dir():
         require_unused(target)
-        old_log = {} if is_disposable(version) else settled_log(package_path, version, no_program)[0]
+        if is_disposable(version):
+            old_log = {}
+        elif not may_have_accepted_files(package_path, name, version, manifest):
+            old_log = settled_log(package_path, version, no_program)[0]
 
-    # What the registry and the tracker vouch for is the vendor's file, not a file that the user has on a drive.
-    if source.store_archive is not None or source.payload is not None:
+    # What the registry and the tracker vouch for is the vendor's file, not a file that only the user has.
+    if source.store_archive is not None or source.payload is not None or source.download_url is None:
         known = ()
+    saved = [place for place in places or () if place.kind == "file"]
+    offered = places is None or places[-1].kind != "file"
 
     # A download is checked against every hash that names this version; they must agree before a byte is fetched. Who vouches
     # for the hash is named if the download then matches none of them.
@@ -218,7 +282,7 @@ def populate_version(
     )
     by_files = (
         published is not None and kind == "download" and source.store_archive is None and source.installer is None
-        and not manifest.referenced_hooks() and is_https_url(source.download_url)
+        and not manifest.referenced_hooks() and is_https_url(source.download_url or "")
     )
     given_skip = skip
     if unanchored and by_files:
@@ -235,12 +299,19 @@ def populate_version(
     work_root = require_work_folder(engine, package_path / DATA_DIR_NAME / "work")
     work = work_root / scratch_name("populate")
     work.mkdir()
-    staged = work / "App"
+    staged, held = work / "App", ExitStack()
     try:
         client = engine.http_client(context, source.headers)
         paths = HookPaths(package_path, version_dir, app=staged, work=work, cache=context.data_dir / "cache")
+
+        # Every file that a step needs is there and checked before anything is unpacked or runs, and nobody can change it until the end.
+        extra = gather_extra(engine, client, source, found, work / _EXTRA, held, name=name, version=version, started=may_start_files(manifest))
+        warn_if_no_room(engine, [path for path, _, _ in extra.values()], work, name, version)
+        paths = dataclass_replace(paths, files={file: path for file, (path, _, _) in extra.items()})
+        downloads = [(raw, extra[raw.file][2]) for raw in extra_files(source) if extra[raw.file][2] is not None]
         sections: dict[str, Any] = {"source": {"kind": kind}}
         checksum: ChecksumRecord | None = None
+        used = places[-1] if places else None
 
         # The three ways of filling App: the built-in download script, a git checkout, a custom script.
         if source.store_archive is not None or source.payload is not None:
@@ -248,10 +319,18 @@ def populate_version(
             sections["source"]["url"] = source.download_url
             if ran is not None:
                 sections["source"]["installer"] = ran
+        elif saved and (taken := _use_saved(engine, client, manifest, paths, name, version, skip, allow_installer, saved, offered)) is not None:
+            # A saved file is treated like the download that it is a copy of.
+            checksum, ran, used = taken
+            sections["source"]["file"] = str(used.path)
+            if source.download_url is not None:
+                sections["source"]["url"] = redact_url(source.download_url)
+            if ran is not None:
+                sections["source"]["installer"] = ran
         elif kind == "download":
             # Download, verify and unpack (or run the vendor installer); the receipt keeps the credential-free URL.
             try:
-                checksum, ran = _download_and_unpack(
+                checksum, ran, download = _download_and_unpack(
                     engine, client, manifest, paths, name, version, skip, allow_installer, vouched_by, stale_hint,
                 )
             except ChecksumChanged as error:
@@ -261,9 +340,10 @@ def populate_version(
                 changed = error
                 emit(Step("the download has another SHA-256 than the recorded one; its files are compared with the published log", "info"))
                 without = dataclass_replace(manifest, source=dataclass_replace(source, sha256=None, sha256_from=None))
-                checksum, ran = _download_and_unpack(
+                checksum, ran, download = _download_and_unpack(
                     engine, client, without, paths, name, version, VERIFIED_FILES, allow_installer, vouched_by, stale_hint,
                 )
+            downloads += [(raw, download) for raw in raw_files(source)]
             sections["source"]["url"] = redact_url(source.download_url)
             if ran is not None:
                 sections["source"]["installer"] = ran
@@ -273,11 +353,12 @@ def populate_version(
             sections["source"]["url"] = redact_url(source.download_url)
         else:
             # A custom populate script fills the staged App itself, so the receipt records the script name.
-            hook = HookContext(name, version, engine.system, engine.scope, client, paths)
+            hook = _hook_for(engine, client, paths, name, version)
             with phase("Unpack"):
                 emit(Step(f"Running the populate script {source.script}"))
                 staged.mkdir()
                 run_custom_populate(hook, source.script)
+                prepare_app(manifest, staged, hook)
             sections["source"]["script"] = source.script
 
         # The App must hold something, whatever filled it.
@@ -302,35 +383,160 @@ def populate_version(
                 emit(Warning(f"{name} {version} is {unverified_note(decision)}"))
 
         with phase("Prepare"):
-            # Markers go only into an App that gupkg built, never a shipped one.
+            # What `shipped = true` protects is made as it was before, without markers.
             if source.shipped:
                 if manifest.portable is not None and manifest.portable.markers:
-                    emit(Warning(f"The App of {name} {version} is shipped; portable markers are not applied."))
+                    emit(Warning(f"The App of {name} {version} is protected by shipped = true; portable markers are not applied."))
             else:
+                # What the vendor put there itself comes again with the next build, so it is noted (``packed.edited_markers``).
+                if names := marker_paths(manifest, persist):
+                    sections["markers"] = {path: file_digest(staged / path)[0] if (staged / path).is_file() else "" for path in names}
                 for line in create_markers(staged, manifest):
                     emit(Step(line, "info"))
 
             # Log every file (decision D41) before data is connected, which is no part of the program.
-            files = scan_app(staged, no_program, task="recording checksums")
+            files = scan_app(staged, no_program, task="writing the file list")
             if connect is not None:
                 connect(staged)
             emit(Step("the finished App is moved into place", "ok"))
             move_into_place(staged, target, work_root, engine.replace, package_path=package_path, version=version, log=old_log,
-                            skip=no_program, replace=replace, new_log=files)
+                            skip=no_program, replace=replace, new_log=files, markers=changed_markers(target, staged, manifest, persist))
         sections["inputs"] = _inputs(version_dir) if kind == "script" else []
-        return Populated(sections, checksum)
+        return Populated(sections, checksum, place=used, extra={file: place for file, (_, place, _) in extra.items()}, downloads=tuple(downloads))
     finally:
-        remove_tree(work)
+        # A file that is held cannot be deleted, and the work folder has links to some.
+        held.close()
+        remove_work(work)
+
+
+def _use_saved(
+    engine: Engine, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str, skip: str | None, allow_installer: bool,
+    saved: Sequence[Place], more: bool,
+) -> tuple[ChecksumRecord, list[str] | None, Place] | None:
+    """Fill the staged ``App`` from the first good file of *saved*; return its record, what an installer ran with, and its place.
+
+    When none is good, return ``None`` if there is *more* to try, and raise ``AppNotMade`` if not. Each bad one gets a warning.
+    """
+    known, reasons, first = manifest.source.sha256, [], None
+    for place in saved:
+        reason, error = place.refused, None
+        if not reason and known is not None and place.sha256 != known:
+            reason = f"{place.path} is not used: its SHA-256 would be {place.sha256}, but {name} {version} is known to have {known}"
+        if not reason:
+            try:
+                return *_use_file(engine, client, manifest, paths, name, version, skip, allow_installer, place), place
+            except (ArchiveNotFound, ChecksumMismatch, WrongDataFile) as problem:
+                reason, error = str(problem), problem
+            except UnpackError as problem:
+                # What goes wrong with a file that is there and has the checksum of the recipe goes wrong with every copy of it. A note
+                # proves only that the file is as it was saved. An installer that ran may have changed the machine, and never runs twice.
+                name_file(problem, place.path)
+                if manifest.source.runs_installer or (known is not None and place.path.is_file()):
+                    raise
+                reason, error = str(problem), problem
+
+            # No installer ran, so the work folder holds only copies and what was unpacked from a drive that is gone now.
+            for left in list(paths.work.iterdir()):
+                if left.name != _EXTRA:
+                    remove_tree(left)
+        emit(Warning(reason))
+        reasons.append(reason)
+        first = first or error
+    if more:
+        return None
+    raise AppNotMade(f"nothing that {name} {version} is made from can be used", reasons, first)
+
+
+def _use_file(
+    engine: Engine, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str, skip: str | None, allow_installer: bool,
+    place: Place,
+) -> tuple[ChecksumRecord, list[str] | None]:
+    """Compare one saved file with its checksum and fill the staged ``App`` from it.
+
+    It is used where it is, and nobody may write to it from before it is hashed until ``App`` is made; ``holding`` says when a hard link or a
+    copy is used instead. Only a file that cannot be read or copied is an ``ArchiveNotFound``: what fails after that is not for the next place to
+    repeat.
+    """
+    source = manifest.source
+    verification = check_before_download(source.download_url or "", source.sha256, skip)
+    with ExitStack() as held:
+        try:
+            with phase("Fetch"):
+                there = _hold(engine, manifest, place.path, held, paths.work)
+                path, copy_to = _place_for(manifest, paths, place.name, there, held)
+                fetched = take_file(
+                    place.path, name=place.name, sha256=place.sha256, url=source.download_url, verification=verification,
+                    sha256_from=source.sha256_from, copy_to=copy_to, read_from=path,
+                )
+        except OSError as error:
+            raise ArchiveNotFound(f"{place.path} cannot be used: {error}") from error
+        _report_checksum(fetched, name, version)
+        with phase("Unpack"):
+            limits = LOCAL_ARCHIVE_LIMITS if fetched.record.verified else engine.limits
+            hook = _hook_for(engine, client, paths, name, version, fetched)
+            return fetched.record, _unpack_or_run(engine, manifest, hook, fetched, allow_installer, limits, there)
+
+
+def _hold(engine: Engine, manifest: Manifest, file: Path, held: ExitStack, work: Path) -> InPlace:
+    """Keep a file on a drive, with the data files of its installer, from being changed until *held* is closed."""
+    files = manifest.source.installer.files if manifest.source.installer is not None else {}
+    if absent := next((file.parent / item for item in files if not (file.parent / item).is_file()), None):
+        raise WrongDataFile(f"the data file {absent} is missing; connect the drive, or correct [source.installer] files")
+
+    # An unpacker may read data files that the recipe does not list, so that nobody checked them. They are not beside a link or a copy.
+    started = may_start_files(manifest) or (manifest.source.installer is not None and bool(unlisted_data_files(file, files)))
+    return held.enter_context(holding(engine, file, *(file.parent / item for item in files), started=started, work=work))
+
+
+def _place_for(manifest: Manifest, paths: HookPaths, name: str, there: InPlace, held: ExitStack) -> tuple[Path, Path | None]:
+    """Return the path to read a held file from, and where it has to be copied to while it is read, or ``None`` when it is used where it is.
+
+    An installer gets its links together with those of its data files (``placed_installer``).
+    """
+    why = there.why_copy or (there.why_link if manifest.source.installer is None else "")
+    if not why:
+        return there.paths[0], None
+    aside = paths.work / "from-drive" / name
+    aside.parent.mkdir(exist_ok=True)
+    if not there.why_copy:
+        # The link of a file that was not the right one is in the way of the next.
+        remove_tree(aside)
+        with suppress(OSError):
+            second_name(there.paths[0], aside, held)
+            return aside, None
+    emit(Step(f"copying {name} ({format_bytes(there.paths[0].stat().st_size)}): {why}", "info"))
+    return there.paths[0], aside
+
+
+def _report_checksum(fetched: FetchedArtifact, name: str, version: str) -> None:
+    """Show the download checksum of a file and, when the recipe has none, that the file is not verified."""
+    with phase("Verify"):
+        emit(Step(
+            f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})",
+            "ok" if fetched.record.verified else "info",
+        ))
+
+        # A download that was allowed to go unverified is shown here, where the run reports verification (design 9.1).
+        note = unverified_note(fetched.record.decision)
+        if note is not None:
+            emit(Warning(f"{name} {version} is {note}"))
+
+
+def _hook_for(engine: Engine, client: HttpClient, paths: HookPaths, name: str, version: str, fetched: FetchedArtifact | None = None) -> HookContext:
+    """Return the hook context that points at a verified file, if there is one, so that unpack and prepare steps can find it."""
+    paths = dataclass_replace(paths, artifact=fetched.download.path) if fetched is not None else paths
+    return HookContext(name, version, engine.system, engine.scope, client, paths, unpacker=unpacker_for(engine, paths, name, version))
 
 
 def _download_and_unpack(
     engine: Engine, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str, skip: str | None,
     allow_installer: bool, vouched_by: str, stale_hint: str | None,
-) -> tuple[ChecksumRecord, list[str] | None]:
-    """Fetch the one URL of ``[source]`` under the checksum policy, verify it again, and unpack it into the staged ``App``.
+) -> tuple[ChecksumRecord, list[str] | None, Download]:
+    """Fetch the one URL of ``[source]`` under the checksum policy and unpack it into the staged ``App``.
 
     A version with ``[source.installer]`` runs the verified installer into the staged ``App`` instead of unpacking it
-    (``gupkg.engine.installer``); the arguments it ran with are returned for the receipt.
+    (``gupkg.engine.installer``); the arguments it ran with are returned for the receipt,
+    and the download to keep it (``install.keep_sources``).
     """
     source = manifest.source
 
@@ -342,54 +548,40 @@ def _download_and_unpack(
         )
 
     # The rule runs before any byte is requested; a refusal starts no download.
-    with phase("Fetch"):
-        try:
-            fetched = fetch_artifact(
-                client, source.download_url, expected_sha256=source.sha256, skip=skip, sha256_from=source.sha256_from,
-            )
-        except ChecksumMismatch as error:
-            # A download that matches no known hash of its version is a file the vendor replaced, not a version it published.
-            if isinstance(error, ChecksumChanged) or error.expected is None:
-                raise
-            raise ChecksumChanged(
-                f"{name} {version}: the vendor changed the file of version {version} without changing its version: the "
-                f"download has SHA-256 {error.observed}, but the SHA-256 that {vouched_by} vouched for is "
-                f"{error.expected}. "
-                f"Nothing was installed.{f' {stale_hint}' if stale_hint else ''}",
-                error.url, expected=error.expected, observed=error.observed,
-            ) from error
-    with phase("Verify"):
-        emit(Step(
-            f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})",
-            "ok" if fetched.record.verified else "info",
-        ))
+    with ExitStack() as held:
+        with phase("Fetch"):
+            try:
+                # It was hashed when it was complete. From here on nobody can change it, and an administrator run has the cache for itself.
+                fetched = fetch_held(held, lambda: fetch_artifact(
+                    client, source.download_url, expected_sha256=source.sha256, skip=skip, sha256_from=source.sha256_from,
+                ))
+            except ChecksumMismatch as error:
+                # A download that matches no known hash of its version is a file the vendor replaced, not a version it published.
+                if isinstance(error, ChecksumChanged) or error.expected is None:
+                    raise
+                raise ChecksumChanged(
+                    f"{name} {version}: the vendor changed the file of version {version} without changing its version: the "
+                    f"download has SHA-256 {error.observed}, but the SHA-256 that {vouched_by} vouched for is "
+                    f"{error.expected}. "
+                    f"Nothing was installed.{f' {stale_hint}' if stale_hint else ''}",
+                    error.url, expected=error.expected, observed=error.observed,
+                ) from error
+        _report_checksum(fetched, name, version)
+        with phase("Unpack"):
+            hook = _hook_for(engine, client, paths, name, version, fetched)
 
-        # A download that was allowed to go unverified is shown here, where the run reports verification (design 9.1).
-        note = unverified_note(fetched.record.decision)
-        if note is not None:
-            emit(Warning(f"{name} {version} is {note}"))
-    with phase("Unpack"):
-        # The cached file is hashed again right before it is used (it could have been replaced since).
-        reverify(fetched)
-
-        # The hook context points at the verified download so unpack and prepare steps can find it.
-        hook = HookContext(
-            name, version, engine.system, engine.scope, client,
-            HookPaths(paths.package_root, paths.version_root, paths.app, fetched.download.path, paths.work, paths.cache),
-        )
-
-        # Data files are read beside the local installer that download_url names.
-        local = source.installer is not None and source.installer.files
-        beside = Path(url2pathname(urlsplit(source.download_url).path)) if local else None
-        return fetched.record, _unpack_or_run(engine, manifest, hook, fetched, allow_installer, engine.limits, beside)
+            # Data files are read beside the local installer that download_url names.
+            local = source.installer is not None and source.installer.files
+            there = _hold(engine, manifest, Path(url2pathname(urlsplit(source.download_url).path)), held, paths.work) if local else None
+            return fetched.record, _unpack_or_run(engine, manifest, hook, fetched, allow_installer, engine.limits, there), fetched.download
 
 
 def _unpack_or_run(
-    engine: Engine, manifest: Manifest, hook: HookContext, fetched: FetchedArtifact, allow_installer: bool, limits: Limits, beside: Path | None,
+    engine: Engine, manifest: Manifest, hook: HookContext, fetched: FetchedArtifact, allow_installer: bool, limits: Limits, beside: InPlace | None,
 ) -> list[str] | None:
     """Unpack a verified file into the staged ``App``, or run it when it is a vendor installer, and return the arguments that it ran with.
 
-    *beside* is the installer on the user's drive, when *fetched* is that file or a copy of it.
+    *beside* is the file on the user's drive with its data files, when *fetched* is that file or a copy of it.
     """
     source, paths, name, version = manifest.source, hook.paths, hook.package, hook.version
 
@@ -428,43 +620,39 @@ def _unpack_or_run(
 def _build_from_drive(
     engine: Engine, context: Scope, client: HttpClient, manifest: Manifest, paths: HookPaths, name: str, version: str, allow_installer: bool,
 ) -> tuple[ChecksumRecord, list[str] | None]:
-    """Find the file that a ``$Src/``, ``source:`` or ``store:`` address names, verify it, and unpack it or run it from where it is.
+    """Find the file that a ``source:`` or ``store:`` address names, verify it, and unpack it or run it from where it is.
 
-    An elevated run works on a copy in the work folder of the package, which is deleted afterwards. The version folder never gets one, so
-    a temporary copy cannot be mistaken for the ``src`` of the user.
+    When ``holding`` says that it has to be linked or copied first, that is in the work folder of the package and is deleted afterwards. The version
+    folder never gets one, so a temporary copy cannot be mistaken for the ``src`` of the user.
     """
-    source, copy = manifest.source, None
-    if context.mode is Mode.SYSTEM:
-        folder = paths.work / "from-drive"
-        folder.mkdir()
-        copy = folder / PurePosixPath(source.payload[1] if source.payload is not None else source.store_archive).name
-    with phase("Fetch"):
-        found = (
-            [(file, None) for file in payload_files(context, source, name, version, paths.version_root)] if source.payload is not None
-            else stored_archives(context, source.store_archive, version)
-        )
-        try:
-            fetched = fetch_store_archive(
-                source.download_url, found, expected_sha256=source.sha256, sha256_from=source.sha256_from, copy_to=copy,
+    source, held, there = manifest.source, ExitStack(), None
+    copy_name = PurePosixPath(source.payload[1] if source.payload is not None else source.store_archive).name
+
+    def _take(path: Path) -> tuple[Path, Path | None]:
+        """Hold the next file that may be the right one, instead of the one before it."""
+        nonlocal there
+        held.close()
+        there = _hold(engine, manifest, path, held, paths.work)
+        return _place_for(manifest, paths, copy_name, there, held)
+
+    with held:
+        with phase("Fetch"):
+            found = (
+                [(file, None) for file in payload_files(context, source)] if source.payload is not None
+                else stored_archives(context, source.store_archive, version)
             )
-        except ArchiveNotFound as error:
-            raise ArchiveNotFound(f"{name} {version} cannot be unpacked: {_why_not_found(context, manifest, paths, name, version, error)}") from error
-    with phase("Verify"):
-        emit(Step(f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})", "ok"))
-
-    # In a normal run the file was hashed a moment ago, and reading tens of gigabytes again would protect nothing: whoever can change
-    # it can change this package too. An elevated run hashes its admin-only copy again, like any download.
-    with phase("Unpack"):
-        if copy is not None:
-            reverify(fetched)
-        hook = HookContext(
-            name, version, engine.system, engine.scope, client,
-            HookPaths(paths.package_root, paths.version_root, paths.app, fetched.download.path, paths.work, paths.cache),
-        )
-        return fetched.record, _unpack_or_run(engine, manifest, hook, fetched, allow_installer, LOCAL_ARCHIVE_LIMITS, fetched.origin)
+            try:
+                fetched = fetch_store_archive(source.download_url, found, expected_sha256=source.sha256, sha256_from=source.sha256_from, hold=_take)
+            except ArchiveNotFound as error:
+                raise ArchiveNotFound(f"{name} {version} cannot be unpacked: {_why_not_found(context, manifest, error)}") from error
+        with phase("Verify"):
+            emit(Step(f"SHA-256 {fetched.record.observed_sha256} ({fetched.record.decision})", "ok"))
+        with phase("Unpack"):
+            hook = _hook_for(engine, client, paths, name, version, fetched)
+            return fetched.record, _unpack_or_run(engine, manifest, hook, fetched, allow_installer, LOCAL_ARCHIVE_LIMITS, there)
 
 
-def _why_not_found(context: Scope, manifest: Manifest, paths: HookPaths, name: str, version: str, error: ArchiveNotFound) -> str:
+def _why_not_found(context: Scope, manifest: Manifest, error: ArchiveNotFound) -> str:
     """Say where a file on a drive was looked for, and what the user can do."""
     source = manifest.source
     repair = "Connect the drive, or correct the list of sources (`gupkg source list`), and run the command again."
@@ -474,19 +662,15 @@ def _why_not_found(context: Scope, manifest: Manifest, paths: HookPaths, name: s
     if place is not None:
         folder = next((store for store, known in context.store_names if known.casefold() == place.casefold()), None)
         if folder is None:
-            return f"there is no folder source '{place}'. Add it with `gupkg source add {place} FOLDER`, and run the command again."
+            return f"there is no local source '{place}'. Add it with `gupkg source add {place} FOLDER`, and run the command again."
         if not folder.is_dir():
             return f"the source {place} ({folder}) is not connected. {repair}"
 
-    # An installer may be there without all its data files. The files that are there and could not be read are in the error.
-    if source.payload is not None:
-        beside = source.installer.files if source.installer is not None else {}
-        found = payload_places(context, source, name, version, paths.version_root)
-        lacks = [f"{file} is there, but beside it is no {item}" for file in found if file.is_file() for item in beside
-                 if not (file.parent / item).is_file()]
-        reason = "; ".join(lacks) or (str(error) if any(file.is_file() for file in found) else f"there is no {', no '.join(map(str, found))}")
-        away = f" Not connected: {', '.join(map(str, context.offline_stores))}." if context.offline_stores and place is None else ""
-        return f"{reason}.{away} Connect the drive or copy the file there, and run the command again."
+        # An installer may be there without all its data files. A file that is there and could not be read is in the error.
+        file, beside = folder / path, source.installer.files if source.installer is not None else {}
+        lacks = [f"{file} is there, but beside it is no {item}" for item in beside if not (file.parent / item).is_file()]
+        reason = f"there is no {file}" if not file.is_file() else "; ".join(lacks) or str(error)
+        return f"{reason}. Connect the drive or copy the file there, and run the command again."
 
     # Any source can have the archive, so all of them are named.
     where = f"Looked for {path} in {', '.join(map(str, context.stores)) or 'no source'}."
@@ -505,10 +689,10 @@ def _checkout(
     with phase("Verify"):
         verification = git_gate(source.download_url, git.commit if git else None, skip)
         if verification.skipped:
-            emit(Warning(f"{source.download_url} pins no commit and is not verified: continuing because the call allowed it ({verification.decision})."))
+            emit(Warning(f"{source.download_url} pins no commit and is not verified: continuing because {allowed_by(verification.decision)}."))
     with phase("Unpack"):
         # Clone and check out into the staged App; a commit that differs from the pin is reported as a checksum failure.
-        hook = HookContext(name, version, engine.system, engine.scope, client, paths)
+        hook = _hook_for(engine, client, paths, name, version)
         try:
             report = populate_git(engine.scope, manifest, paths.app, context=hook, limits=engine.limits)
         except CommitMismatch as error:
@@ -519,6 +703,7 @@ def _checkout(
 def move_into_place(
     staged: Path, target: Path, work_root: Path, move: Callable[[Path, Path], None], *, package_path: Path, version: str,
     log: Mapping[str, FileRecord] | None, skip: Sequence[str], replace: bool, new_log: Mapping[str, FileRecord] | None = None,
+    markers: Sequence[str] = (),
 ) -> None:
     """Rename the finished *staged* folder to *target*; an old ``App`` is moved aside first, restored on failure and then deleted.
 
@@ -536,18 +721,21 @@ def move_into_place(
         The version.
     log : mapping of str to FileRecord, optional
         The log of the old ``App``: files of it that differ are kept (``None``: nobody knows, so all of it is kept). An empty log
-        says that nothing of it is worth keeping.
+        says that nothing of it is worth keeping but *markers*.
     skip : sequence of str
         The paths that are no part of the program.
     replace : bool
         Whether an ``App`` that holds files may be replaced.
     new_log : mapping of str to FileRecord, optional
-        The log of *staged*, written once it is in place.
+        The log of *staged*, written once it is in place; that of the old ``App`` when omitted. An ``App.7z`` of other files goes to ``.gupkg\\replaced`` with its own log first.
+    markers : sequence of str
+        The files of the old ``App`` that no log names and *staged* does not have (``changed_markers``). They are kept.
 
     Raises
     ------
     AppBuildError
-        If there is an ``App`` that may not be replaced, or the folder cannot be renamed; the old ``App`` is back in its place.
+        If there is an ``App`` that may not be replaced, or the folder cannot be renamed; the old ``App`` is back in its place. Also if the
+        ``App.7z`` of other files cannot be moved away: then the new ``App`` is in place, and the log is still that of the ``App.7z``.
     """
     old: Path | None = None
 
@@ -557,7 +745,7 @@ def move_into_place(
             target.rmdir()
         elif replace:
             # It waits where no cleanup deletes it, unless nothing of it is worth keeping.
-            old = work_root / scratch_name("old-App") if log == {} else replaced_folder(package_path, version)
+            old = work_root / scratch_name("old-App") if log == {} and not markers else replaced_folder(package_path, version)
         else:
             raise AppBuildError(f"{target} already holds an App; use --refresh to rebuild it")
 
@@ -581,14 +769,33 @@ def move_into_place(
             raise
         raise AppBuildError(f"The App cannot be moved into place at {target}: {error}") from error
     if new_log is not None:
-        write_log(target.parent, new_log)
+        _write_new_log(target.parent, new_log, move)
 
     # The replacement succeeded, so the previous App is no longer needed, except for files that nobody else has.
     if old is not None:
-        if log == {}:
+        if log == {} and not markers:
             delete_leftover(old)
         else:
-            keep_changed(old, log, skip, work_root)
+            keep_changed(old, log, log if new_log is None else new_log, skip, work_root, markers)
+
+
+def _write_new_log(version_dir: Path, new_log: Mapping[str, FileRecord], move: Callable[[Path, Path], None]) -> None:
+    """Write the log of a new ``App``; the one log of a version folder describes its ``App.7z`` too, so one of other files leaves first."""
+    try:
+        old_log = read_log(version_dir)
+    except FileLogError:
+        old_log = None
+    try:
+        while has_archive(version_dir) and not same_files(old_log, new_log):
+            kept = put_archive_aside(version_dir, move)
+            emit(Warning(f"this build of {version_dir.name} has other files than its {ARCHIVE_NAME}, which is kept with its list in {kept}"))
+    except OSError as error:
+        raise AppBuildError(
+            f"{version_dir / 'App'} was built, but {archive_of(version_dir)} has other files and cannot be moved away ({error}). "
+            f"Close the program that uses it and run the command again with --refresh"
+        ) from error
+    drop_empty_src(version_dir)
+    write_log(version_dir, new_log)
 
 
 # ---------------------------------------------------------------------------
@@ -654,11 +861,11 @@ def registry_known_hash(view: PackageView, version: str) -> list[KnownHash]:
         return []
     # Only the pin's ``[source] sha256`` is read, so a pin written for a newer format still vouches. A pin that cannot be read,
     # or whose hash is malformed, fails closed: a hash the registry may hold is never ignored.
-    where = f"{view.name} {version}: registry {entry.registry} pins this version, but"
+    where = f"{view.name} {version}: source {entry.registry} has this version, but"
     try:
         data = tomllib.loads((pinned.path / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        raise ChecksumInvalid(f"{where} its pkg.toml cannot be read ({error}); nothing is installed. Run `gupkg registry sync`.") from error
+        raise ChecksumInvalid(f"{where} its pkg.toml cannot be read ({error}); nothing is installed. Run `gupkg source pull`.") from error
     source = data.get("source")
     raw = source.get("sha256") if isinstance(source, dict) else None
     if raw is None:
@@ -667,11 +874,11 @@ def registry_known_hash(view: PackageView, version: str) -> list[KnownHash]:
         sha256 = normalize_sha256(raw)
     except ChecksumInvalid as error:
         raise ChecksumInvalid(f"{where} its sha256 is malformed ({error}); a malformed hash is never skipped, so nothing is installed.") from error
-    return [KnownHash(sha256, "registry", f"registry {entry.registry}")]
+    return [KnownHash(sha256, "registry", f"source {entry.registry}")]
 
 
 def registry_published_log(view: PackageView, version: str) -> dict[str, str] | None:
-    """Return the published file log of a version from the source whose recipe the package follows.
+    """Return the published file list of a version from the source whose recipe the package follows.
 
     Parameters
     ----------
@@ -744,7 +951,7 @@ def missing_checksum_decision(engine: Engine, name: str, version: str, url: str)
 def _vouched_by(sha256_from: str | None) -> str:
     """Return who vouches for a hash of this origin, for a message."""
     return {
-        "github-digest": "the vendor's GitHub release", "vendor-sums": "the vendor's checksum file", "registry": "the registry",
+        "github-digest": "the vendor's GitHub release", "vendor-sums": "the vendor's checksum file", "registry": "the source of its recipe",
     }.get(sha256_from or "", "the version's pkg.toml")
 
 

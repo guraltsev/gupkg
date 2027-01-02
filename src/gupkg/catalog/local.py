@@ -433,23 +433,35 @@ def read_current(package_root: Path, system: System) -> CurrentState:
     CurrentState
         ``valid`` only for a junction whose target is a direct child of *package_root*
         with a valid version name and a ``pkg.toml``, so a junction (or a user-writable
-        install record) can never lead an elevated run out of the package root.
+        install record) can never lead an elevated run out of the package root. ``absent``
+        only when Windows says that there is none: any other error is ``unreadable``.
     """
+    # The tests of ``os.path`` and of *system* answer "no" to an error too, and a version that is not active may be deleted.
     entry = Path(package_root) / CURRENT_DIR_NAME
-    if not os.path.lexists(entry):
+    try:
+        found = os.lstat(entry)
+        if not (stat.S_ISLNK(found.st_mode) or getattr(found, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT):
+            return CurrentState("not-a-link", problem=f'"current" is not a junction: {entry}')
+        os.readlink(entry)
+    except FileNotFoundError:
         return CurrentState("absent")
-    if not system.is_link(entry):
-        return CurrentState("not-a-link", problem=f'"current" is not a junction: {entry}')
+    except OSError as error:
+        return CurrentState("unreadable", problem=f'"current" could not be read: {error}')
     target = system.read_link(entry)
     if target is None:
-        return CurrentState("dangling", problem=f'Could not resolve "current": {entry}')
+        return CurrentState("unreadable", problem=f'"current" could not be read: {entry}')
 
     # The target must be one of this package root's own folders, whatever its spelling.
     canonical_target = canonical_path(target)
     if ntpath.dirname(canonical_target) != canonical_path(package_root):
         return CurrentState("escapes", target=target, problem=f'"current" points outside the package root: {target}')
-    if not target.is_dir():
+    try:
+        if not stat.S_ISDIR(os.stat(target).st_mode):
+            raise FileNotFoundError(target)
+    except FileNotFoundError:
         return CurrentState("dangling", target=target, problem=f'"current" target is missing: {target}')
+    except OSError as error:
+        return CurrentState("unreadable", target=target, problem=f'"current" could not be read: {error}')
     version = Path(os.path.realpath(target)).name
     if not is_version_name(version) or not (target / MANIFEST_NAME).is_file():
         return CurrentState("bad-target", target=target, problem=f'"current" target is not a version directory: {target}')
@@ -479,7 +491,7 @@ def scan_package(path: Path, system: System) -> LocalState:
     try:
         children = sorted(os.scandir(path), key=lambda item: item.name)
     except OSError as exc:
-        return LocalState(path, current=CurrentState("dangling", problem=f"Cannot read {path}: {exc}"))
+        return LocalState(path, current=CurrentState("unreadable", problem=f"Cannot read {path}: {exc}"))
 
     # Reserved names (current, data, anything starting with a dot or an underscore) are not versions.
     for entry in children:

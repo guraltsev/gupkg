@@ -252,27 +252,27 @@ def extract_archive(archive_path: Path, destination: Path) -> Path:
     with zipfile.ZipFile(archive_path) as archive:
         entries = archive.infolist()
         if len(entries) > MAX_ARCHIVE_ENTRIES:
-            raise ConfigValidationError(f"Registry archive has {len(entries)} entries; more than {MAX_ARCHIVE_ENTRIES} are refused")
+            raise ConfigValidationError(f"The archive of the source has {len(entries)} entries; more than {MAX_ARCHIVE_ENTRIES} are refused")
         # Vet every entry's name (shape, Windows special names, duplicates, symlinks) before writing it.
         for info in entries:
             parts = PurePosixPath(info.filename)
             if parts.is_absolute() or ".." in parts.parts or ":" in info.filename or "\\" in info.filename:
-                raise ConfigValidationError(f"Registry archive contains an unsafe path: {info.filename}")
+                raise ConfigValidationError(f"The archive of the source contains an unsafe path: {info.filename}")
             for component in info.filename.split("/"):
                 # Windows drops trailing dots and spaces (".. " and "..." mean ".."), and a device name opens the device.
                 if component not in ("", ".") and (component != component.rstrip(" .") or _DEVICE_NAME.fullmatch(component)):
-                    raise ConfigValidationError(f"Registry archive contains a name Windows treats specially: {info.filename}")
+                    raise ConfigValidationError(f"The archive of the source contains a name Windows treats specially: {info.filename}")
             key = "/".join(parts.parts).casefold()
             if key in seen:
-                raise ConfigValidationError(f"Registry archive contains the name {info.filename} twice")
+                raise ConfigValidationError(f"The archive of the source contains the name {info.filename} twice")
             seen.add(key)
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ConfigValidationError(f"Registry archive contains a symlink: {info.filename}")
+                raise ConfigValidationError(f"The archive of the source contains a symlink: {info.filename}")
 
             # The resolved target must stay inside the destination, whatever the name spells.
             target = (root / PurePosixPath(*parts.parts)).resolve() if parts.parts else root
             if not target.is_relative_to(root):
-                raise ConfigValidationError(f"Registry archive contains an unsafe path: {info.filename}")
+                raise ConfigValidationError(f"The archive of the source contains an unsafe path: {info.filename}")
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
@@ -282,7 +282,7 @@ def extract_archive(archive_path: Path, destination: Path) -> Path:
                     while block := source.read(1 << 20):
                         total += len(block)
                         if total > MAX_ARCHIVE_BYTES:
-                            raise ConfigValidationError(f"Registry archive holds more than {MAX_ARCHIVE_BYTES} bytes of content")
+                            raise ConfigValidationError(f"The archive of the source holds more than {MAX_ARCHIVE_BYTES} bytes of content")
                         sink.write(block)
     # GitHub wraps the repository in a single top-level folder, which is then the registry root.
     children = list(root.iterdir())
@@ -315,9 +315,9 @@ def require_trusted_cache(cache_root: Path, scope: Scope) -> None:
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
     try:
-        scope.require_trusted(probe, "the registry cache")
+        scope.require_trusted(probe, "the cache of a remote source")
     except UntrustedLocationError as exc:
         raise ConfigValidationError(
-            f"Refusing the registry cache {cache_root} for an elevated run: {exc} "
-            "The registry cache lives in the .gupkg folder of the system root, which only administrators may change."
+            f"Refusing the cache {cache_root} for an elevated run: {exc} "
+            "The caches of the sources are in the .gupkg folder of the system root, which only administrators may change."
         ) from exc

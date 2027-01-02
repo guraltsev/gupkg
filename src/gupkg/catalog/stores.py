@@ -1,23 +1,22 @@
-"""Read the folder sources of a root, here called stores: folders that keep packed versions, in their configured order.
+"""Read the local sources of a root, here called stores: folders that keep packed versions, in their configured order.
 
 A store has the layout of a root: ``<name>\\<version>\\`` with ``pkg.toml``, ``App.files`` and ``src\\App.7z``. One made by gupkg 1.1.21 has the
 archive one level up, and the definition names it (``store:``). A store is a source of versions that the user owns: ``install`` and
-``update`` choose from it, and an ``App`` is unpacked from its archives. A version without files counts only when ``src`` or a
-source has the file that it is built from.
+``update`` choose from it. A version counts when its ``App`` can be made: from a ``src``, or from the address or the script of its recipe.
 
 Usage and API
 -------------
 ``connect_stores(scope)`` returns the scope with the folders that cannot be reached set apart; call it once per run.
 ``read_stores(scope, package, system)`` returns the usable versions of one package and the reasons why others are not.
-``stored_archives(scope, archive, version)`` finds the files that may be the archive of a version. ``payload_files(...)`` finds the file that a
-``$Src/`` or ``source:`` address names, and ``payload_places(...)`` says where it would be. ``write_index(scope)`` notes what the
-stores hold, and ``read_index(scope)`` returns the notes, also for a store that is not connected.
+``stored_archives(scope, archive, version)`` finds the files that may be the archive of a version, and ``payload_files(...)`` the file that a
+``source:`` address names. ``write_index(scope)`` notes what the stores hold, and ``read_index(scope)`` returns the notes, also for
+a store that is not connected. Where the files of a chosen version come from is decided by ``gupkg.engine.places``.
 
 Implementation Approach
 -----------------------
 A drive that is not connected may take seconds to say so, and a run may act on many packages, so the folders are probed once.
-A version counts when its definition is valid for this run (its mode, this gupkg), names an archive or another file, and it is
-there. The first store that offers a version wins; an unusable copy does not hide a good one in a later store. An elevated run takes a definition
+A version counts when its definition is valid for this run (its mode, this gupkg) and a file that only a drive can have is
+there; whether it is the right file is seen when it is used. The first store that offers a version wins; an unusable copy does not hide a good one in a later store. An elevated run takes a definition
 only from a folder that standard users cannot change, because it decides what is installed and which scripts run.
 """
 
@@ -35,8 +34,8 @@ from ..core import write_text_atomic
 from ..model.manifest import NeedsNewerGupkg, Source, parse_manifest, require_gupkg_version
 from ..model.scope import ModeRefused, Scope, check_supported
 from ..model.state import VersionState
-from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, SRC_NAME, is_version_name
-from ..payload import archive_of, has_archive
+from ..model.version import ARCHIVE_NAME, LOG_NAME, MANIFEST_NAME, SRC_NAME, is_version_name
+from ..payload import archive_of, extra_files, files_in, raw_files
 from ..selfmgmt.elevation import UntrustedLocationError
 from ..system.port import System
 from .local import is_reparse_point, scan_package
@@ -115,14 +114,14 @@ def read_stores(scope: Scope, package: str, system: System, without: Collection[
             problems.append(f"{folder} is a link and is not followed; name the folder it leads to as the source")
             continue
         scan = scan_package(folder, system)
-        if scan.current.status == "dangling":
+        if scan.current.status in ("dangling", "unreadable"):
             problems.append(scan.current.problem or f"{folder} cannot be read")
 
         # Judge every version folder; the first usable one of a name is kept.
         for state in scan.versions:
             if state.name.casefold() in found or state.path in without:
                 continue
-            reason = _unusable(scope, state)
+            reason = _unusable(scope, state, scope.root / package / state.name)
             if reason is None:
                 found[state.name.casefold()] = state
             else:
@@ -165,8 +164,8 @@ def stored_archives(scope: Scope, archive: str, version: str) -> list[tuple[Path
     return found
 
 
-def payload_files(scope: Scope, source: Source, name: str, version: str, version_dir: Path) -> list[Path]:
-    """Return the files that a ``$Src/`` or ``source:`` address may mean, nearest first.
+def payload_files(scope: Scope, source: Source) -> list[Path]:
+    """Return the files that a ``source:`` address may mean, in the order of the sources.
 
     Parameters
     ----------
@@ -174,47 +173,21 @@ def payload_files(scope: Scope, source: Source, name: str, version: str, version
         The scope of the run, after ``connect_stores``.
     source : Source
         The ``[source]`` of the version, whose ``payload`` is not ``None``.
-    name, version : str
-        The package and the version.
-    version_dir : Path
-        The version folder, which is asked first for ``$Src/``.
 
     Returns
     -------
     list of Path
-        The files that exist. An installer that lacks a data file is left out, because another folder may have all of them.
+        The files that exist. An installer that lacks a data file is left out.
     """
-    beside = source.installer.files if source.installer is not None else {}
-    return [file for file in payload_places(scope, source, name, version, version_dir)
-            if file.is_file() and all((file.parent / item).is_file() for item in beside)]
-
-
-def payload_places(scope: Scope, source: Source, name: str, version: str, version_dir: Path) -> list[Path]:
-    """Return where the file of a ``$Src/`` or ``source:`` address can be, nearest first, whether it is there or not.
-
-    Parameters
-    ----------
-    scope, source, name, version, version_dir
-        As for ``payload_files``.
-
-    Returns
-    -------
-    list of Path
-        The paths, without those behind a ``src`` that is a link.
-    """
+    # A run with --from looks for versions in one source only, but an address may name any of them.
     place, path = source.payload
-    if place is None:
-        short = name.rsplit("/", 1)[-1]
-        folders = [folder / SRC_NAME for folder in (version_dir, *(store / short / version for store in scope.stores))
-                   if not is_reparse_point(folder / SRC_NAME)]
-    else:
-        # A run with --from looks for versions in one source only, but an address may name any of them.
-        folders = [store for store, known in scope.store_names if known.casefold() == place.casefold()]
-    return [folder / path for folder in dict.fromkeys(folders)]
+    beside = source.installer.files if source.installer is not None else {}
+    found = [store / path for store, known in scope.store_names if known.casefold() == place.casefold()]
+    return [file for file in found if file.is_file() and all((file.parent / item).is_file() for item in beside)]
 
 
 def write_index(scope: Scope) -> dict[str, dict[str, list[str]]]:
-    """Note which packed versions the connected stores hold, so that they can be shown while a drive is unplugged.
+    """Note which versions the connected stores hold, so that they can be shown while a drive is unplugged.
 
     Only names are looked at, no definition is read: the notes are for showing, never for choosing.
 
@@ -240,8 +213,7 @@ def write_index(scope: Scope) -> dict[str, dict[str, list[str]]]:
             for folder in sorted(store.iterdir()):
                 if folder.name.startswith((".", "_")) or is_reparse_point(folder) or not folder.is_dir():
                     continue
-                versions = [item.name for item in sorted(folder.iterdir()) if is_version_name(item.name) and (item / MANIFEST_NAME).is_file()
-                            and (has_archive(item) or (item / SRC_NAME).is_dir() or any(folder.glob(f"{folder.name}-{item.name}.*")))]
+                versions = [item.name for item in sorted(folder.iterdir()) if is_version_name(item.name) and (item / MANIFEST_NAME).is_file()]
                 if versions:
                     packages[folder.name] = versions
         except OSError:
@@ -286,12 +258,12 @@ def _index_file(scope: Scope, store: Path) -> Path:
 
 def _require_trusted(scope: Scope, folder: Path) -> None:
     """Refuse, in an elevated run, a version folder or a ``pkg.toml`` that standard users can change."""
-    scope.require_trusted(folder, "the store")
-    scope.require_trusted(folder / MANIFEST_NAME, "the store")
+    scope.require_trusted(folder, "the source")
+    scope.require_trusted(folder / MANIFEST_NAME, "the source")
 
 
-def _unusable(scope: Scope, state: VersionState) -> str | None:
-    """Return why this run cannot install the version folder *state* of a store, or ``None`` when it can."""
+def _unusable(scope: Scope, state: VersionState, here: Path) -> str | None:
+    """Return why this run cannot install the version folder *state* of a store, or ``None``; *here* is the folder of that version in the root."""
     try:
         _require_trusted(scope, state.path)
     except UntrustedLocationError as error:
@@ -305,20 +277,29 @@ def _unusable(scope: Scope, state: VersionState) -> str | None:
         require_gupkg_version(state.manifest.requires_gupkg, __version__, state.name)
     except (ModeRefused, NeedsNewerGupkg) as error:
         return str(error)
-    # An archive beside pkg.toml is the version's own, also when the definition names one in a store of gupkg 1.1.21.
-    archive = state.manifest.source.store_archive
-    if archive is None or state.packed:
-        if not state.packed and state.manifest.source.payload is not None:
-            found = payload_files(scope, state.manifest.source, state.path.parent.name, state.name, state.path)
-            return None if found else f"{state.manifest.source.download_url}, or a data file beside it, is not there"
-        if not state.packed:
-            return f"it has no {ARCHIVE_NAME}; make it with `gupkg pkg pack NAME -o SOURCE`"
-        try:
-            for path in (archive_of(state.path).parent, archive_of(state.path)):
-                scope.require_trusted(path, "the store")
-        except UntrustedLocationError as error:
-            return str(error)
-        return None
-    if not any((store / archive).is_file() for store in scope.stores):
-        return f"no connected source has its archive {archive}"
-    return None
+    # An archive in its src is the version's own, also when the definition names one in a store of gupkg 1.1.21.
+    source, reason = state.manifest.source, f"it has no {ARCHIVE_NAME}; make it with `gupkg pkg pack NAME -o SOURCE`"
+    if state.packed:
+        reason = f"there is no {LOG_NAME} beside its {MANIFEST_NAME}, so nothing says what its {ARCHIVE_NAME} should hold"
+        if (state.path / LOG_NAME).is_file():
+            try:
+                for path in (archive_of(state.path).parent, archive_of(state.path)):
+                    scope.require_trusted(path, "the source")
+                return None
+            except UntrustedLocationError as error:
+                reason = str(error)
+
+    # A file of the vendor may be in any source, or in the src of this version in the root. An address on the web is tried when the version is taken.
+    if source.store_archive is not None:
+        return None if any((store / source.store_archive).is_file() for store in scope.stores) else f"no connected source has its archive {source.store_archive}"
+    if source.payload is not None:
+        return None if payload_files(scope, source) else f"{source.download_url}, or a data file beside it, is not there"
+    if not source.recoverable:
+        return reason
+    problems = []
+    for raw in (*raw_files(source), *extra_files(source)):
+        folders = (here, *(store / state.path.parent.name / state.name for store in scope.stores)) if raw.url is None else ()
+        found = [item for folder in folders for item in files_in(folder, raw)]
+        if raw.url is None and all(item.refused for item in found):
+            problems += [item.refused for item in found] or [f"{state.path / SRC_NAME / raw.file} is not there"]
+    return "; ".join(problems) or None

@@ -312,7 +312,7 @@ class EventRenderer:
     detail_omitted : int
         The number of detail lines that were counted but not shown.
     run_warnings : list of str
-        The warnings given outside every package (a registry that could not be synchronised), for the summary.
+        The warnings given outside every package (a source that could not be pulled), for the summary.
     runs : int
         The number of run headers (``run_start``) seen, so a caller knows whether a call wrote one.
 

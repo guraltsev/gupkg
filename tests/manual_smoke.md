@@ -38,9 +38,9 @@ These are the checks that no sandbox or fake can replace.
    [Troubleshooting](../_docs/troubleshooting.md) that you meet must match. Why manual: it needs a network, a real
    GitHub release and Task Scheduler. (The links and the README command list are checked by
    `tests/test_documentation.py`.)
-3. **032-3. `self check-updates` then `self update`, 1.0.0 to 1.0.1.** With 1.0.0 installed from the bootstrap, publish a
+3. **032-3. `self update --download-only` then `self update`, 1.0.0 to 1.0.1.** With 1.0.0 installed from the bootstrap, publish a
    1.0.1 test release (a throwaway fork: `_scripts\bump.cmd 1.0.1`, `_scripts\release.cmd "test"`; point the tracker at the fork
-   by testing with the fork's `RELEASES.md`), run `gupkg self check-updates` and then `gupkg self update`. Expect: a `1.0.1` version
+   by testing with the fork's `RELEASES.md`), run `gupkg self update --download-only` and then `gupkg self update`. Expect: a `1.0.1` version
    directory with a populated `App` after the check (the ZIP was verified against its `RELEASES.md` row and the tree against
    its `MANIFEST.sha256` before anything was unpacked), `current` and `gupkg --version` still 1.0.0 until `self update`, then
    1.0.1 everywhere, the old version directory untouched, and `gupkg self status` healthy. Also confirm gupkg's own package has no
@@ -74,7 +74,7 @@ activation.
    elevated run reports no untrusted folder. Why manual: it needs a real
    administrator token and the `C:\opt` ACL change.
 3. **Self-update.** With release N installed and release N+1 published, run
-   `gupkg self check-updates` and then `gupkg self update`. Confirm the new version folder appears beside the
+   `gupkg self update --download-only` and then `gupkg self update`. Confirm the new version folder appears beside the
    old one with its own `gupkg\python\`, `gupkg\MANIFEST.sha256` verifies
    (`gupkg self status` is healthy), `current` points at it, and the old
    version folder is untouched. Why manual: it needs two real releases and the
@@ -261,7 +261,7 @@ what only real sites and real installers show.
 4. **A real Git source.** Run a tracker with the `git` provider against a public repository and
    install the version it writes: the commit in `[source.git]` equals `git ls-remote`, and `App`
    has no `.git` folder. Why manual: the tests use a scripted `git`.
-5. **Resumed download.** Start a large `check-updates` download, cut the network, restore it and
+5. **Resumed download.** Start a large `update --download-only` download, cut the network, restore it and
    repeat the command: the progress starts from the earlier size (the cache folder holds one
    `.part` file that disappears). Why manual: needs a real flaky connection.
 
@@ -276,8 +276,8 @@ root such as `%TEMP%\gupkg-028`). Everything the tests do on `FakeSystem` is rep
    the Start Menu entry appears and disappears, `where tool` finds the shim and then not, `reg query
    HKCU\Environment` shows the value and the entry and then neither, and one `WM_SETTINGCHANGE`
    reaches a new `cmd`. Why manual: real Start Menu, registry and broadcast.
-2. **Elevated `check-updates` and the trust checks.** From an admin shell on a real `C:\opt` run
-   `check-updates` for a system package: it writes and populates the new version in `C:\opt\<name>`
+2. **Elevated `update --download-only` and the trust checks.** From an admin shell on a real `C:\opt` run
+   `gupkg update <name> --download-only` for a system package: it writes and populates the new version in `C:\opt\<name>`
    and leaves `current` alone. Repeat from a normal shell: it only reports and `C:\opt` is unchanged.
    With the interpreter folder made user-writable (`icacls`), the elevated run refuses before it
    starts the regex worker. Why manual: UAC and real ACLs cannot be automated.
@@ -287,7 +287,7 @@ root such as `%TEMP%\gupkg-028`). Everything the tests do on `FakeSystem` is rep
    version and `switch` back: the setting survives. Why manual: needs a real application that
    writes its own settings.
 5. **Mark of the Web.** Install a distribution folder that Explorer extracted from a downloaded
-   ZIP: `gupkg check` shows the install as `origin not verified`, the copies in the root have no
+   ZIP: `gupkg verify` shows the install as `origin not verified`, the copies in the root have no
    `Zone.Identifier` stream (`dir /r`), and the receipt says `source_marked = true`. Why manual: the
    mark is written by Explorer.
 6. **Cancel between packages.** Start a three-package batch with a slow download in the first and
@@ -324,7 +324,7 @@ repository `gupkg-registry`; its README repeats the commands.
    `gupkg-registry update <name> --auto-push` for a package with a new version and check the last commit (only the new
    directory and `_registry.toml`) and that the bare repository has it. Why manual: needs a real source-control client and
    credentials; the tests only record the commands.
-4. **Every package installs under the strict default.** On a clean Windows runner (or VM), with the registry synced, run
+4. **Every package installs under the strict default.** On a clean Windows runner (or VM), after `gupkg source pull`, run
    for each package `gupkg --sandbox <dir> install <name>` (no `--skip-checksum`), once in user mode and, for the
    portable-capable ones (see `PORTABLE-UNVERIFIED.md`). Expect exit 0, `App` filled, and for
    versions with `sha256_from = "registry"` the label *verified*. Why manual: needs the engine (issue 028), a clean Windows and
@@ -336,8 +336,8 @@ repository `gupkg-registry`; its README repeats the commands.
 6. **Record the HTTP fixtures and commit a real NSIS sample** (owed by issue 026 to this issue): see "Built-in services" steps 1
    and 2. The registry's own tests run the recorded cases against its trackers.
 7. **Distribution folder against the published fingerprint (needs the engine, issues 028 and 029).** Copy a registry version
-   directory (for example `<registry cache>\qbittorrent\5.2.3`) to a folder outside every root and run `gupkg install <folder>
-   ` with the registry synced: the install is labelled *verified against registry <name>*. Change one byte of the
+   directory (for example from the cache of the source `main`, `qbittorrent\5.2.3`) to a folder outside every root and run `gupkg install <folder>
+   ` after `gupkg source pull`: the run says `Verified against source <name>: the fingerprint matches`. Change one byte of the
    copy's `pkg.toml` and repeat: the install is refused and names `pkg.toml`. The comparison itself is automated
    (`tests/test_fingerprint.py`); what is manual is the engine calling it. Why manual: the install engine does not exist yet.
 8. **GIMP's vendor installer.** The tracker declares `[source.installer]` (Inno Setup, `/DIR=$Stage`). Confirm the engine runs it
@@ -416,9 +416,10 @@ says otherwise. They repeat on a real machine what `tests/test_cli_*.py` do on `
    elevated child's stop marker in a real temporary folder.
 4. **Run from a user copy.** From a bundled or user-mode gupkg run `gupkg-manager update --all --yes`: system packages are reported as
    needing the system gupkg, no UAC prompt appears, user packages are updated. Why manual: the real ACL check decides it.
-5. **Schedule behaviour.** In Task Scheduler (no console) run `gupkg-manager check-updates --all` and then `gupkg-manager update --all
-   --yes`: both finish without waiting for a key, and a package without a checksum under the default `ask` is reported as `refused: no
-   checksum` with exit code 3. Then tick "Run with highest privileges" on the task: it is not refused: an elevated process manages the
+5. **Schedule behaviour.** In Task Scheduler (no console) run `gupkg-manager update --all --download-only
+   --yes` and then `gupkg-manager update --all
+   --yes`: both finish without waiting for a key, and a package without a download checksum under `checksum.missing = "refuse"` is reported as `refused (no
+   download checksum)` with exit code 3. Then tick "Run with highest privileges" on the task: it is not refused: an elevated process manages the
    system root, so the batch works on the system packages (exit codes as for any run). Why manual: needs a real scheduled task without a terminal and a real elevated token.
 6. **A hostile package name.** Make a folder `a&calc` in the user root and run `gupkg-manager update --all --yes` and open the browser:
    the package is listed literally, refused alone with exit code 2, and no Calculator starts. Why manual: real `cmd` quoting.
@@ -443,13 +444,13 @@ says otherwise. They repeat on a real machine what `tests/test_cli_*.py` do on `
    the security warning). Expect the program installed under `%USERPROFILE%\opt\<name>\<version>`, its shortcut and shims, and no
    `<root>\gupkg` package, no `<root>\.gupkg\gupkg-location`, no `gupkg` shim and no gupkg `PATH` entry; nothing new under `%LOCALAPPDATA%`,
    `%APPDATA%` or `%ProgramData%` other than the Start Menu entry. Delete the `Downloads` folder: the program still works. Then
-   double-click `current\manage.cmd`, run check-updates and an update, and confirm the new version directory holds a copy of `gupkg\`
+   double-click `current\manage.cmd`, look for updates and update, and confirm the new version directory holds a copy of `gupkg\`
    and that switching back to the old one leaves its launchers working. `uninstall --purge` leaves only `<root>\.gupkg\logs`. Why manual:
    the real registry, Start Menu and a clean machine (clean-VM run; the automated tests use `FakeSystem`).
 3. **Bootstrap, user and system.** On a clean VM run `gupkg-bootstrap.cmd` (user), then in an elevated shell
    `gupkg-bootstrap.cmd -Scope system`. Expect `gupkg\<version>` in `%USERPROFILE%\opt` and `C:\opt`, `App` matching `MANIFEST.sha256`,
    `current`, the three shims, `PATH`, the Start Menu entry and `<root>\.gupkg\gupkg-location`; `C:\opt` and `C:\opt\.gupkg` are
-   admin-only (`icacls`); `gupkg check` is healthy. Re-run both: nothing breaks. Why manual: the real ACLs, junction, registry and UAC.
+   admin-only (`icacls`); `gupkg verify` is healthy. Re-run both: nothing breaks. Why manual: the real ACLs, junction, registry and UAC.
 4. **Squatted system root.** As a standard user create `C:\opt` (`mkdir C:\opt`), then run `gupkg-bootstrap.cmd -Scope system` elevated:
    expect a refusal naming the reason and nothing unpacked; delete the folder and run it again to see it succeed. Why manual: needs a real
    `C:\opt` created by a standard user (the automated test checks the same decision on a temporary folder).
@@ -461,7 +462,7 @@ says otherwise. They repeat on a real machine what `tests/test_cli_*.py` do on `
    A decoy `gupkg.cmd` or `gupkg.exe` in the current directory is never run. `gupkg uninstall gupkg` removes `gupkg-location` (unless you
    edited it); a launcher with no bundled copy then prints `Skipped ...gupkg-location: the file does not exist.`, uses a gupkg on `PATH`, and
    with none prints the bootstrap URL and exits 9009. `gupkg cleanup --bundled` removes no bundled copy while no `gupkg-location` names a
-   gupkg and none is on `PATH` (and says why), and removes them once gupkg is installed again. Why manual: real launchers on a real installed gupkg.6. **Self-update.** From an installed gupkg run `gupkg self check-updates` then `gupkg self update` against a real second release (build
+   gupkg and none is on `PATH` (and says why), and removes them once gupkg is installed again. Why manual: real launchers on a real installed gupkg.6. **Self-update.** From an installed gupkg run `gupkg self update --download-only` then `gupkg self update` against a real second release (build
    one with a bumped version and a `RELEASES.md` row, or use the published one): expect a new `<root>\gupkg\<new>` with a verified `App`
    and `gupkg\` tree, `current` switched, gupkg-location byte-identical. Why manual: needs two real releases on GitHub.
 7. **Mark of the Web, SmartScreen and Smart App Control.** On a clean machine download a distribution ZIP with Edge, extract it with
@@ -513,9 +514,9 @@ says otherwise. They repeat on a real machine what `tests/test_cli_*.py` do on `
    older gupkg (a `current` junction, no `.gupkg\package.toml`) as `broken`; `gupkg list --details` gives the reason `no install
    record (made by an older gupkg); reinstall with: gupkg install <name>`. Run that command: the package is `installed`
    again. Nothing in the folder changed before you ran it. Why manual: needs a real 0.17-layout folder.
-6. **`035-T06-2` One root, one registry cache.** From a normal shell with a user root whose registry was never synchronised
-   (`gupkg registry status`), `gupkg list --available` lists nothing, even though `C:\opt\.gupkg\registry` holds a cache; after
-   `gupkg registry sync` it lists the packages. From an administrator shell `gupkg list --available` marks a package that is
+6. **`035-T06-2` One root, its own caches.** From a normal shell with a user root whose source was never pulled
+   (`gupkg source status`), `gupkg list --available` lists nothing, even though `C:\opt\.gupkg\registry` holds a cache; after
+   `gupkg source pull` it lists the packages. From an administrator shell `gupkg list --available` marks a package that is
    `["user"]` or portable as `user only` with the reason, and from a normal shell a `["system"]` package as `system only`. A path
    into the other root (`gupkg info C:\opt\<name>` from a normal shell) says `... is not inside this scope's root (...)`. Why manual:
    needs both real roots.
@@ -547,7 +548,7 @@ says otherwise. They repeat on a real machine what `tests/test_cli_*.py` do on `
 
 ## The manager reads in-process and shows what it cannot read (issue 035, task T10)
 
-1. **`035-T10-1` A read that fails is visible.** In a normal terminal start `gupkg-manager`. Make the registry cache unreadable (rename `<root>\.gupkg\registry\main\state.toml` to a folder, or lock it), press `r`: the status line shows `ERROR: registry unreadable: ...` (or `package list unreadable`) and a red notification gives the full text; the list stays usable. Restore the file and press `r`: the error goes away. Why manual: needs a real root and a real file lock.
+1. **`035-T10-1` A read that fails is visible.** In a normal terminal start `gupkg-manager`. Make the cache of the source unreadable (rename `<root>\.gupkg\registry\main\state.toml` to a folder, or lock it), press `r`: the status line shows `ERROR: sources unreadable: ...` (or `package list unreadable`) and a red notification gives the full text; the list stays usable. Restore the file and press `r`: the error goes away. Why manual: needs a real root and a real file lock.
 
 ## Launchers: bundled, then gupkg-location, then PATH (issue 035, task T11)
 
@@ -563,13 +564,13 @@ says otherwise. They repeat on a real machine what `tests/test_cli_*.py` do on `
 
 1. **`035-T14-1` The second package with the same shim is refused and the root is unchanged.** On a test root (`--root <empty folder>`, never `C:\opt`), create two
    local packages `one` and `two`, each with a version directory whose `pkg.toml` declares `[[shim]] name = "tool"` (a `download_url` of a small zip or
-   `source.populate = "none"` with a shipped `App`). Run `gupkg --root <test root> install one`, then `gupkg --root <test root> install two`: the second command
+   no `[source]` and an `App` with a file). Run `gupkg --root <test root> install one`, then `gupkg --root <test root> install two`: the second command
    stops with `two cannot be installed: it would provide the shim 'tool.exe' (...), which the installed package 'one' already provides. Uninstall 'one' first, or
    use a package definition with a different name.` and exit code 2; `<root>\two\current` does not exist and `<root>\bin` holds only the files of `one`. Then
    `gupkg --root <test root> uninstall one` and `install two` succeed. Also `install one two` in a fresh root names both packages and installs neither. Why manual:
    shows the real message and the real folders once.
 2. **`035-T16-1` A file that no package owns is refused, then replaced with `--overwrite=`.** On a test machine (`--sandbox <empty folder A> --root <empty folder B>`,
-   never `C:\opt`), make a local package `tool` in B: `tool\1.0.0\App\app.exe` (any text) and `tool\1.0.0\pkg.toml` holding exactly the lines `format = 2`, `description = "t"`, `[source]`, `shipped = true`, `[[shim]]`, `name = "tool"`, `target = "$App\\app.exe"` (each on its own line). Create
+   never `C:\opt`), make a local package `tool` in B: `tool\1.0.0\App\app.exe` (any text) and `tool\1.0.0\pkg.toml` holding exactly the lines `format = 2`, `description = "t"`, `[[shim]]`, `name = "tool"`, `target = "$App\\app.exe"` (each on its own line). Create
    `<A>\bin\user\tool.exe` by hand (any text). Run `gupkg --sandbox <A> --root <B> install tool`: it stops with `tool cannot be installed: '<A>\bin\user\tool.exe'
    already exists and no installed package owns it. Move or delete that file, or run the command again with --overwrite=orphaned-bin-files to replace it.`, exit code 2;
    the hand-made file is unchanged and `<B>\tool\current` does not exist. Run `install tool --overwrite=orphaned-shortcuts`: still refused (the message names
@@ -585,16 +586,16 @@ Setup for all entries below (never `C:\opt`, never `%USERPROFILE%\opt`, never th
 `schema = 4`, `[integration] bin = '<folder>'`, `start_menu = '<folder>'` in `$T\user\.gupkg\settings.toml` and (admin-only, by the same `icacls`)
 in `$T\sys\.gupkg\settings.toml`, pointing at the `*bin` and `*menu` folders. Use a gupkg tree that is admin-only (a release copied under
 `$T\sys`, or the installed system gupkg), started with `--root $T\sys` (elevated) or `--root $T\user` (normal). Use local test packages
-(a folder with `pkg.toml`, `[source] shipped = true` and an `App\` folder), so nothing needs the network. Delete `$T` at the end
+(a folder with a `pkg.toml` without `[source]` and an `App\` folder), so nothing needs the network. Delete `$T` at the end
 (`icacls $T /reset /t` first when a folder refuses deletion).
 
 1. **`035-T13-1` The system run never considers the user root (issue 035 section 9 item 1, elevated half).** In `$T\user` create a
    `.gupkg\settings.toml` that is not TOML, a `.gupkg\state.toml` of junk, a package `poison\1.0.0` whose `pkg.toml` has
-   `[source] script = "pkg.local/populate.cmd"` and a `populate.cmd` that runs `echo x > %TEMP%\T13-MARKER`, and a registry cache
+   `[source] script = "pkg.local/populate.cmd"` and a `populate.cmd` that runs `echo x > %TEMP%\T13-MARKER`, and a cache of a source
    `.gupkg\registry\main\trees\<40 hex digits other than the system cache's>` with `pkgs\` and `registry.toml`. From the administrator shell
-   run, each with `--root $T\sys`: `gupkg list`, `gupkg check`, `gupkg install <local package> --yes`, `gupkg update <it> --yes` (after
-   adding a newer version folder), `gupkg cleanup --yes`, `gupkg registry sync`, and `gupkg manager` (press `a`, `q`). Expect: every
-   command exits 0 (the sync only if a registry source is reachable; otherwise the failure names only the system root), no line of any
+   run, each with `--root $T\sys`: `gupkg list`, `gupkg verify`, `gupkg install <local package> --yes`, `gupkg update <it> --yes` (after
+   adding a newer version folder), `gupkg cleanup --yes`, `gupkg source pull`, and `gupkg manager` (press `a`, `q`). Expect: every
+   command exits 0 (the pull only if the source is reachable; otherwise the failure names only the system root), no line of any
    output names `$T\user` or `poison`, `%TEMP%\T13-MARKER` does not exist. Swap the roles from a normal shell with `--root $T\user`
    and a poisoned `$T\sys` (its `settings.toml` is then unreadable to you: grant `Users` read on it for the experiment only): the same
    result. Automated counterpart with a fake machine: `tests/test_scope_isolation.py`. Why manual: needs a real elevated token and real ACLs.
@@ -608,22 +609,22 @@ in `$T\sys\.gupkg\settings.toml`, pointing at the `*bin` and `*menu` folders. Us
    the new version and `gupkg self status` to say `ok`. Then repeat with a failure part-way: (a) disconnect the network before the download: exit code 3,
    `current` unchanged, the message says nothing was changed; (b) hold a file of the new version open (`[IO.File]::Open(path,'Open','Read','None')`
    in another PowerShell) so the finish step fails. Expected: exit code 3 and a message that starts `the Finish step failed: [Errno 13] Permission denied: <file>`
-   and goes on `The package is now on <new>: `current` points to <new>; version <old> is kept. `gupkg check gupkg` shows its state, `gupkg switch gupkg <old>`
+   and goes on `The package is now on <new>: `current` points to <new>; version <old> is kept. `gupkg verify gupkg` shows its state, `gupkg switch gupkg <old>`
    returns to the old version.` `<root>\gupkg\current` is a working junction naming the NEW version (the step after the switch failed; `current` is not rolled
    back, because the integration and the install record already describe the new version). Check
    `gupkg self status` and `<root>\gupkg\current`: the junction must exist and work in either case. After each failure run `gupkg self repair` and then a launcher (`<bin>\gupkg.exe list`): it starts. Why manual: a real self update needs a
    release download and the real running interpreter behind the junction (AGENTS rule 6).
-4. **`035-T13-4` First manager run with an empty registry, in each mode, with a real sync (item 5).** Start from a root without `.gupkg\registry`. Start
+4. **`035-T13-4` First manager run without a cache, in each mode, with a real pull (item 5).** Start from a root without `.gupkg\registry`. Start
    `gupkg-manager` (normal shell for the user root, the administrator shortcut for the system root). Expect the hint line
-   `s DOWNLOAD THE REGISTRY  a avail ...`, the status line `registry main: NOT DOWNLOADED`, and the title `<mode> · <root>`. Press `s`: the run view
-   shows `registry sync`, then `ok`, and the status line shows `registry main @ <revision>`; press `a`: packages are listed (a system-only package is
+   `s PULL THE SOURCES  a avail ...`, the status line `source main: NOT PULLED YET, press s`, and the title `<mode> · <root>`. Press `s`: the run view
+   shows `source pull`, then `ok`, and the status line shows `source main @ <revision>`; press `a`: packages are listed (a system-only package is
    marked `(system only)` in the user mode and the reverse in the system mode); select one and install it with the key the hint line names: the install
    shows each phase and ends with `ok <name> <version>: installed`, and the package appears in the list as `installed`. It needs the converted registry
    (the local clone `gupkg-registry` at merge `da73597`, pushed) and the network. Why manual: the registry on GitHub is still the old one, and a real
-   sync and a real download need the network.
+   pull and a real download need the network.
 5. **`035-T13-5` Update, check, repair and uninstall in the system mode (item 6, system half).** Elevated, `--root $T\sys`, with two local versions of a
-   package: `install` the first; copy in the second and `update`; change a file of `current\App` and run `check` (expect `unhealthy` and the file name,
-   exit code 3); delete `<sysbin>\<shim>.exe` and run `check --fix --yes` (the shim returns); `uninstall`, then `uninstall --purge --yes`. Each prints its
+   package: `install` the first; copy in the second and `update`; change a file of `current\App` and run `verify` (expect `unhealthy` and the file name,
+   exit code 3); delete `<sysbin>\<shim>.exe` and run `verify --fix --yes` (the shim returns); `uninstall`, then `uninstall --purge --yes`. Each prints its
    result. Then `install` a portable package (`modes = ["portable"]`): exit code 2 before any file is created (`<root>` and `<sysbin>` unchanged) and a
    message that says it installs only for a single user (see `035-T02-2`). Why manual: needs an elevated token.
 6. **`035-T13-6` Mode restrictions, elevated half (item 7).** Elevated: a package with `modes = ["system"]` installs; a package with `modes = ["user"]` is
@@ -640,23 +641,46 @@ in `$T\sys\.gupkg\settings.toml`, pointing at the `*bin` and `*menu` folders. Us
    user-writable) are `035-T11-1`. Why manual: needs a real elevated token and real ACLs.
 8. **`035-T13-8` Failures in the system mode, and the elevated start of a user-installed gupkg (item 9).** (a) From an administrator shell start a gupkg
    that is installed in a user-writable root: exit code 2, "an elevated gupkg must be installed in an admin-only root; run the system gupkg" (see
-   `035-T05-2`), nothing read or written under the test roots. (b) Elevated, offline: `gupkg registry sync` exits 3, names the registry and says the
-   previous tree stays; the roots are unchanged. (c) Elevated, with a file of `<sysroot>\<pkg>\current\App` held open: `uninstall --purge`. Expected: exit 3 and `<file> is in use by another program. The package is
+   `035-T05-2`), nothing read or written under the test roots. (b) Elevated, offline: `gupkg source pull` exits 3, names the source and says that its
+   cache stays as it was; the roots are unchanged. (c) Elevated, with a file of `<sysroot>\<pkg>\current\App` held open: `uninstall --purge`. Expected: exit 3 and `<file> is in use by another program. The package is
    uninstalled: its integration and `current` are removed; its folder <folder> is still there. To finish, close the program, then run `gupkg uninstall <pkg> --purge`
    again.`; the shim and `current` are removed and the package folder is left; closing the program and repeating succeeds. (d) Elevated, with `<sysroot>\<pkg>\current`
-   removed (`cmd /c rmdir`): Expected: `check` and `check --fix --yes` both exit 3 with `<pkg> has versions <list> but no active version (`current` is missing) and the
-   shim `<name>.exe` is still in `bin`. Run `gupkg install <pkg>` to activate a version again.` and change nothing (`check --fix` does not repair it); `gupkg install <pkg>`
-   then activates the version and `check` says `healthy`. (`gupkg list` still shows `local` for such a package.) Also delete `<sysroot>\<pkg>\<version>\App` of a shipped
-   package and the shim and run `check --fix --yes`: exit 2, `App is missing and no way to recover it: its files ship with the version. Restore the App folder of <version> (copy the package files back), or install another version; `gupkg install <pkg>` cannot rebuild a shipped App.` Finally remove
+   removed (`cmd /c rmdir`): Expected: `verify` and `verify --fix --yes` both exit 3 with `<pkg> has versions <list> but no active version (`current` is missing) and the
+   shim `<name>.exe` is still in `bin`. To go on, run `gupkg install <pkg>@<version>`, or `gupkg uninstall <pkg>` if you do not use it (that deletes no version)` and change nothing (`verify --fix` does not repair it); `gupkg install <pkg>@<version>`
+   then activates the version and `verify` says `healthy`. (`gupkg list` still shows `local` for such a package.) Also delete `<sysroot>\<pkg>\<version>\App` of a package
+   without an upstream and the shim and run `verify --fix --yes`: exit 2, `App is missing and no way to recover it. There is no App.7z in <version folder>\src. Copy the App folder or the App.7z of <version> back, or install another version.` Finally remove
    `<sysroot>\gupkg\current` and run `gupkg self status` (only on the test machine, with another way to start gupkg): it prints `problem: the gupkg package <folder> has no
    active version (`current` is missing). Run `gupkg install gupkg` ...` and exits 3. Why manual: needs an
    elevated token.
 9. **`035-T17-1` `--root` for the manager and the TUI.** On a test machine make `$T\root` (a folder with one local package installed with `gupkg --root $T\root install ...`).
    (a) From a normal shell run `gupkg --root $T\root manager` and `gupkg-tui --root $T\root <package>`: the browser opens, the status line starts with `user · <root shortened>`
-   and lists that package; `gupkg-manager --root $T\root check --json` lists it too. (b) `gupkg-manager --root $T\missing` and `gupkg-manager --root <a plain file>` (also `gupkg --root ... manager`): exit code 2 with `--root <path> does not exist (create the folder first)` / `--root <path> is not a folder`, nothing created. (c) From an administrator shell run `gupkg-manager --root $T\user-writable`
+   and lists that package; `gupkg-manager --root $T\root verify --all --json` lists it too. (b) `gupkg-manager --root $T\missing` and `gupkg-manager --root <a plain file>` (also `gupkg --root ... manager`): exit code 2 with `--root <path> does not exist (create the folder first)` / `--root <path> is not a folder`, nothing created. (c) From an administrator shell run `gupkg-manager --root $T\user-writable`
    (a folder standard users can change): exit code 2 with `--root <folder> is not admin-only, so it cannot be the system root: ...`, nothing created in the folder.
    (d) `gupkg --settings X manager` and `gupkg --sandbox D tui` still print `--settings and --sandbox are not passed on to gupkg-<program>` (exit 2). Why manual:
    real launchers, real terminal and a real elevated token.
 10. **`035-T18-1` Arguments through a native shim with a `.cmd` target (historical, the cause of T18b).** In a temporary folder copy `src\gupkg\shim\shim-console.static.exe` to `g.exe` and write `g.config.toml` with `target = "<full path of src\\gupkg.cmd>"` (doubled backslashes) and `forward_arguments = true`. `g.exe` alone starts gupkg, but `g.exe --version` prints `'<path>\gupkg.cmd" "--version' is not recognized as an internal or external command` (the shim starts `cmd /c "<target>" "<arg>"` and `cmd` strips the outer quotes, so it never reaches the `.cmd` and no change to `gupkg.cmd` can fix it). T18 reproduced this with a probe; the gupkg shim needs another target or a shim change (see the T18 log). Why manual: records the cause; T18b changed the gupkg shims to start `python.exe` (entry `035-T18-2`).
 
 11. **`035-T18-2` The gupkg shims start the bundled Python and forward every argument.** In a temporary root (never `C:\opt`, never the real `PATH`) install gupkg from the release ZIP with `--root`, put its `bin` first on the `PATH` of the shell, and from PowerShell and from `cmd` run `gupkg --version`, `gupkg "--skip-checksum=cli" ""`, `gupkg "a&b" "a|b" "%PATH%" "x=1;2"` and `gupkg-tui --help`. Each must reach gupkg as typed (usage errors that quote the argument text, never `is not recognized as an internal or external command`), and `echo %ERRORLEVEL%` / `$LASTEXITCODE` must be gupkg's. Open `bin\gupkg.config.toml`: `target` ends in `gupkg\python\python.exe`, five `[[argument]]`s (six for `gupkg-tui` and `gupkg-manager`) precede the caller's. Rename `python\python.exe`: `gupkg --version` prints `Could not create target ...: Windows error 3.` and exits 1; rename it back. From a root installed with 1.1.1 (shims still target `gupkg.cmd`) run the update through the batch file, not the running exe (1.1.1 cannot replace a running `bin\gupkg.exe`; it only warns and the shim stays on the `.cmd`): `<root>\gupkg\current\App\gupkg.cmd update gupkg` (from the manager: start it with `gupkg-manager.cmd`, not `gupkg-manager.exe`), check the config again, and if a shim still targets a `.cmd` run `gupkg self repair` from the new gupkg. NOT RUN by the worker (no release ZIP of the new version): every step of this 1.1.1 upgrade is untested. Known limitation (not fixed, owner decision): an elevated package launcher with no bundled gupkg and no `gupkg-location` skips the `gupkg.exe` found on PATH ("Skipped PATH entry ... cannot be trusted"), because its step-3 check misreads the new shim target (`current: is a link`); steps 1 and 2 (`gupkg.cmd`) are unaffected. Why manual: the real install, PowerShell and `cmd`, and the old-install upgrade.
+
+## Keeping and moving downloads with a real USB drive (issue 044)
+
+`E:` is the drive, formatted as NTFS or exFAT. Work in a normal shell in a root of its own, `set G=gupkg --root C:\temp\usb-root`, never in your own
+root. Write `C:\temp\usb-root\rg\14.1.0\pkg.toml` and `...\14.1.1\pkg.toml`, each with `format = 2` and a `[source]`: `download_url` is that
+version's `x86_64-pc-windows-msvc.zip` of ripgrep's GitHub releases, `sha256` the digest that GitHub shows for it (`cleanup` keeps an `App` without one), and
+`strip = "auto"`. Then `%G% settings set integration.integrate none`, so that the machine is not touched.
+
+1. **Keep.** `%G% settings set install.keep_sources root`, `%G% install rg@14.1.0`, `%G% update rg@14.1.1`. Each `src` has its ZIP and `saved.toml`.
+2. **Move.** `%G% source add backup E:\gupkg-backup` (make the folder first), then `%G% pkg backup rg@14.1.0 --to backup --move`. The ZIP is in
+   `E:\gupkg-backup\rg\14.1.0\src` and no longer in the root. `%G% cleanup rg --keep 0` then deletes the `App` of 14.1.0 and names the file on `E:`.
+3. **Unplug** the drive with "Eject": Windows must not say that it is in use. Disconnect the network too, so that the vendor cannot help.
+4. **Run** `C:\temp\usb-root\rg\current\App\rg.exe --version`: it works. `%G% source status` says `(not connected)` for `backup`.
+5. **Cleanup.** `%G% cleanup rg --keep 0` deletes nothing and ends with exit code 0.
+6. **Switch.** `%G% switch rg 14.1.0` fails with exit code 3, says `Not connected, so not asked: backup`, and 14.1.1 stays active and works.
+7. **Plug in** the drive, in another USB port. When it has another letter now, `%G% source set backup F:\gupkg-backup`. The network stays off.
+8. **Switch.** `%G% switch rg 14.1.0` says `found E:\gupkg-backup\rg\14.1.0\src\...zip` and makes the program from it.
+9. **Update.** Copy `C:\temp\usb-root\rg\14.1.1` without `App` to `E:\gupkg-backup\rg\14.1.2` and run `%G% update rg`: it names the new version 14.1.2 in `backup`, and
+   installs it from the drive.
+
+Also pull the plug once while step 2 copies a large file: the command fails, the file is still in `src` of the root, and the same command works again later. Why
+manual: a folder in a test neither disappears under an open file, nor changes its letter, nor has a write cache of its own. The same commands with a renamed folder are automated
+(`tests/test_cli_backup.py`, `tests/test_cli_keep_sources.py`).

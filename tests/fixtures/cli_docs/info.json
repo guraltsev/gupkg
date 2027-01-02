@@ -22,13 +22,13 @@
           "name": "1.0.0",
           "status": "populated",
           "problems": [],
-          "label": null
+          "label": "no upstream"
         },
         {
           "name": "2.0.0",
           "status": "populated",
           "problems": [],
-          "label": null
+          "label": "no upstream"
         }
       ],
       "registry_versions": [],
@@ -39,7 +39,7 @@
       "notes": [],
       "checksum": null,
       "self_reported": false,
-      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20261226T201251Z-install.log",
+      "log": "@ROOT@\\home\\opt\\alpha\\.gupkg\\logs\\20270102T094020Z-install.log",
       "receipts": [
         "1.0.0"
       ],

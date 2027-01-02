@@ -2,7 +2,8 @@
 
 ``App`` holds the program and nothing else, so a difference from the log is a fault: damage, a change by hand, or a program that
 keeps data in its own folder. The log lies beside ``App`` (or beside ``App.7z``, whose files it describes just as well). It is written
-when gupkg finishes an ``App`` and when it packs one.
+when gupkg finishes an ``App``. Of a version without an upstream, whose ``App`` is all there is, it is also made from the files that are
+there: when the version is installed, and when it is packed. Messages call the log the *file list*.
 
 Usage and API
 -------------
@@ -10,7 +11,8 @@ Usage and API
 ``compare_app(app, log, skip, full=...)`` returns a ``Difference``. ``read_published(path)`` reads a log that somebody gave out and
 ``compare_published(files, published, skip)`` compares with it. ``skipped_paths(manifest, kept)`` names what is no part of the
 program, ``is_self_updating(package, version)`` the programs that replace their own files. ``settled_log(...)`` returns the log of a
-version, and makes one from the receipt of an older gupkg when that still matches.
+version, and makes one from the receipt of an older gupkg when that still matches. ``name_key(path)`` is equal for two names of one file. ``may_have_accepted_files(...)`` says whether an older
+gupkg may have put changed files into the log.
 
 Implementation Approach
 -----------------------
@@ -22,24 +24,25 @@ exists. Paths are compared without regard to letter case, as Windows does. Links
 
 from __future__ import annotations
 
+import _winapi
 import hashlib
 import os
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from ..core import write_bytes_atomic
 from ..model.checksum import ChecksumInvalid, normalize_sha256
 from ..model.manifest import Manifest
 from ..model.state import PackageFiles, path_matcher, plain_path
+from ..model.version import LOG_NAME
 from ..services.safepath import is_reparse_point
 from .fingerprint import LINK_MARK, WorkProgress, aggregate_digest, diff_app
-from .receipts import read_receipt
+from .receipts import built_at, read_receipt
 
-# The name of the log inside a version folder.
-LOG_NAME = "App.files"
 # The first line of a log.
 _HEADER = "gupkg-files 1"
 # The end of a version name whose program updates itself inside App, as the official recipes write it.
@@ -104,7 +107,7 @@ class Difference:
 
 
 class FileLogError(ValueError):
-    """Report a file log that cannot be used."""
+    """Report a file list that cannot be used."""
 
 
 def skipped_paths(manifest: Manifest | None, kept: PackageFiles) -> tuple[str, ...]:
@@ -163,6 +166,29 @@ def is_disposable(version: str) -> bool:
     return version.casefold().endswith(_SELF_UPDATING_SUFFIX)
 
 
+def name_key(path: str) -> str:
+    """Return *path* in a form that is equal for two names of the same file, as NTFS compares them.
+
+    It compares the upper case of each UTF-16 unit, which is always one unit. ``str.casefold`` takes more names for the same.
+
+    Parameters
+    ----------
+    path : str
+        A relative path.
+
+    Returns
+    -------
+    str
+        The key, for comparisons only.
+
+    Examples
+    --------
+    >>> name_key("\u00e4.txt") == name_key("\u00c4.TXT"), name_key("stra\u00dfe") == name_key("strasse")
+    (True, False)
+    """
+    return path.upper() if path.isascii() else path.translate(_upper_case())
+
+
 def scan_app(app: Path, skip: Sequence[str] = (), *, task: str = "reading files") -> dict[str, FileRecord]:
     """Read every file of *app* and return its record by relative path.
 
@@ -217,10 +243,10 @@ def compare_app(app: Path, log: Mapping[str, FileRecord], skip: Sequence[str] = 
         If a folder cannot be listed or a file cannot be read.
     """
     is_skipped = _skipper(skip)
-    expected = {path.casefold(): (path, record) for path, record in log.items() if not is_skipped(path)}
+    expected = {name_key(path): (path, record) for path, record in log.items() if not is_skipped(path)}
     modified, extra, unread = [], [], []
     for relative, path, is_link, size in _walk(app, skip):
-        known = expected.pop(relative.casefold(), None)
+        known = expected.pop(name_key(relative), None)
         if known is None:
             extra.append(relative)
             continue
@@ -241,6 +267,33 @@ def compare_app(app: Path, log: Mapping[str, FileRecord], skip: Sequence[str] = 
     progress.finish()
     missing = [path for path, _ in expected.values()]
     return Difference(*(tuple(sorted(names, key=str.casefold)) for names in (modified, missing, extra)))
+
+
+def has_shape_of(app: Path, log: Mapping[str, FileRecord], skip: Sequence[str] = ()) -> bool:
+    """Return whether the files of *app* have the names and sizes of *log*; no file is read.
+
+    Parameters
+    ----------
+    app : Path
+        The ``App`` folder.
+    log : mapping of str to FileRecord
+        The log.
+    skip : sequence of str
+        Paths that are left out on both sides, with everything below them.
+
+    Returns
+    -------
+    bool
+        ``False`` means that the contents need no comparison.
+
+    Raises
+    ------
+    OSError
+        If a folder cannot be listed.
+    """
+    is_skipped = _skipper(skip)
+    sizes = {name_key(path): item.size for path, item in log.items() if not is_skipped(path)}
+    return {name_key(relative): size for relative, _, _, size in _walk(app, skip)} == sizes
 
 
 def write_log(version_dir: Path, files: Mapping[str, FileRecord]) -> None:
@@ -352,13 +405,33 @@ def compare_published(files: Mapping[str, FileRecord], published: Mapping[str, s
         ``extra`` holds the files that the log does not name.
     """
     is_skipped = _skipper(skip)
-    wanted = {path.casefold(): (path, digest) for path, digest in published.items() if not is_skipped(path)}
-    present = {path.casefold(): record for path, record in files.items()}
+    wanted = {name_key(path): (path, digest) for path, digest in published.items() if not is_skipped(path)}
+    present = {name_key(path): record for path, record in files.items()}
     return Difference(
         tuple(path for key, (path, digest) in wanted.items() if key in present and present[key].sha256 != digest),
         tuple(path for key, (path, _) in wanted.items() if key not in present),
-        tuple(path for path in files if path.casefold() not in wanted),
+        tuple(path for path in files if name_key(path) not in wanted),
     )
+
+
+def compare_records(files: Mapping[str, FileRecord], log: Mapping[str, FileRecord], skip: Sequence[str] = ()) -> Difference:
+    """Compare what ``scan_app`` read with a log, without reading the files again.
+
+    Parameters
+    ----------
+    files : mapping of str to FileRecord
+        The files as they are.
+    log : mapping of str to FileRecord
+        The log.
+    skip : sequence of str
+        Paths of the log that are left out, with everything below them.
+
+    Returns
+    -------
+    Difference
+        Empty when the files are those of the log.
+    """
+    return compare_published(files, {path: record.sha256 for path, record in log.items()}, skip)
 
 
 def settled_log(package_path: Path, version: str, skip: Sequence[str]) -> tuple[dict[str, FileRecord] | None, str]:
@@ -413,14 +486,79 @@ def settled_log(package_path: Path, version: str, skip: Sequence[str]) -> tuple[
     # A user who may only read a system root still gets the comparison; the log is then written by the next run that may.
     with suppress(PermissionError):
         write_log(version_dir, files)
+        # It says what was there when App was built, and a younger one would be taken for one with accepted files.
+        built = built_at(package_path, version)
+        if built is not None:
+            os.utime(version_dir / LOG_NAME, (built, built))
     return files, ""
 
 
 # Why nothing can be said about the files of a version that no gupkg recorded.
-NO_LOG = "it has no file log, so gupkg cannot tell whether its files are the installed ones"
+NO_LOG = "it has no file list, so gupkg cannot tell whether its files are the installed ones"
+
+
+def may_have_accepted_files(package_path: Path, package: str, version: str, manifest: Manifest | None) -> bool:
+    """Return whether the log of a version may name files that the user changed: ``pkg accept`` of an older gupkg wrote them into it.
+
+    It changed only the log, so the log is then younger than the build that ``App.info`` records. An older ``pkg pack`` wrote the log again
+    too, so a version is sometimes suspected without reason; it noted that in ``App.info``, and the note outlives a later unpacking.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+    package, version : str
+        The names of the package and the version.
+    manifest : Manifest or None
+        The definition of the version.
+
+    Returns
+    -------
+    bool
+        ``False`` without a log, without an upstream (then the version is what its files are), for a browser that replaces its own files
+        and for gupkg itself.
+    """
+    if manifest is None or not manifest.source.recoverable or is_disposable(version) or package.casefold() == "gupkg":
+        return False
+    try:
+        listed = os.stat(package_path / version / LOG_NAME).st_mtime
+    except FileNotFoundError:
+        return False
+    built = built_at(package_path, version)
+    return built is None or listed > built or "packed" in (read_receipt(package_path, version).data or {})
+
+
+def same_files(one: Mapping[str, FileRecord] | None, other: Mapping[str, FileRecord] | None, skip: Sequence[str] = ()) -> bool:
+    """Return whether two logs name the same files with the same contents; file times do not count.
+
+    Parameters
+    ----------
+    one, other : mapping of str to FileRecord, optional
+        The logs.
+    skip : sequence of str
+        Paths that are left out on both sides: a log from before ``pkg persist`` still names what is data now.
+
+    Returns
+    -------
+    bool
+        ``False`` when one is missing: then nothing can be said.
+    """
+    if one is None or other is None:
+        return False
+    is_skipped = _skipper(skip)
+    first, second = ({name_key(path): item.sha256 for path, item in log.items() if not is_skipped(path)} for log in (one, other))
+    return first == second
 
 
 # --- supporting helpers ---
+
+
+@lru_cache(maxsize=1)
+def _upper_case() -> dict[int, str]:
+    """Return the characters that have another upper case for NTFS, asked from Windows once; those beyond 16 bits have none."""
+    plain = "".join(chr(number) for number in range(0x10000) if not 0xD800 <= number < 0xE000)
+    upper = _winapi.LCMapStringEx(_winapi.LOCALE_NAME_INVARIANT, _winapi.LCMAP_UPPERCASE, plain)
+    return {ord(one): other for one, other in zip(plain, upper, strict=True) if one != other}
 
 
 def _parse(text: str) -> dict[str, FileRecord]:

@@ -174,8 +174,8 @@ A tool also prints the indicators of [tests.md](tests.md) §2.3, so every job ca
 - **Report runs:** `_scripts\test.cmd --all tests\_temp\<ref>\<file>.py -s`.
 - **Baseline:** `tests/hygiene_baseline.txt`, written once by job 10 task T01 and then only shortened.
 - **Indicators:** `tools\test_report.py` (job 10 task T00).
-- **Status (2026-10-30):**
-  - The checks, the baseline and the tool do not exist yet; job 10 builds them.
-  - `tests/_devel/` (the former place for temporary tests, excluded from discovery) is replaced by `tests/_temp/<ref>/`.
-  - The suite's current failures are described in
+- **Checks:** `tests/support/hygiene.py` (rules H1 to H9).
+- **Status (2027-01-02):**
+  - The checks, the baseline and the tool exist, and the checks run with every test run.
+  - The failures that the suite had before are described in
     [issue 036](../_issues/issue036-test-suite-quality.md).

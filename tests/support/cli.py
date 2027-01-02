@@ -20,9 +20,12 @@ replaced, so a call is deterministic and reaches only the pretend machine.
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +34,7 @@ from unittest import mock
 
 from gupkg import cli
 from gupkg.selfmgmt.location import RunningGupkg
+from gupkg.services.unpack.sevenzip import SevenZip
 from tests.support.engine import World, pkg_text
 
 
@@ -188,12 +192,51 @@ class CliWorld(World):
         sys.stdin = ForbiddenInput() if stdin is None else (Terminal if tty else io.StringIO)(stdin)
 
         # The process PATH is pinned to a folder with nothing in it: a git or program on the developer's PATH must not decide a test.
+        # A failed download is tried as often as ever, but nobody waits between the tries; ``test_http_client.py`` covers how long that is.
+        engine = functools.partial(cli.Engine, sleep=lambda seconds: None)
         try:
-            with mock.patch.dict(os.environ, {"PATH": str(self.temp / "no-programs")}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with mock.patch.object(cli, "Engine", engine), mock.patch.dict(os.environ, {"PATH": str(self.temp / "no-programs")}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = cli.main(list(argv), system=self.fake, env=self.env, location=location or self.location)
         finally:
             sys.stdin = original
         return CliResult(code, out.getvalue(), err.getvalue())
+
+
+def write_old_store(world: CliWorld, store: Path, name: str, version: str, files: dict[str, str]) -> Path:
+    """Write a version as ``pkg pack VERSION-DIR -o STORE`` of gupkg 1.1.29 left it: the archive beside the version folder, whose recipe names it.
+
+    Parameters
+    ----------
+    world : CliWorld
+        The world whose real 7-Zip makes the archive.
+    store : Path
+        The folder that receives ``NAME\\NAME-VERSION.7z`` and ``NAME\\VERSION\\pkg.toml``.
+    name : str
+        The package.
+    version : str
+        The version.
+    files : dict[str, str]
+        The files of ``App``, as ``{path: text}``.
+
+    Returns
+    -------
+    Path
+        The version folder in the store.
+    """
+    # Compress the files from a folder that does not stay.
+    app, folder, archive = world.base / "old-app", store / name / version, store / name / f"{name}-{version}.7z"
+    for relative, content in files.items():
+        (app / relative).parent.mkdir(parents=True, exist_ok=True)
+        (app / relative).write_text(content, encoding="utf-8")
+    folder.mkdir(parents=True)
+    SevenZip(world.fake, world.engine.seven_zip_path()).pack(app, archive, 0)
+    shutil.rmtree(app)
+    # The recipe has the keys that the old command wrote, in its order.
+    (folder / "pkg.toml").write_text(
+        f'format = 2\n[source]\nshipped = true\ndownload_url = "store:{name}/{archive.name}"\n'
+        f'sha256 = "{hashlib.sha256(archive.read_bytes()).hexdigest()}"\nsha256_from = "manual"\nkind = "7z"\n', encoding="utf-8",
+    )
+    return folder
 
 
 # Download address of the registry used by the command-line tests.

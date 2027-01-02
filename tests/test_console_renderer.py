@@ -25,6 +25,7 @@ from gupkg.report.events import (
     Error, PackageEnd, PackageStart, PhaseEnd, PhaseStart, Progress, RunEnd, RunStart, Step,
     SubprocessLine, Warning, subprocess_lines, use_reporter,
 )
+from gupkg.report.summary import summary_lines
 
 pytestmark = pytest.mark.unit
 
@@ -133,6 +134,19 @@ def test_redirected_output_is_plain_text_with_labelled_phases_and_one_progress_l
         "    update: failed",
         "    Run log: C:\\opt\\.gupkg\\logs\\run.log",
     ]
+
+
+def test_a_long_reason_in_redirected_output_is_cut_after_a_word_and_marked_in_ascii(monkeypatch) -> None:
+    """A program that reads the pipe in another code page shows the one character ``…`` as three wrong ones."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    message = "there is no game.zip in " + "C:\\folder with spaces\\" * 20
+    stream = io.StringIO()
+    summary = "\n".join(summary_lines([{"package": "game", "ok": False, "status": "failed", "error": {"message": message}}]))
+
+    _feed(ConsoleReporter(stream=stream), [RunStart("install", ("install", "game"), "user", False, "1.0.0"), RunEnd(summary, 1)])
+
+    [line] = [line.strip() for line in stream.getvalue().splitlines() if "there is no" in line]
+    assert line.isascii() and line.endswith("with spaces\\C:\\folder ...") and len(line) < 320
 
 
 def test_a_package_with_nothing_to_show_is_one_line_its_outcome_joins(monkeypatch) -> None:

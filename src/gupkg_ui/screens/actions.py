@@ -9,7 +9,7 @@ Usage and API
 -------------
 Mix ``PackageActions`` into a screen that has ``self.app`` as a ``UiApp`` and implements ``reload()`` (to refresh what the screen shows after a run). Call
 ``start_look(rows)``, ``start_update(rows)``, ``start_repair(rows)``, ``start_uninstall(rows, purge=...)``, ``start_verify(rows, fix=...)`` and
-``start_switch(row, version)`` and ``start_registry_sync()``; each one runs in a worker so the interface stays responsive.
+``start_switch(row, version)`` and ``start_registry_sync()`` (only with the app of the manager, which has ``read_registry()``); each one runs in a worker so the interface stays responsive.
 
 Implementation Approach
 -----------------------
@@ -47,7 +47,7 @@ class PackageActions:
     start_uninstall
         Uninstall *rows*; with *purge* also delete their folders and data (asked more strongly).
     start_registry_sync
-        Download the registries (``gupkg registry sync``): the packages they list can then be found and installed.
+        Pull the sources (``gupkg source pull``): the packages they list can then be found and installed.
     start_verify
         Verify *rows*; with *fix* it also repairs what it finds (asked first).
     start_switch
@@ -126,10 +126,8 @@ class PackageActions:
 
         async def _before() -> bool:
             """Ask once, naming the packages."""
-            count = f"{len(rows)} package{'' if len(rows) == 1 else 's'}"
-            return await self._confirm(f"Install or repair {_names(rows)}?", [
-                Text(f"Install or repair {count}: the active version is installed again and its shortcuts, shims and PATH entries are written again."),
-                Text("Versions are not changed, so nothing needs undoing; x uninstalls."),
+            return await self._confirm(f"Install or repair {_names(rows)}?" if any(row.version for row in rows) else f"Install {_names(rows)}?", [
+                Text(_install_text(row)) for row in rows
             ])
 
         self._start(f"Install: {_names(rows)}", _job, before=_before)
@@ -175,15 +173,18 @@ class PackageActions:
         self._start(f"{'Purge' if purge else 'Uninstall'}: {_names(rows)}", _job, before=_before)
 
     def start_registry_sync(self) -> None:
-        """Download the registries (``gupkg registry sync``): the packages they list can then be found and installed."""
+        """Pull the sources (``gupkg source pull``): the packages they list can then be found and installed."""
         env = self.app.env
 
         async def _job(session: BatchSession, sink: Sink, interaction: Interaction) -> BatchOutcome:
-            """Run ``registry sync`` for the default root; it names no package."""
+            """Run ``source pull`` for the default root; it names no package."""
             logs = env.settings.root / ".gupkg" / "logs"
-            return await session.run([Step("registry sync", ("registry", "sync"), (), logs)])
+            outcome = await session.run([Step("source pull", ("source", "pull"), (), logs)])
+            # The status line says when each source was pulled, also while the log is still open.
+            await self.app.read_registry()
+            return outcome
 
-        self._start("Synchronise the registry", _job)
+        self._start("Pull the sources", _job)
 
     def start_verify(self, rows: Sequence[PackageRow], *, fix: bool = False) -> None:
         """Verify *rows* (``gupkg verify``); with *fix* it also repairs what it finds (asked first).
@@ -236,6 +237,20 @@ class PackageActions:
 
 
 # --- supporting helpers ---
+
+
+def _install_text(row: PackageRow) -> str:
+    """Return what an install of *row* does, and how to undo it."""
+    name = literal(row.name, limit=60)
+    if row.version:
+        return (f"{name}: the active version, {literal(row.version, limit=40)}, is installed again and its shortcuts, shims and PATH entries are written again. "
+                "Versions are not changed, so nothing needs undoing; x uninstalls.")
+    # ``newest_known`` may be a version of a source, but an install takes one in the package folder first.
+    what = "the newest version in its folder" if row.path else f"version {literal(row.newest_known, limit=40)}" if row.newest_known else "the newest version"
+    if row.version_word == "unknown":
+        return (f"{name}: it is not known which version was active. An install takes {what}, writes its shortcuts, shims and PATH entries and makes it the active one; "
+                f"`gupkg switch {name} VERSION` goes to another one.")
+    return f"{name}: an install takes {what} and writes its shortcuts, shims and PATH entries. x uninstalls it again; the version folder stays."
 
 
 def _names(rows: Sequence[PackageRow]) -> str:

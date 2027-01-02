@@ -58,15 +58,15 @@ def active(world: CliWorld, mode: str = "user") -> str:
     [
         pytest.param("3.0", "2.0", "3.0 from vendor", id="vendor-newer"),
         pytest.param("2.0", "3.0", "3.0 from Store", id="store-newer"),
-        pytest.param("2.0", "2.0", "2.0 from Store", id="same-version"),
+        pytest.param("2.0", "2.0", "2.0 from vendor", id="same-version"),
         pytest.param(None, "2.0", "2.0 from Store", id="vendor-down"),
         pytest.param("1.0", "0.9", "1.0", id="nothing-newer"),
     ],
 )
-def test_update_takes_the_highest_version_and_prefers_the_store_for_the_same_one(
+def test_update_takes_the_highest_version_and_the_vendors_recipe_for_the_same_one(
     cli_world: CliWorld, tmp_path: Path, vendor: str | None, stored: str, expected: str
 ) -> None:
-    """The version number decides first; where it comes from decides only between equals."""
+    """The version number decides first; of equals the vendor's recipe is taken, which the archive of this store does not fit."""
     # Arrange: version 1.0 is installed, its vendor offers one version (or does not answer) and the store holds another.
     cli_world.publish_shipped("Game", "1.0", files={"game.txt": "1.0"})
     assert cli_world.cli("install", "Game").code == 0
@@ -272,8 +272,8 @@ def test_a_damaged_archive_gives_way_to_the_next_best_version(cli_world: CliWorl
     assert "changed or is damaged" in result.out + result.err
 
 
-def test_a_damaged_archive_gives_way_to_the_vendors_copy_and_fails_without_one(cli_world: CliWorld, tmp_path: Path) -> None:
-    """With nothing else on offer the run fails with the archive's problem and leaves the package as it was."""
+def test_a_damaged_archive_gives_way_to_the_vendors_copy_or_to_the_active_version(cli_world: CliWorld, tmp_path: Path) -> None:
+    """With nothing else on offer the package is up to date, and the run names the archive and its problem."""
     cli_world.publish_shipped("Game", "1.0", files={"game.txt": "1.0"})
     assert cli_world.cli("install", "Game").code == 0
     use_stores(cli_world, tmp_path / "Store")
@@ -282,7 +282,7 @@ def test_a_damaged_archive_gives_way_to_the_vendors_copy_and_fails_without_one(c
 
     # Act and assert: no other source.
     alone = cli_world.cli("update", "Game")
-    assert alone.code == 3 and "changed or is damaged" in alone.err
+    assert alone.code == 0 and "changed or is damaged" in alone.err and "up to date" in alone.out
     assert active(cli_world) == "1.0" and not (cli_world.user / "Game" / "2.0").exists()
 
     # Act and assert: the vendor offers the same version.

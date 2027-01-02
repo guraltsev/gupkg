@@ -322,6 +322,10 @@ class ListRow:
         What the catalog warns about; why the package is broken.
     restriction, restriction_reason : str or None
         For a registry package the run's mode cannot install, ``system only`` or ``user only`` and the refusal text.
+    maybe_installed : str or None
+        For a ``local`` package of which nobody can say whether it is installed, why and what settles it; written only then.
+    way_back : str or None
+        What to do with a package whose active version is unknown, when a plain install may take another one; written only then.
     """
 
     name: str
@@ -334,6 +338,8 @@ class ListRow:
     restriction: str | None = None
     restriction_reason: str | None = None
     problems: tuple[str, ...] = ()
+    maybe_installed: str | None = None
+    way_back: str | None = None
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any], where: str = "") -> ListRow:
@@ -360,7 +366,8 @@ class ListRow:
             _text(data, "name", where) or "", _text(data, "status", where) or "", _text(data, "version", where, null=True),
             _text(data, "newest_known", where, null=True), _text(data, "path", where, null=True), _text(data, "following", where, null=True),
             _texts(data, "warnings", where), _text(data, "restriction", where, null=True), _text(data, "restriction_reason", where, null=True),
-            _texts(data, "problems", where),
+            _texts(data, "problems", where), _text({"maybe_installed": None, **data}, "maybe_installed", where, null=True),
+            _text({"way_back": None, **data}, "way_back", where, null=True),
         )
 
     def to_data(self) -> dict[str, Any]:
@@ -375,6 +382,8 @@ class ListRow:
             "name": self.name, "status": self.status, "version": self.version, "newest_known": self.newest_known, "path": self.path,
             "restriction": self.restriction, "restriction_reason": self.restriction_reason, "following": self.following,
             "problems": list(self.problems), "warnings": list(self.warnings),
+            **({"maybe_installed": self.maybe_installed} if self.maybe_installed is not None else {}),
+            **({"way_back": self.way_back} if self.way_back is not None else {}),
         }
 
 
@@ -431,7 +440,7 @@ class ListDocument:
 
 @dataclass(frozen=True)
 class VersionRow:
-    """One version directory of a package: its name, status, problems and the label (``runs vendor installer``) when it has one.
+    """One version directory of a package: its name, status, problems and the label (such as ``no upstream``) when it has one.
 
     Attributes
     ----------
@@ -442,7 +451,7 @@ class VersionRow:
     problems : tuple of str
         Why the version is broken; empty when it is sound.
     label : str or None
-        The label such as ``runs vendor installer``, when the version has one.
+        What is special about its ``App``, for people: ``runs vendor installer``, ``no upstream`` or ``protected by shipped = true``.
     """
 
     name: str
@@ -544,7 +553,7 @@ class InfoRow:
     definition : mapping, optional
         Where ``pkg.toml`` of the active version came from (``by``, ``source``) and whether it was ``edited`` here.
     sources : mapping
-        The versions that each folder source holds, by its name, as it was when it was last read.
+        The versions that each local source holds, by its name, as it was when it was last read.
     """
 
     row: ListRow

@@ -112,8 +112,23 @@ def test_list_details_show_the_versions_and_how_the_install_was_verified(cli_wor
     result = cli_world_with_tool_and_registry.cli("list", "--details")
 
     assert "versions: 1.0.0 (populated)" in result.out
-    assert "installed without a checksum (--skip-checksum)" in result.out
+    assert "installed without a download checksum (--skip-checksum)" in result.out
     assert "in user mode the receipt can be edited by the user" in result.out
+
+
+def test_list_details_say_which_versions_have_no_upstream(cli_world: CliWorld) -> None:
+    """The note follows the version whose files nothing brings back, also with the old key; an address with that key is "protected"."""
+    cli_world.publish_shipped("bare", "1.0")
+    (cli_world.publish_shipped("old", "1.0") / "pkg.toml").write_text("format = 2\n[source]\nshipped = true\n", encoding="utf-8")
+    cli_world.publish_shipped("kept", "1.0", download=True)
+    for name in ("bare", "old", "kept"):
+        assert cli_world.cli("install", name).code == 0
+
+    shown = [line.strip() for line in cli_world.cli("list", "--details").out.splitlines() if "versions:" in line]
+    rows = {row["name"]: row["versions"][0]["label"] for row in cli_world.cli("list", "--details", "--json").document()["packages"]}
+
+    assert shown == ["versions: 1.0 (populated, no upstream)", "versions: 1.0 (populated, protected by shipped = true)", "versions: 1.0 (populated, no upstream)"]
+    assert rows == {"bare": "no upstream", "old": "no upstream", "kept": "protected by shipped = true"}
 
 
 def test_list_details_label_a_version_that_runs_a_vendor_installer(cli_world_with_tool_and_registry: CliWorld) -> None:
@@ -134,8 +149,8 @@ def test_info_shows_everything_known_about_each_target(cli_world_with_tool_and_r
 
     assert result.code == 0
     assert "tool  1.0.0  outdated" in result.out and "versions: 1.0.0 (populated), 2.0.0 (available)" in result.out
-    assert "checksum: verified" in result.out and "receipts: 1.0.0" in result.out and "log:" in result.out
-    assert "alpha  -  available" in result.out and "registry versions: 1.0.0" in result.out and "follows: main/alpha" in result.out
+    assert "download checksum: verified" in result.out and "receipts: 1.0.0" in result.out and "log:" in result.out
+    assert "alpha  -  available" in result.out and "in source main: 1.0.0" in result.out and "follows: main/alpha" in result.out
 
 
 def test_info_reports_an_unknown_target_and_still_shows_the_others(cli_world_with_tool_and_registry: CliWorld) -> None:

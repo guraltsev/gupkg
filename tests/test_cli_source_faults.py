@@ -1,7 +1,7 @@
 """Cover what goes wrong around sources: damaged and incomplete copies, folders that others can change, broken links and failed first installs.
 
 Behaviour covered: a source never replaces gupkg itself; an elevated run takes no definition from a folder that standard users can
-change; ``cleanup`` relies on a copy only after reading it; ``pack -o`` calls nothing a copy that has no archive; a damaged copy falls
+change; ``cleanup`` relies on a copy only after reading it; ``pack -o`` completes a copy that has no archive; a damaged copy falls
 through to the next one; a link to a source that is gone or not connected is an error; a failed first install leaves nothing that
 blocks the next one; a bad published list or definition is a message and no crash.
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.cli import CliWorld
+from tests.support.cli import CliWorld, write_old_store
 from tests.support.engine import BASE_URL
 
 # A recipe with a checksum from a sidecar file.
@@ -66,7 +66,8 @@ def test_a_folder_never_replaces_gupkg_itself(cli_world: CliWorld, tmp_path: Pat
     run(cli_world, "install", "tool")
     copy_out(cli_world, tmp_path / "games").rename(tmp_path / "games" / "gupkg")
 
-    run(cli_world, "update", "gupkg")
+    # It has no recipe here, which is not "up to date".
+    assert "cannot look for updates" in run(cli_world, "update", "gupkg", code=2)
 
     assert text_of(cli_world, "gupkg") == "gupkg 1.0.0\n"
 
@@ -110,16 +111,16 @@ def test_cleanup_reads_the_copy_in_a_source_before_it_relies_on_it(cli_world: Cl
 
 
 @pytest.mark.process
-def test_a_list_of_files_without_the_archive_is_no_copy(cli_world: CliWorld, tmp_path: Path) -> None:
-    """``pack -o`` must not say "already there" about a version whose files are not there."""
+def test_a_list_of_files_without_the_archive_is_completed(cli_world: CliWorld, tmp_path: Path) -> None:
+    """``pack -o`` adds the archive, as after a run that was stopped between the two, and does not say "already there"."""
     cli_world.publish("tool", "1.0")
     run(cli_world, "install", "tool")
     package = copy_out(cli_world, tmp_path / "games")
     (package / "1.0" / "src" / "App.7z").unlink()
 
-    said = run(cli_world, "pkg", "pack", "tool", "-o", "games", code=3)
+    said = run(cli_world, "pkg", "pack", "tool", "-o", "games")
 
-    assert "has no App.7z" in said and "already in" not in said
+    assert "copied 1.0 to games" in said and "already in" not in said and (package / "1.0" / "src" / "App.7z").is_file()
 
 
 @pytest.mark.process
@@ -143,13 +144,11 @@ def test_missing_files_come_from_the_next_source_when_a_copy_is_damaged(cli_worl
 @pytest.mark.process
 def test_a_version_from_a_store_address_is_complete_in_a_new_source(cli_world: CliWorld, tmp_path: Path) -> None:
     """The archive beside a definition counts, although the definition names one in a store that is gone."""
-    # Arrange: pack in the older layout, install from there, and copy to a source.
-    cli_world.publish_shipped("tool", "1.0", files={"app.exe": "old"})
-    run(cli_world, "install", "tool")
+    # Arrange: a store of an older gupkg; install from there, and copy to a source.
+    write_old_store(cli_world, tmp_path / "Old", "tool", "1.0", {"app.exe": "old"})
     settings = cli_world.user / ".gupkg" / "settings.toml"
+    settings.parent.mkdir(parents=True)
     settings.write_text(f"schema = 5\n[store]\npaths = ['{tmp_path / 'Old'}']\n", encoding="utf-8")
-    run(cli_world, "pkg", "pack", str(cli_world.user / "tool" / "1.0"), "-o", str(tmp_path / "Old"))
-    run(cli_world, "uninstall", "tool", "--purge", "--yes")
     run(cli_world, "install", "tool")
     copy_out(cli_world, tmp_path / "new")
 
@@ -411,7 +410,7 @@ def test_editing_the_sources_says_what_it_leaves_undone(cli_world: CliWorld, tmp
     # Act and assert: the source is saved although its notes are not.
     with monkeypatch.context() as broken:
         broken.setattr("gupkg.cli.write_index", lambda *_: (_ for _ in ()).throw(OSError("read-only")))
-        assert "source sync games" in run(cli_world, "source", "add", "games", str(tmp_path / "games"))
+        assert "source pull games" in run(cli_world, "source", "add", "games", str(tmp_path / "games"))
     assert "games" in run(cli_world, "source", "list")
     assert "replace this list" in run(cli_world, "--settings", str(other), "source", "remove", "games")
 
@@ -446,8 +445,8 @@ def test_the_plan_of_a_first_install_agrees_with_the_run(cli_world: CliWorld) ->
 
 
 @pytest.mark.unit
-def test_the_sync_of_the_manager_reads_the_folders_too(cli_world: CliWorld, tmp_path: Path) -> None:
-    """The manager runs ``registry sync``: a package that somebody added to a folder is found after it."""
+def test_a_pull_notes_what_the_local_sources_hold_too(cli_world: CliWorld, tmp_path: Path) -> None:
+    """A package that somebody added to a local source is listed after a pull."""
     run(cli_world, "source", "remove", "main")
     run(cli_world, "source", "add", "games", str(tmp_path / "games"))
     version = tmp_path / "games" / "later" / "1.0"
@@ -455,6 +454,6 @@ def test_the_sync_of_the_manager_reads_the_folders_too(cli_world: CliWorld, tmp_
     (version / "pkg.toml").write_text("format = 2\n", encoding="utf-8")
     (version / "src" / "App.7z").write_bytes(b"x")
 
-    run(cli_world, "registry", "sync")
+    run(cli_world, "source", "pull")
 
     assert "later" in run(cli_world, "list", "--available")

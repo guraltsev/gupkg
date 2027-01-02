@@ -63,6 +63,8 @@ SCHEMA_4_REFUSAL = (
 OFFICIAL_REGISTRY_SOURCE = "https://github.com/guraltsev/gupkg-registry.git"
 # A valid registry name.
 _REGISTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The values of ``install.keep_sources`` that name no source, so that no source may have these names.
+KEEP_NONE, KEEP_ROOT = "none", "root"
 
 
 class SettingsError(ValueError):
@@ -106,6 +108,13 @@ def _boolean(value: Any) -> bool:
     if not isinstance(value, bool):
         raise ValueError("must be true or false")
     return value
+
+
+def _place_to_keep(value: Any) -> str:
+    """Accept ``none``, ``root`` or what can be the name of a source; whether there is one of that name only the merged settings know."""
+    if not isinstance(value, str) or not _REGISTRY_NAME.fullmatch(value):
+        raise ValueError(f"must be {KEEP_NONE}, {KEEP_ROOT} or the name of a source")
+    return value.casefold() if value.casefold() in (KEEP_NONE, KEEP_ROOT) else value
 
 
 def relative_folder(value: Any) -> str:
@@ -182,7 +191,7 @@ _SCHEMA: dict[str, Any] = {
     "cleanup": {"auto": _boolean},
     "ui": {"color": _choice("auto", "always", "never")},
     "hooks": {"allow_vendor_installers": _boolean},
-    "install": {"record_manifest": _boolean},
+    "install": {"keep_sources": _place_to_keep, "record_manifest": _boolean},
     "adopt": {"shortcut_prefix": relative_folder},
     "store": {"paths": _folders},
 }
@@ -201,7 +210,7 @@ _DOCS: dict[str, str] = {
     ),
     "integration.bin": "Folder that holds the command shims of the root's programs (put it on PATH).",
     "integration.integrate": (
-        "\"full\" or \"none\". \"none\": touch neither the registry (PATH, environment) nor the Start Menu,\n"
+        "\"full\" or \"none\". \"none\": touch neither the Windows registry (PATH, environment) nor the Start Menu,\n"
         "e.g. for a root on a stick."
     ),
     "adopt.shortcut_prefix": (
@@ -209,8 +218,13 @@ _DOCS: dict[str, str] = {
         "(never a full path). Empty means none. `gupkg pkg adopt --prefix FOLDER` overrides it for one call."
     ),
     "store.paths": (
-        "Folders that keep packed versions (`gupkg pkg pack`), searched in this order by `gupkg install` and `gupkg update`,\n"
-        "e.g. ['D:\\GameStore', '%USERPROFILE%\\Archive']. A path that is not absolute starts at the root. Empty: no store."
+        "Older form of local sources (`gupkg source add` is the present one): folders, searched in this order by install and update,\n"
+        "e.g. ['D:\\GameStore', '%USERPROFILE%\\Archive']. A path that is not absolute starts at the root."
+    ),
+    "install.keep_sources": (
+        "Where the downloads of a version are kept after it was installed: \"none\", \"root\" (the src folder of the version in this\n"
+        "root) or the name of a local source (the same version folder there). gupkg 1.1.29 and older refuse every\n"
+        "command while this line is in the file."
     ),
     "install.record_manifest": (
         "No effect any more: every install lists the files of App in App.files, so `gupkg verify` can notice changes.\n"
@@ -234,7 +248,7 @@ _NOT_IN_ROOT_FILE = ("roots",)
 
 @dataclass(frozen=True)
 class RegistryEntry:
-    """One configured source: a repository (a registry) or a folder with packed versions.
+    """One configured source: a remote address (called a registry in the code) or a local folder.
 
     Attributes
     ----------
@@ -618,7 +632,7 @@ def default_layer(mode: str) -> Layer:
             "cleanup": {"auto": False},
             "ui": {"color": "auto"},
             "hooks": {"allow_vendor_installers": True},
-            "install": {"record_manifest": True},
+            "install": {"keep_sources": KEEP_NONE, "record_manifest": True},
             "adopt": {"shortcut_prefix": ""},
             "store": {"paths": []},
         },

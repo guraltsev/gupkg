@@ -2,7 +2,7 @@
 
 The browser lists every package of the run's root (name, version, status, where its recipe comes from). Up and Down move, Enter opens the package view, ``/`` filters by text,
 and the operations are keys: update (``u``: look at the vendor, download and switch; every listed installed package with ``U``), look for updates
-without changing anything (``c``, every listed installed package with ``C``), verify (``v``), install or repair (``i``), uninstall (``x``), logs (``l``), toggle the registry's packages that are not installed (``a``; one this mode cannot install is marked ``system only`` or ``user only``), synchronise the registry (``s``), reload (``r``). Opening a package, running an operation
+without changing anything (``c``, every listed installed package with ``C``), verify (``v``), install or repair (``i``), uninstall (``x``), logs (``l``), toggle the packages of the sources that are not installed (``a``; one this mode cannot install is marked ``system only`` or ``user only``), pull the sources (``s``), reload (``r``). Opening a package, running an operation
 and coming back never restarts the program: the browser stays below, so its filter and selection are kept, and it reloads the inventory after a run.
 
 Usage and API
@@ -31,7 +31,7 @@ from gupkg_ui.screens.frame import FrameScreen
 from gupkg_ui.screens.logview import LogScreen
 from gupkg_ui.screens.package import PackageScreen
 
-from ..batch import UPDATABLE, load_inventory
+from ..batch import UPDATABLE, left_out, load_inventory
 
 
 class BrowserScreen(PackageActions, FrameScreen):
@@ -61,7 +61,7 @@ class BrowserScreen(PackageActions, FrameScreen):
         Binding("u", "update", "Update"), Binding("U", "update_all", "Update all"), Binding("c", "look", "Look for updates"),
         Binding("C", "look_all", "Look for updates of all"), Binding("v", "verify", "Verify"),
         Binding("i", "install", "Install"), Binding("x", "uninstall", "Uninstall"), Binding("l", "logs", "Logs"),
-        Binding("a", "available", "Available"), Binding("s", "sync_registry", "Sync registry"), Binding("r", "reload", "Reload"),
+        Binding("a", "available", "Available"), Binding("s", "sync_registry", "Pull the sources"), Binding("r", "reload", "Reload"),
     ]
 
     def __init__(self) -> None:
@@ -81,11 +81,11 @@ class BrowserScreen(PackageActions, FrameScreen):
         Returns
         -------
         str
-            The hint line; it points at the registry download when none was downloaded.
+            The hint line; it points at the pull when a remote source was never pulled.
         """
         shown = "a hide" if self.available else "a avail"
         if getattr(self.app, "registry_unsynced", False):
-            return f"s DOWNLOAD THE REGISTRY  {shown}  u update  c look only  ? help  q quit"
+            return f"s PULL THE SOURCES  {shown}  u update  c look only  ? help  q quit"
         return f"Enter open  u update  U all  c look only  v verify  {shown}  ? help  q quit"
 
     def status_text(self) -> str:
@@ -126,7 +126,7 @@ class BrowserScreen(PackageActions, FrameScreen):
             self.error = None
         except Exception as error:  # noqa: BLE001 - every failure of the read is shown, never dropped
             self.error = self.app.report_problem("package list unreadable", error)
-        # Refresh the registry state and the table, and point a new user at the registry download once.
+        # Refresh the registry state and the table, and point a new user at the pull once.
         self.loaded = True
         await self.app.read_registry()
         self.app.set_inventory(self.rows, self.error)
@@ -134,8 +134,8 @@ class BrowserScreen(PackageActions, FrameScreen):
         if self.app.registry_unsynced and not self.hinted:
             self.hinted = True
             self.notify(
-                "The registry is not downloaded yet. Press s to download it, then a to list its packages and i to install one.",
-                title="Registry", timeout=15, markup=False,
+                "A remote source was not pulled yet. Press s to pull it, then a to list its packages and i to install one.",
+                title="Sources", timeout=15, markup=False,
             )
 
     def _visible(self) -> list[PackageRow]:
@@ -155,7 +155,7 @@ class BrowserScreen(PackageActions, FrameScreen):
         for row in self._visible():
             newer = f" → {row.newest_known}" if row.status == "outdated" and row.newest_known else ""
             cells.append((row.target, (
-                literal(row.name, limit=60), literal(row.version or "-", limit=30),
+                literal(row.name, limit=60), literal(row.version_word, limit=30),
                 literal(row.status_word + newer + (f" ({row.restriction})" if row.restriction else ""), limit=60), literal(row.following or "-", limit=60),
             )))
 
@@ -270,6 +270,7 @@ class BrowserScreen(PackageActions, FrameScreen):
     def action_look_all(self) -> None:
         """Look for new versions of every listed installed package; nothing is downloaded or changed."""
         rows = self._installed()
+        self._say_left_out()
         if rows:
             self.start_look(rows)
         else:
@@ -283,10 +284,16 @@ class BrowserScreen(PackageActions, FrameScreen):
     def action_update_all(self) -> None:
         """Update every listed installed package: each one's vendor is asked, and one confirmation covers them all."""
         rows = self._installed()
+        self._say_left_out()
         if rows:
             self.start_update(rows)
         else:
             self.notify("No installed package that is not broken is listed.", markup=False)
+
+    def _say_left_out(self) -> None:
+        """Name the listed packages that U and C pass over although they may be installed."""
+        for line in left_out(self._visible()):
+            self.notify(line, severity="warning", markup=False)
 
     def _installed(self) -> list[PackageRow]:
         """Return the listed packages an update or a look acts on: installed and not broken (a broken one needs repair first)."""
@@ -324,12 +331,14 @@ class BrowserScreen(PackageActions, FrameScreen):
         self.app.push_screen(LogScreen(info.log, Path(row.path) if row.path else None, row.name))
 
     def action_sync_registry(self) -> None:
-        """Download the registries, so that ``a`` has packages to show."""
+        """Pull the sources, so that ``a`` has packages to show."""
         self.start_registry_sync()
 
     def action_available(self) -> None:
-        """Show or hide the registry's packages that are not installed."""
+        """Show or hide the packages of the sources that are not installed."""
         self.available = not self.available
+        if self.available and self.app.registry_unsynced:
+            self.notify("A remote source was not pulled yet, so its packages are not listed. Press s to pull it.", severity="warning", markup=False)
         self.reload()
 
     def action_reload(self) -> None:

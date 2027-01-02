@@ -108,9 +108,9 @@ def test_the_readme_lists_every_subcommand_of_the_groups() -> None:
     """The README reference names every action of `registry`, `source`, `settings`, `pkg` and `self`."""
     block = _reference_block((ROOT / "README.md").read_text(encoding="utf-8"))
     expected = {
-        "registry": "sync|status|list|add|remove", "settings": "show|path|init|set KEY VALUE",
-        "source": "list|status|sync|add|set|move|rename|remove",
-        "pkg": "new|adopt|check|pack|log|accept|persist|pin|launchers|bundle|export", "self": "status|repair|update",
+        "registry": "pull|status|list|add|remove", "settings": "show|path|init|set KEY VALUE",
+        "source": "list|status|pull|add|set|move|rename|remove",
+        "pkg": "new|adopt|check|pack|backup|log|persist|pin|launchers|bundle|export", "self": "status|repair|update",
     }
 
     for group, actions in expected.items():
@@ -129,6 +129,23 @@ def test_the_readme_runs_no_removed_command() -> None:
                 inside = not inside
             elif inside and re.match(rf"\s*(gupkg|python -m gupkg) .*\b({'|'.join(removed)})\b", line):
                 pytest.fail(f"{document.name} runs a removed command: {line.strip()}")
+
+
+def test_the_cookbook_command_for_a_program_that_is_there_writes_beside_its_files(cli_world: CliWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``pkg new`` writes into the current folder unless it is told where the root is, so the recipe has to say it."""
+    section = (ROOT / "_docs" / "cookbook.md").read_text(encoding="utf-8").split("## Adopt a program you already have")[1].split("\n## ")[0]
+    words = re.search(r"`gupkg (pkg new [^`]*)`", section).group(1).split()
+    (cli_world.user / "notepad2" / "4.2" / "App").mkdir(parents=True)
+    (cli_world.user / "notepad2" / "4.2" / "App" / "Notepad2.exe").write_bytes(b"MZ")
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+
+    written = cli_world.cli(*(word.replace("%USERPROFILE%\\opt", str(cli_world.user)) for word in words))
+    recipe = cli_world.user / "notepad2" / "4.2" / "pkg.toml"
+
+    assert written.code == 0 and recipe.is_file() and not list((tmp_path / "elsewhere").iterdir()), written
+    recipe.write_text(re.sub(r"(?ms)^\[source\].*?^\n", "", recipe.read_text(encoding="utf-8")), encoding="utf-8")
+    assert cli_world.cli("install", "notepad2").code == 0
 
 
 def test_no_finished_issue_is_left_in_the_open_folder() -> None:

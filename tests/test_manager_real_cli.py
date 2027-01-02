@@ -61,6 +61,14 @@ def test_update_all_without_yes_and_without_a_terminal_changes_nothing(real_worl
     assert real_world_with_alpha_and_beta.active("alpha") == "1.0.0"
 
 
+def test_the_purge_question_shows_what_the_real_cli_says_would_be_lost(real_world_with_alpha_and_beta: RealWorld) -> None:
+    """Without ``--yes`` nothing is deleted, and the facts come from a real ``gupkg uninstall --purge --plan``."""
+    done = real_world_with_alpha_and_beta.run("gupkg-manager", "uninstall", "beta", "--purge")
+
+    assert done.returncode == 5 and real_world_with_alpha_and_beta.active("beta") == "1.0.0"
+    assert "could not be looked up" not in done.stdout and "1.0.0 " in done.stdout and "a data folder" in done.stdout, done.stdout
+
+
 def test_json_is_one_document_with_the_cli_head(real_world_with_alpha_and_beta: RealWorld) -> None:
     """Standard output is one parseable document; the run's text is on standard error."""
     done = real_world_with_alpha_and_beta.run("gupkg-manager", "update", "--all", "--yes", "--json")
@@ -94,7 +102,7 @@ def test_cleanup_ends_an_update_only_with_the_setting(tmp_path: Path, auto: bool
     document = json.loads(done.stdout)
     made = [call for call in document["calls"] if "cleanup" in call["argv"]]
     assert done.returncode == 0 and len(made) == cleanup_calls
-    assert ("cleaned" in {item["status"] for item in document["results"]}) is auto
+    assert ("nothing-to-remove" in {item["status"] for item in document["results"]}) is auto
 
 
 def test_a_package_folder_with_shell_characters_is_refused_alone(tmp_path: Path) -> None:

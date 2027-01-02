@@ -39,11 +39,12 @@ GROUP_TITLES = {
     FAILED: "Failed", REPAIR: "Needs repair", NOT_DONE: "Not done", CHANGED: "Changed", DOWNLOADED: "Downloaded, not switched",
 }
 # The statuses of a success that changed the machine; the word is the status itself.
-CHANGING = frozenset({"updated", "installed", "switched", "repaired", "uninstalled", "cleaned", "linked", "unlinked", "copied", "purged", "packed", "accepted", "persisted"})
+CHANGING = frozenset({"updated", "installed", "switched", "repaired", "uninstalled", "cleaned", "linked", "unlinked", "copied", "moved", "purged", "packed", "persisted"})
 # The words of the other statuses, where the status itself is not plain English.
 WORDS = {
     "up-to-date": "up to date", "update-available": "update available", "not-installed": "not installed",
     "unhealthy": "needs repair", "prepared": "downloaded, not switched", "cancelled": "not confirmed", "locked": "left alone (in use)",
+    "active-unknown": "left alone: not known which version is in use, see `gupkg cleanup NAME`",
 }
 # The longest text taken from an entry field.
 LIMIT = 300
@@ -58,7 +59,7 @@ class Outcome:
     group : str
         One of the group constants (``failed``, ``changed``, ``unchanged`` ...).
     words : str
-        What happened, in words (``updated``, ``up to date``, ``refused (no checksum)``).
+        What happened, in words (``updated``, ``up to date``, ``refused (no download checksum)``).
     mark : str
         ``ok``, ``fail`` or ``skip``: the mark a renderer draws before the words.
     """
@@ -86,7 +87,7 @@ def outcome(entry: Mapping[str, Any]) -> Outcome:
     >>> outcome({"ok": True, "status": "up-to-date"})
     Outcome(group='unchanged', words='up to date', mark='ok')
     >>> outcome({"ok": False, "status": "skipped", "error": {"code": "checksum-missing"}}).words
-    'refused (no checksum)'
+    'refused (no download checksum)'
     >>> outcome({"ok": False, "status": "failed"}).group
     'failed'
     """
@@ -97,12 +98,12 @@ def outcome(entry: Mapping[str, Any]) -> Outcome:
     # What was not done says why: a download nothing vouched for, a stop request, a question nobody confirmed, a lock.
     if status == "skipped":
         if error.get("code") == "checksum-missing":
-            return Outcome(NOT_DONE, "refused (no checksum)", "skip")
+            return Outcome(NOT_DONE, "refused (no download checksum)", "skip")
         if error.get("code") == "installer-not-allowed":
             return Outcome(NOT_DONE, "not downloaded (vendor installers are not allowed)", "skip")
         return Outcome(NOT_DONE, "skipped (stopped)", "skip")
     if status == "refused":
-        return Outcome(NOT_DONE, "refused (no checksum)", "skip")
+        return Outcome(NOT_DONE, "refused (no download checksum)", "skip")
     if status in ("cancelled", "locked"):
         return Outcome(NOT_DONE, WORDS[status], "skip")
 
@@ -249,6 +250,48 @@ def summary_lines(entries: Sequence[Mapping[str, Any]], run_warnings: Sequence[s
     return lines or ["nothing to do"]
 
 
+def packages_text(count: int) -> str:
+    """Return a number of packages in words.
+
+    Parameters
+    ----------
+    count : int
+        The number.
+
+    Returns
+    -------
+    str
+        The words.
+
+    Examples
+    --------
+    >>> packages_text(1), packages_text(2)
+    ('1 package', '2 packages')
+    """
+    return f"{count} package{'' if count == 1 else 's'}"
+
+
+def last_check_text(check: Mapping[str, Any]) -> str:
+    """Return what the last look for updates of a package found, as ``gupkg info`` and the package view show it.
+
+    Parameters
+    ----------
+    check : mapping
+        The ``last_check`` of an info document.
+
+    Returns
+    -------
+    str
+        When it was, the version that was found and the outcome.
+
+    Examples
+    --------
+    >>> last_check_text({"checked": "2026-01-02T03:04:05Z", "found": "2.0", "outcome": "newer"})
+    '2026-01-02T03:04:05Z, found 2.0 (newer)'
+    """
+    return f"{check.get('checked', '?')}, found {check.get('found', '?')} ({check.get('outcome', '?')})"
+
+
 def count_words(entries: Sequence[Mapping[str, Any]]) -> str:
     """Return what a batch did, counted in words (``2 updated, 1 up to date, 1 unverified``), for a status line.
 
@@ -279,7 +322,7 @@ def count_words(entries: Sequence[Mapping[str, Any]]) -> str:
         key = (order.index(result.group), result.words)
         counts[key] = counts.get(key, 0) + 1
         # A download that went through without a checksum is counted once more.
-        if any("without a checksum" in str(text) for text in _warnings(entry)):
+        if any("without a download checksum" in str(text) for text in _warnings(entry)):
             counts[(len(order), "unverified")] = counts.get((len(order), "unverified"), 0) + 1
     return ", ".join(f"{counts[key]} {key[1]}" for key in sorted(counts, key=lambda key: key[0])) or "nothing to do"
 
@@ -317,11 +360,11 @@ _COLUMN = re.compile(r" *\S+ {2,}")
 
 
 def _text(value: Any, limit: int) -> str:
-    """Return *value* as one cleaned line of at most *limit* characters; anything that is not text is empty."""
+    """Return *value* as one cleaned line of at most *limit* characters, cut after a word; anything that is not text is empty."""
     if not isinstance(value, str):
         return ""
     text = clean_line(value).replace("\n", " ").strip()
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return text if len(text) <= limit else (text[: limit - 1].rpartition(" ")[0] or text[: limit - 2]) + " …"
 
 
 def _warnings(entry: Mapping[str, Any]) -> list[str]:

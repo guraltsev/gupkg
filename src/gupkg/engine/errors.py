@@ -43,6 +43,7 @@ from ..selfmgmt.elevation import UntrustedLocationError
 from ..services.hooks import HookError
 from ..services.http import HttpError
 from ..services.prepare import PrepareError
+from ..services.target import TargetError
 from ..services.track import ChecksumDiscoveryError, TrackError
 from ..services.unpack import UnpackError
 from ..system.port import ProcessFailed, ProcessNotAllowed
@@ -75,6 +76,7 @@ _TABLE: tuple[tuple[type[BaseException], str, int | None], ...] = (
     (ManifestError, "invalid-package", EXIT_USER),
     (HookError, "hook-error", EXIT_FAILED),
     (UnpackError, "unpack-failed", EXIT_FAILED),
+    (TargetError, "cannot-write", EXIT_FAILED),
     (PrepareError, "prepare-failed", EXIT_FAILED),
     (ChecksumDiscoveryError, "checksum-discovery", EXIT_FAILED),
     (TrackError, "track-failed", EXIT_FAILED),
@@ -103,14 +105,16 @@ def describe(error: BaseException) -> tuple[int, dict[str, Any]]:
     Returns
     -------
     tuple
-        The exit code of design 10.1 and a mapping with ``code`` and ``message`` plus whatever the exception
+        The exit code of design 10.1 and a mapping with ``code`` and ``message`` (with the notes of the exception) plus whatever it
         carries (``url`` and ``skippable`` of a checksum refusal, ``hint``).
     """
     for kind, code, exit_code in _TABLE:
         if isinstance(error, kind):
-            data: dict[str, Any] = {"code": code, "message": redact_text(str(error))}
+            message = "; ".join((str(error).rstrip("."), *error.__notes__)) + "." if getattr(error, "__notes__", None) else str(error)
+            data: dict[str, Any] = {"code": code}
             if isinstance(error, ChecksumError):
                 data.update(error.to_data())
+            data["message"] = redact_text(message)
             hint = getattr(error, "hint", None)
             if hint:
                 data["hint"] = hint

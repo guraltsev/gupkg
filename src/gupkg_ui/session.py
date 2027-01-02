@@ -131,6 +131,8 @@ class BatchOutcome:
     -------
     logs
         Return the log files the entries name, without repeats.
+    summary
+        Return the closing summary of the batch.
 
     Attributes
     ----------
@@ -145,6 +147,10 @@ class BatchOutcome:
         Whether the person asked to stop.
     calls : list of CallResult
         The calls that were made, in order.
+    warnings : list of str
+        The warnings of the runs themselves, not of a package.
+    failed : int
+        The highest exit code of the failed calls that name no package (a pull of the sources), which have no entry to say so.
     ok : bool
         Whether everything ran and succeeded.
     """
@@ -154,6 +160,19 @@ class BatchOutcome:
     exit_code: int = EXIT_OK
     cancelled: bool = False
     calls: list[CallResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    failed: int = EXIT_OK
+
+    def summary(self) -> list[str]:
+        """Return the closing summary of the batch.
+
+        Returns
+        -------
+        list of str
+            The lines of ``summary_lines``; none for calls that name no package and had nothing to warn about: they ran, so
+            "nothing to do" would be wrong.
+        """
+        return summary_lines(self.entries, self.warnings) if self.entries or self.warnings or not self.calls else []
 
     @property
     def ok(self) -> bool:
@@ -341,9 +360,10 @@ class BatchSession:
 
         # The verdict is the last thing in the log: summary lines, extra lines, then the combined exit code.
         outcome.cancelled = outcome.cancelled or self.cancelled
-        outcome.exit_code = exit_code_of(outcome.entries, outcome.problems)
+        outcome.exit_code = max(exit_code_of(outcome.entries, outcome.problems), outcome.failed)
+        outcome.warnings = list(renderer.run_warnings)
         self._sink.lines(renderer.finish())
-        summary = summary_lines(outcome.entries, renderer.run_warnings) + [literal(item) for item in closing]
+        summary = outcome.summary() + [literal(item) for item in closing]
         if outcome.cancelled:
             summary.append("Stopped after the current package at your request.")
         self._sink.lines(verdict_lines(outcome.exit_code, summary, plain=not unicode, colour=self._colour))
@@ -417,5 +437,8 @@ class BatchSession:
         for target in step.targets:
             if target not in answered:
                 outcome.entries.append(synthetic_entry(target, operation, "failed", code, reason))
+        # A call that names no package said itself what failed; only when it did not is that reported here.
         if not step.targets and not entries and not result.ok:
-            outcome.entries.append(synthetic_entry("(no target)", operation, "failed", code, reason))
+            outcome.failed = max(outcome.failed, code)
+            if not renderer.run_warnings:
+                renderer.run_warnings.append(f"{literal(step.label)}: {literal(reason)}")

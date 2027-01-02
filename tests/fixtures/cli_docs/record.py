@@ -31,7 +31,7 @@ def package(root: Path, name: str, versions: tuple[str, ...]) -> None:
     for version in versions:
         folder = root / name / version
         (folder / "App").mkdir(parents=True)
-        (folder / "pkg.toml").write_text(f'format = 2\ndescription = "{name}"\n[source]\nshipped = true\n', encoding="utf-8")
+        (folder / "pkg.toml").write_text(f'format = 2\ndescription = "{name}"\n', encoding="utf-8")
         (folder / "App" / "app.exe").write_text("x", encoding="utf-8")
 
 

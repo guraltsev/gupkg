@@ -249,7 +249,7 @@ class RunScreen(FrameScreen):
         # Record the verdict, show it in the status line and clear the live progress line.
         self.outcome = outcome
         self.app.last_outcome = outcome
-        # A call that names no package (a registry sync) returns no entries: it finished, it did not have "nothing to do".
+        # A call that names no package (a pull of the sources) returns no entries: it finished, it did not have "nothing to do".
         done = count_words(outcome.entries) if outcome.entries or not outcome.calls else ""
         verdict = "Finished" if outcome.ok else f"Failed (exit code {outcome.exit_code})"
         self.set_state(f"{verdict}: {done}" if done else verdict)

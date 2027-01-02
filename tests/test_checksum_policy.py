@@ -178,6 +178,7 @@ GATE = [
     pytest.param(None, None, "http://example.org/a", "refuse", id="missing-http-no-flag"),
     pytest.param(None, SKIPPED_CLI, "http://example.org/a", "refuse", id="missing-http-flag"),
     pytest.param(None, SKIPPED_CLI, "file:///C:/a.zip", "refuse", id="missing-file-url-flag"),
+    pytest.param(None, SKIPPED_SETTING, "file:///C:/a.zip", "refuse", id="missing-file-url-setting"),
     pytest.param(None, SKIPPED_CLI, "https://good@evil/a", "refuse", id="missing-userinfo-flag"),
 ]
 
@@ -191,6 +192,7 @@ def test_the_gate_applies_the_rows_of_the_policy_table(expected: str | None, ski
             check_before_download(url, expected, skip)
         assert raised.value.skippable is (outcome == "refuse-skippable")
         assert ("run this command again with --skip-checksum" in str(raised.value)) is (outcome == "refuse-skippable")
+        assert ("the flag was given" in str(raised.value)) is (outcome == "refuse" and skip == SKIPPED_CLI)
         assert raised.value.to_data()["code"] == "checksum-missing" and raised.value.to_data()["url"] == redact_url(url)
         assert "good" not in raised.value.to_data()["url"] and "good" not in raised.value.to_data()["message"]
         return

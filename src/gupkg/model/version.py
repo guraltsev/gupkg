@@ -50,6 +50,10 @@ ARCHIVE_NAME = "App.7z"
 SRC_NAME = "src"
 # In a source: the proof that the archive beside it was packed correctly, with its checksum.
 CERTIFICATE_NAME = "App.certificate"
+# In ``src``: the notes about downloads that were saved there.
+SAVED_NAME = "saved.toml"
+# The list of the program files of a version, which is also that of the archive beside it.
+LOG_NAME = "App.files"
 # What marks a version that somebody changed on purpose, as in ``2.0.local.1``: a source offers it only to who names it.
 _OWN_VERSION = ".local."
 
@@ -260,7 +264,7 @@ def split_version(version: str) -> tuple[str, str]:
 
 
 def is_own_version(name: str) -> bool:
-    """Return whether a version is a changed copy that somebody made, which is never installed without being named.
+    """Return whether a version is the user's own, such as a changed copy; it is never taken without being named, wherever it is.
 
     Parameters
     ----------

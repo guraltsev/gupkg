@@ -11,7 +11,8 @@
     that root use to find the installed gupkg.
 
     User scope: the ZIP is unpacked to a staging folder and its install.cmd runs from there, not elevated; gupkg copies the
-    version directory into %USERPROFILE%\opt\gupkg\<version> and the staging folder can be deleted afterwards.
+    version directory into %USERPROFILE%\opt\gupkg\<version>, and _check_updates, with which it looks for its own updates, beside
+    it (also when an older bootstrap left it out); the staging folder can be deleted afterwards.
 
     System scope: the script must be run by an administrator in an elevated PowerShell. It creates C:\opt owned by
     Administrators and writable by nobody else (or refuses when an existing C:\opt is not like that), unpacks the ZIP

@@ -98,7 +98,7 @@ class Scope:
         Refuse, in system mode, a *path* that standard users can change: the one trust check of an
         elevated run (T1, D19).
     source_name
-        Return the name of a folder source.
+        Return the name of a local source.
     package_dir
         Return the package root of *name* in this scope's root.
     package_log_dir
@@ -134,11 +134,11 @@ class Scope:
         The machine boundary that ``require_trusted`` asks; not part of the scope's identity. A system-mode scope without
         one refuses every location, because it cannot judge it.
     stores : tuple of Path
-        The folders that keep packed versions, in the order they are searched (the folder sources, or ``[store] paths``).
+        The folders that keep packed versions, in the order they are searched (the local sources, or ``[store] paths``).
     offline_stores : tuple of Path
         The configured stores that could not be reached when the run started (``gupkg.catalog.stores.connect_stores``).
     store_names : tuple of (Path, str)
-        The names of the folder sources; ``source_name`` looks one up.
+        The names of the local sources; ``source_name`` looks one up.
     only_source : str or None
         The one source that this run may take new versions from (``--from``).
     """
@@ -158,7 +158,7 @@ class Scope:
     only_source: str | None = None
 
     def source_name(self, store: Path) -> str:
-        """Return the name of the folder source at *store*.
+        """Return the name of the local source at *store*.
 
         Parameters
         ----------

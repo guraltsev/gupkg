@@ -12,22 +12,28 @@ Usage and API
 -------------
 ``read_install_record(package_path)`` returns a ``RecordRead`` with the record or the
 reason it could not be used. ``write_install_record(package_path, record)`` replaces the
-file atomically.
+file atomically. ``why_maybe_installed(local, read)`` says why a package without ``current`` may be in use all the same;
+``mark_uninstalled(package_path)`` and ``clear_uninstalled(package_path)`` write and delete the file that says it is not.
 
 Implementation Approach
 -----------------------
 The text-to-data conversion lives in ``gupkg.model.state`` (pure); this module adds the
 file access and the link checks, and writes through the single TOML writer of
 ``gupkg.tomlio``.
+
+An uninstalled package keeps its record, and a package whose ``current`` was lost has the same one when nothing was integrated.
+The empty file ``.gupkg\\state\\uninstalled`` tells them apart. It counts only while it is not older than the record: a gupkg that
+does not know it may have installed the package again. The record gets no key for it, because 1.1.29 refuses a key that it does not know.
 """
 
 from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
+from contextlib import suppress
 from pathlib import Path
 
-from ..model.state import InstallRecord, RecordError, install_record_to_data, parse_install_record
+from ..model.state import InstallRecord, LocalState, RecordError, install_record_to_data, parse_install_record
 from ..tomlio import read_toml, write_toml
 from .local import DATA_DIR_NAME, is_reparse_point
 
@@ -125,3 +131,102 @@ def write_install_record(package_path: Path, record: InstallRecord) -> Path:
             raise ValueError(f"{entry} is a link; refusing to write the install record through it")
     write_toml(path, install_record_to_data(record))
     return path
+
+
+def uninstalled_path(package_path: Path) -> Path:
+    """Return the file that says that a package is not installed.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+
+    Returns
+    -------
+    Path
+        ``<package>\\.gupkg\\state\\uninstalled``, whether or not it exists.
+    """
+    return Path(package_path) / DATA_DIR_NAME / "state" / "uninstalled"
+
+
+def mark_uninstalled(package_path: Path) -> None:
+    """Note that a package is not installed. Call it after the install record was written.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root, in which ``current`` is missing.
+
+    Raises
+    ------
+    ValueError
+        If the file or a folder above it is a link, so nothing is written through it.
+    OSError
+        If the file cannot be written.
+    """
+    path = uninstalled_path(package_path)
+    for entry in (path.parent.parent, path.parent, path):
+        if is_reparse_point(entry):
+            raise ValueError(f"{entry} is a link; refusing to write through it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+
+
+def clear_uninstalled(package_path: Path) -> None:
+    """Take the note back, before ``current`` is made. That it cannot be deleted is no reason to stop: the new install record outdates it.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+    """
+    path = uninstalled_path(package_path)
+    with suppress(OSError):
+        if not is_reparse_point(path.parent.parent) and not is_reparse_point(path.parent):
+            path.unlink(missing_ok=True)
+
+
+def why_maybe_installed(local: LocalState, read: RecordRead) -> str | None:
+    """Return why a package without ``current`` may be in use all the same.
+
+    Parameters
+    ----------
+    local : LocalState
+        What is in the package root.
+    read : RecordRead
+        Its install record.
+
+    Returns
+    -------
+    str or None
+        The reason, or ``None`` when ``current`` is there, when the package was uninstalled, and when it was never installed.
+    """
+    if local.current.status != "absent" or read.problem is not None:
+        return None
+    record, lost = read.record, '"current" is missing'
+    if record is not None and record.effects:
+        return f"{lost}, although the install record says that the package is installed"
+    if _is_uninstalled(local.path):
+        return None
+    if record is not None:
+        return f"{lost}, and nothing says that the package was uninstalled"
+
+    # What an installation leaves besides the record: a receipt in the version folder, and its log.
+    used = any(state.populated for state in local.versions) and (
+        any((state.path / "App.info").is_file() for state in local.versions)
+        or any(True for word in ("install", "update", "switch") for _ in (local.path / DATA_DIR_NAME / "logs").glob(f"*-{word}.log"))
+    )
+    return f"{lost}, and so is the install record, but the package was installed once" if used else None
+
+
+# --- supporting helpers ---
+
+
+def _is_uninstalled(package_path: Path) -> bool:
+    """Return whether the note is there and no record was written after it."""
+    try:
+        marked = uninstalled_path(package_path).stat().st_mtime_ns
+        path = record_path(package_path)
+        return not path.exists() or path.stat().st_mtime_ns <= marked
+    except OSError:
+        return False

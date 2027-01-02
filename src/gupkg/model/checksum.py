@@ -51,7 +51,7 @@ VERIFIED = "verified"  # the download matched a declared hash or a pinned commit
 SKIPPED_CLI = "skipped-cli"  # the call carried the bare ``--skip-checksum`` flag
 SKIPPED_SETTING = "skipped-setting"  # the setting ``checksum.missing = "install"`` applied
 USER_APPROVED = "user-approved"  # the user approved an unverified install when asked
-VERIFIED_FILES = "verified-files"  # every unpacked file is one that a published file log names (issue 041 section 6)
+VERIFIED_FILES = "verified-files"  # every unpacked file is one that a published file list names (issue 041 section 6)
 REGISTRY_FINGERPRINT = "registry-fingerprint"  # the registry's own fingerprint matched (nothing downloaded)
 ORIGIN_NOT_VERIFIED = "origin-not-verified"  # an install whose origin was never verified (nothing downloaded)
 
@@ -639,11 +639,40 @@ class ChecksumRecord:
 
 # The warning shown for each unverified decision.
 _NOTES = {
-    SKIPPED_CLI: "installed without a checksum (--skip-checksum)",
-    SKIPPED_SETTING: "installed without a checksum (checksum.missing = \"install\")",
-    USER_APPROVED: "installed without a checksum (approved by the user)",
+    SKIPPED_CLI: "installed without a download checksum (--skip-checksum)",
+    SKIPPED_SETTING: "installed without a download checksum (checksum.missing = \"install\")",
+    USER_APPROVED: "installed without a download checksum (approved by the user)",
     ORIGIN_NOT_VERIFIED: "origin not verified",
 }
+
+
+# Who let a download go on that nothing vouches for.
+_ALLOWED_BY = {
+    SKIPPED_CLI: "--skip-checksum was given",
+    SKIPPED_SETTING: "the setting checksum.missing = \"install\" allows it",
+    USER_APPROVED: "you allowed it",
+}
+
+
+def allowed_by(decision: str) -> str:
+    """Return who let an unverified download go on, in words that follow "because".
+
+    Parameters
+    ----------
+    decision : str
+        One of ``SKIP_DECISIONS``.
+
+    Returns
+    -------
+    str
+        The words; an unknown decision is named as it is.
+
+    Examples
+    --------
+    >>> allowed_by(SKIPPED_CLI)
+    '--skip-checksum was given'
+    """
+    return _ALLOWED_BY.get(decision, decision)
 
 
 def unverified_note(decision: str) -> str | None:
@@ -668,7 +697,7 @@ def unverified_note(decision: str) -> str | None:
     >>> unverified_note("verified") is None
     True
     >>> unverified_note("skipped-cli")
-    'installed without a checksum (--skip-checksum)'
+    'installed without a download checksum (--skip-checksum)'
 
     Edge cases:
 
@@ -975,11 +1004,11 @@ def _missing(url: str, skip: str | None) -> ChecksumMissing:
             f"{SKIP_FLAG} to install it unverified.",
             url, skippable=True,
         )
-    # Any other address can never be skipped, so the message says so (and notes a flag that was given).
-    reason = "the flag was given, but " if skip is not None else ""
+    # Any other address can never be skipped. Only who gave the flag is told about it: the setting allows a skip too.
+    reason = (f"the flag was given, but {SKIP_FLAG} works only for https:// addresses" if skip == SKIPPED_CLI
+              else "a download without one is taken only from an https:// address")
     return ChecksumMissing(
-        f"{_shown(url)} has no SHA-256, and {reason}{SKIP_FLAG} works only for https:// addresses, so this download "
-        "is refused. Add a sha256 to the version's pkg.toml.",
+        f"{_shown(url)} has no SHA-256, and {reason}, so this download is refused. Add a sha256 to the version's pkg.toml.",
         url, skippable=False,
     )
 

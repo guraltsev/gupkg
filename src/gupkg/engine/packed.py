@@ -1,20 +1,22 @@
-"""Keep the files of a version as ``App.7z``: pack them, unpack them, and decide which of two copies is deleted.
+"""Keep the files of a version as ``App.7z``: pack them, unpack them, and delete an ``App`` that can be had again.
 
-A version folder holds its files as ``App`` (ready), as ``App.7z`` (packed), or not at all. Packing changes that form and nothing else;
-``pkg.toml`` stays as it is.
+A version folder holds its files as ``App`` (ready), as ``App.7z`` (packed), as both, or not at all. ``pkg.toml`` stays as it is.
 
 Usage and API
 -------------
-``pack_app(...)`` writes ``src\\App.7z`` and deletes nothing. ``unpack_app(...)`` makes ``App`` from it and deletes nothing.
-``settle_copies(...)`` and ``drop_app(...)`` are the only code that deletes a version's files while gupkg keeps the version: the first
-deletes the copy that is not needed of two good ones, the second an ``App`` that the vendor still has. ``dictionary_size`` and ``list_app`` are shared with ``gupkg.packing``.
+``pack_app(...)`` writes ``src\\App.7z`` and ``unpack_app(...)`` makes ``App`` from it; neither deletes the other copy. ``drop_app(...)``
+is the only code that deletes the files of a version that gupkg keeps. ``require_installed_files(...)`` refuses what is not the
+vendor's, and ``advice(...)`` names the ways out. ``warn_about_markers(...)`` says what an archive of the version lacks.
 
 Implementation Approach
 -----------------------
-Both copies are judged against one log (``gupkg.engine.filelog``). An archive is *proven* when 7-Zip has read all of it without an
-error and the sizes and CRC-32 it lists are those of the log; ``App`` is not read for that. The receipt keeps the proof with the
-archive's size and time and the hash of the log, so that it lapses when either file changes. An unpacked ``App`` is compared with the
-log by SHA-256 before it gets its name.
+One version name means one set of files. So an archive is made only of files that the name stands for, and one with other files is never
+replaced. Both copies are judged against one log (``gupkg.engine.filelog``), which is written only when a new archive was read back: until
+then the old log still fits the old archive. An archive is *proven* when 7-Zip has read all of it without an error and every file it
+lists has the name, size and CRC-32 that the log has. An unpacked ``App`` is compared with the log by SHA-256 before it gets its name.
+
+7-Zip's listing is text, in which a few names do not survive (``_listed_name``). Such files are compared as far as the listing shows them;
+whether an archive has them under the right names is then known only from the log that was made with it.
 """
 
 from __future__ import annotations
@@ -23,37 +25,49 @@ import _winapi
 import hashlib
 import os
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from ..catalog.local import DATA_DIR_NAME
-from ..model.state import PackageFiles, VersionState, path_matcher
-from ..model.version import ARCHIVE_NAME, SRC_NAME, command_name
-from ..payload import archive_of, drop_empty_src
+from ..catalog.local import DATA_DIR_NAME, real_path
+from ..distcopy import DistributionRefused, copy_archive
+from ..model.state import PackageFiles, VersionState, path_matcher, plain_path
+from ..model.version import ARCHIVE_NAME, MANIFEST_NAME, SRC_NAME, command_name
+from ..payload import archive_of, drop_empty_src, has_archive
 from ..report.events import Progress, Step, Warning, emit, phase
+from ..selfmgmt.elevation import UntrustedLocationError
 from ..services.safepath import UnsafePath, check_member_set, is_reparse_point, remove_tree
 from ..services.unpack import LOCAL_ARCHIVE_LIMITS, UnpackPlan, unpack_artifact
 from ..services.unpack.sevenzip import DEFAULT_PACK_LEVEL, PACK_LEVELS, SevenZip, SevenZipError
+from ..services.workfolder import remove_work
+from ..system.diskflush import flush
 from .appbuild import Populated, move_into_place
 from .context import Engine, require_trusted_tools, require_work_folder
-from .discard import discard, put_aside
+from .discard import discard, put_archive_aside, put_aside
 from .filelog import (
     LOG_NAME,
-    NO_LOG,
+    FileLogError,
     FileRecord,
     compare_app,
+    compare_published,
+    compare_records,
     is_disposable,
     is_self_updating,
+    may_have_accepted_files,
+    name_key,
     read_log,
+    same_files,
     scan_app,
     settled_log,
     skipped_paths,
     write_log,
 )
-from .portable import create_markers, hand_back, named_items, scratch_name
-from .receipts import read_receipt, update_receipt
+from .holding import holding
+from .ownversions import find_own, has_same_files, own_name, own_words, package_folders, writes_markers
+from .places import DamagedArchive, Place, log_or_none
+from .portable import changed_markers, create_markers, hand_back, marker_paths, named_items, scratch_name
+from .receipts import ReceiptRead, read_receipt
 
 # What 7-Zip needs to compress, as a multiple of the dictionary (its own dialog shows 21 GB for 2048 MB).
 _MEMORY_PER_DICTIONARY = 10.5
@@ -65,24 +79,20 @@ class PackError(ValueError):
     """Report that a version cannot be packed, or what went wrong, and what state things are in."""
 
 
-class DamagedArchive(ValueError):
-    """Report an ``App.7z`` that does not hold the files of its log."""
-
-
 @dataclass(frozen=True)
-class Settled:
-    """What ``settle_copies`` did with a version that has both ``App`` and ``App.7z``.
+class Packed:
+    """What ``pack_app`` did.
 
     Attributes
     ----------
-    removed : str or None
-        ``App``, ``App.7z``, or ``None`` when both stay.
-    why : str
-        The reason, in words.
+    size : int
+        The bytes of the archive.
+    made : bool
+        ``False`` when an archive with the same files was there already and stays.
     """
 
-    removed: str | None
-    why: str
+    size: int
+    made: bool
 
 
 # ---------------------------------------------------------------------------
@@ -92,11 +102,11 @@ class Settled:
 
 def pack_app(
     engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, *, into: Path | None = None,
-    level: str = DEFAULT_PACK_LEVEL,
-) -> int:
-    """Compress the ``App`` of a version into its ``src\\App.7z``, or into that of another folder, and return the size of the archive.
+    level: str = DEFAULT_PACK_LEVEL, as_is: bool = False, sources: Sequence[Path] = (),
+) -> Packed:
+    """Compress the ``App`` of a version into its ``src\\App.7z``, or into that of another folder; ``App`` stays.
 
-    Nothing is deleted. Persisted data is not packed, because it lives in ``data``, and neither are markers, which are created again.
+    Persisted data is not packed, because it lives in ``data``, and neither are markers, which are created again.
 
     Parameters
     ----------
@@ -111,71 +121,207 @@ def pack_app(
     kept : PackageFiles
         The files of the package.
     into : Path, optional
-        An unfinished folder of a source that gets the archive directly, without a copy on the disk of the root.
+        An unfinished version folder that gets the archive and its log, without a copy on the disk of the root.
     level : str
         The name of one of ``PACK_LEVELS``.
+    as_is : bool
+        The archive gets a version name of its own (``--as``), so the files are taken as they are.
+    sources : sequence of Path
+        The connected sources. One with an archive of other files under this version is a reason to refuse.
 
     Returns
     -------
-    int
-        The bytes of the archive.
+    Packed
+        The size of the archive, and whether it is new.
 
     Raises
     ------
     PackError
-        If ``App`` differs from its log, holds what could not be unpacked again, or changes meanwhile, or 7-Zip fails. Nothing is kept.
+        If ``App`` is not what the version name stands for, there is an archive with other files, ``App`` holds what could not be
+        unpacked again or changes meanwhile, or 7-Zip fails. Nothing is kept then, and what was there is as it was.
     """
     version, version_dir, app, skip = state.name, state.path, state.path / "App", skipped_paths(state.manifest, kept)
     require_trusted_tools(engine, engine.seven_zip_path())
     work = require_work_folder(engine, package_path / DATA_DIR_NAME / "work") / scratch_name("pack")
+    tool = SevenZip(engine.system, engine.seven_zip_path())
 
     # This finds links, names and files in use that would only fail after hours.
     before = list_app(app, skip)
+    warn_about_long_paths(package_path, before)
     try:
-        # Read every file once. A difference from the log is a fault that must not be made permanent.
+        # Read every file once. A vendor's version must have the vendor's files; any other is what its files are now.
         emit(Step(f"reading the {len(before)} files of {name} {version}"))
-        log, why = settled_log(package_path, version, skip)
         files = scan_app(app, skip)
-        if is_self_updating(name, version) or (log is None and why == NO_LOG):
+        present = as_is or takes_present_files(name, state)
+        if present:
             emit(Step(f"{name} {version}: the files are taken as they are now", "info"))
-        elif log is None:
-            raise PackError(f"{name} {version} is not packed: {why}. {advice(name, version)}")
-        elif changed := compare_app(app, log, skip, full=True):
-            raise PackError(f"{name} {version} is not packed, because its files differ from the installed ones ({changed}). {advice(name, version)}")
-        write_log(version_dir, files)
+        else:
+            require_installed_files(package_path, name, state, kept, files, sources)
+        for other in () if as_is else (folder / version for folder in package_folders(sources, name)):
+            if has_archive(other) and (theirs := log_or_none(other)) is not None and not same_files(theirs, files, skip):
+                raise other_files(other, name, state, kept, sources)
 
-        # Compress in the work folder, so that a file named App.7z is always complete, and prove the result against the log.
+        # An archive with the same files stays, and one with other files too: only a damaged one is replaced, at the very end.
+        damaged = False
+        if into is None and has_archive(version_dir):
+            damaged = _is_damaged(tool, name, state, kept, files, skip, sources)
+            if not damaged:
+                if log_or_none(version_dir) is None:
+                    write_log(version_dir, files)
+                return Packed(archive_of(version_dir).stat().st_size, False)
+
+        # Compress in the work folder, so that a file named App.7z is always complete, and prove the result against the files.
         work.mkdir()
         made = archive_of(into or work)
         made.parent.mkdir()
         unpacked = sum(item.size for item in files.values())
         dictionary = dictionary_size(unpacked, engine.system.physical_memory(), PACK_LEVELS[level].dictionary_mb)
         emit(Step(f"compressing {len(files)} files ({describe_level(level, dictionary)})"))
-        tool = SevenZip(engine.system, engine.seven_zip_path())
         with progress_bar("compressing", unpacked) as show:
             tool.pack(app, made, dictionary, show, exclude=skip, level=PACK_LEVELS[level])
+        if into is not None:
+            flush(made)
         prove(tool, made, files)
         if list_app(app, skip) != before:
             raise PackError(f"files of {name} {version} changed while it was being packed; close the program and pack again. Nothing was kept")
         if into is not None:
-            return made.stat().st_size
+            write_log(into, files)
+            return Packed(made.stat().st_size, True)
         place = version_dir / SRC_NAME
         if is_reparse_point(place):
             raise PackError(f"{place} is a link; refusing to write through it")
+
+        # A damaged archive of the same files has nothing that App lacks. Of other files it may still be the only trace.
+        old = archive_of(version_dir) if damaged else None
+        if old is not None and not same_files(log_or_none(version_dir), files, skip):
+            emit(Warning(f"the damaged {old} was of other files; it is kept in {put_archive_aside(version_dir, engine.replace)}"))
+            old = None
+        follow_log(version_dir, files, present)
         place.mkdir(exist_ok=True)
         engine.replace(made, place / ARCHIVE_NAME)
-    except (OSError, SevenZipError, DamagedArchive) as error:
+        if old is not None and old != place / ARCHIVE_NAME:
+            remove_tree(old)
+    except (OSError, FileLogError, SevenZipError, DamagedArchive) as error:
         raise PackError(f"{name} {version} was not packed: {error}") from error
     finally:
-        remove_tree(work)
+        remove_work(work)
         drop_empty_src(version_dir)
-    _note_proof(package_path, version)
-    return archive_of(version_dir).stat().st_size
+    return Packed(archive_of(version_dir).stat().st_size, True)
+
+
+def follow_log(version_dir: Path, files: Mapping[str, FileRecord], present: bool) -> None:
+    """Make the log of the root name the files that were just packed.
+
+    Parameters
+    ----------
+    version_dir : Path
+        The version folder in the root.
+    files : mapping of str to FileRecord
+        What was packed.
+    present : bool
+        The version is what its files are now. Otherwise they are those of the log, which at most names more: what is data since then. The
+        new log is no younger than the old one, or it would look like one that the user changed.
+    """
+    old = log_or_none(version_dir)
+    if present:
+        write_log(version_dir, files)
+    elif old is not None and not same_files(old, files):
+        times = os.stat(version_dir / LOG_NAME)
+        write_log(version_dir, files)
+        os.utime(version_dir / LOG_NAME, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+def takes_present_files(name: str, state: VersionState) -> bool:
+    """Return whether a version is packed as its files are now: it has no upstream, or its program replaces its own files.
+
+    Parameters
+    ----------
+    name : str
+        The package.
+    state : VersionState
+        The version.
+
+    Returns
+    -------
+    bool
+        ``False`` for a version whose name promises the files of a vendor.
+    """
+    return state.manifest is None or not state.manifest.source.recoverable or is_self_updating(name, state.name)
+
+
+def require_installed_files(
+    package_path: Path, name: str, state: VersionState, kept: PackageFiles, files: Mapping[str, FileRecord] | None = None,
+    sources: Sequence[Path] = (),
+) -> None:
+    """Refuse to pack a vendor's version whose files are not known to be the ones that gupkg installed.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+    name : str
+        The package.
+    state : VersionState
+        The version.
+    kept : PackageFiles
+        The files of the package.
+    files : mapping of str to FileRecord, optional
+        What ``scan_app`` read. Without it ``App``, when there is one, is compared quickly.
+    sources : sequence of Path
+        The connected sources, in which a suggested name must be free.
+
+    Raises
+    ------
+    PackError
+        Naming the files and the ways out.
+    """
+    start, skip = f"{name} {state.name} is not packed", skipped_paths(state.manifest, kept)
+    if may_have_accepted_files(package_path, name, state.name, state.manifest):
+        raise PackError(f"{start}: {ACCEPTED}. {ways_without_list(name, state, kept, sources)}")
+    log, why = settled_log(package_path, state.name, skip) if state.populated else (log_or_none(state.path), f"{ARCHIVE_NAME} has no file list")
+    if log is None:
+        raise PackError(f"{start}: {why}. {ways_without_list(name, state, kept, sources)}")
+    if files is not None:
+        changed = compare_published(files, {path: item.sha256 for path, item in log.items()}, skip)
+    else:
+        changed = compare_app(state.path / "App", log, skip) if state.populated else None
+    if changed:
+        raise PackError(f"{start}, because its files differ from the installed ones. {advice(name, state, kept, sources)} ({changed})")
+
+
+def other_files(folder: Path, name: str, state: VersionState, kept: PackageFiles, sources: Sequence[Path]) -> PackError:
+    """Return the refusal to pack a version while *folder* has an archive of other files under the same name.
+
+    Parameters
+    ----------
+    folder : Path
+        The version folder with that archive.
+    name : str
+        The package.
+    state : VersionState
+        The version.
+    kept : PackageFiles
+        The files of the package.
+    sources : sequence of Path
+        The connected sources, which may have these files as an own version already, and in which the suggested name must be free.
+
+    Returns
+    -------
+    PackError
+        The error to raise.
+    """
+    own = find_own(name, state, kept, sources)
+    way = (f"{_sentence(own_words(name, state, own))} " if own is not None else
+           f"To pack the files of today under a version of their own: {command_name(name, state.name)} with `--as {own_name(name, state, sources)}`. ")
+    return PackError(
+        f"{name} {state.name} is not packed: there are other files under this version already, or no file list says that they are the same. {way}"
+        f"The others are in {folder}; gupkg never replaces an {ARCHIVE_NAME} of other files"
+    )
 
 
 def unpack_app(
-    engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, connect: Callable[[Path], None] | None = None,
-    *, archive: Path | None = None,
+    engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, place: Place,
+    connect: Callable[[Path], None] | None = None,
 ) -> Populated:
     """Make ``App`` from the ``App.7z`` of a version; the archive stays.
 
@@ -191,76 +337,102 @@ def unpack_app(
         The version that gets the ``App``.
     kept : PackageFiles
         The files of the package.
+    place : Place
+        The archive. One outside the version folder in the root is unpacked from where it is, unless an administrator run has to copy it first
+        (``gupkg.engine.holding``), and compared with the list of its own version folder, which becomes that of the version.
     connect : callable, optional
         Called with the finished ``App`` before it takes the place of an old one (see ``populate_version``).
-    archive : Path, optional
-        The archive, when it is not the one beside the version's ``pkg.toml``. It is unpacked from where it is, without a copy.
 
     Returns
     -------
     Populated
-        No receipt sections: where the files came from in the first place stays true.
+        No receipt sections: where the files came from in the first place stays true. ``doubtful`` when the archive was made of a version
+        whose log may name files that the user changed.
 
     Raises
     ------
     DamagedArchive
-        If the unpacked files are not those of the log. Nothing is kept.
+        If the archive or its log cannot be read, or the unpacked files are not those of the log. Nothing is kept.
     gupkg.services.unpack.UnpackError
         If 7-Zip cannot unpack the archive or the disk has too little space.
     """
     version, version_dir, skip = state.name, state.path, skipped_paths(state.manifest, kept)
-    archive = archive or archive_of(version_dir)
+    archive, folder = place.path, place.folder
+
+    # Files accepted in the past stay suspect when they are unpacked. A folder that was just copied here has no receipt and no past.
+    doubtful = may_have_accepted_files(package_path, name, version, state.manifest) and (
+        archive.is_relative_to(version_dir) or read_receipt(package_path, version) != ReceiptRead()
+    )
     require_trusted_tools(engine, engine.seven_zip_path())
     work_root = require_work_folder(engine, package_path / DATA_DIR_NAME / "work")
     work = work_root / scratch_name("unpack")
     work.mkdir()
-    staged = work / "App"
+    staged, held = work / "App", ExitStack()
     try:
-        with phase("Unpack"):
-            unpack_artifact(
-                engine.system, archive, staged, UnpackPlan(kind="7z"), seven_zip=engine.seven_zip_path(), limits=LOCAL_ARCHIVE_LIMITS,
-            )
+        with held, phase("Unpack"):
+            emit(Step(f"unpacking {archive}"))
+            try:
+                old_log, used = log_or_none(version_dir), archive
+                if folder != version_dir:
+                    used = _take_archive(engine, place, work, held)
+                log = read_log(Place("archive", used).folder if used.parent != work else folder)
+                unpack_artifact(
+                    engine.system, used, staged, UnpackPlan(kind="7z"), seven_zip=engine.seven_zip_path(), limits=LOCAL_ARCHIVE_LIMITS,
+                )
+            except (OSError, FileLogError, DistributionRefused, UntrustedLocationError) as error:
+                raise DamagedArchive(f"{archive} cannot be used: {error}") from error
 
             # Every file is compared by its SHA-256. Without a log only 7-Zip's own checksums vouch for the files.
-            log = read_log(version_dir)
             files = scan_app(staged, skip)
             if log is None:
-                emit(Warning(f"{name} {version} has no file log, so only 7-Zip's own checksums were checked"))
-            elif changed := compare_app(staged, log, skip, full=True):
-                raise DamagedArchive(
-                    f"{archive} does not hold the files that were packed ({changed}). Nothing was changed. If the version can be "
-                    f"downloaded, delete {archive} and run the command again"
-                )
+                emit(Warning(f"{name} {version} has no file list, so only 7-Zip's own checksums were checked"))
+            elif changed := compare_records(files, log, skip):
+                raise DamagedArchive(f"{archive} does not hold the files of its {LOG_NAME} ({changed})")
         with phase("Prepare"):
             # An archive from before `persist` may hold data that is not that of today.
             data = package_path / "data"
             put_aside(staged, [item for item in kept.persisted(state.manifest) if os.path.lexists(data / item)], {}, data, package_path, version)
             for line in create_markers(staged, state.manifest):
                 emit(Step(line, "info"))
-            # The times decide what the quick comparison reads; they are written only when needed, because a new log ends the proof.
-            if log is None or compare_times(files, log):
+            # The times decide what the quick comparison reads. The archive may also have files that became data; the log goes on naming them.
+            # The first list of an archive of the root fits it, so it is there before the App, and no reason to move the archive away.
+            timed = with_times(log, files) if log is not None else files
+            if log is None and folder == version_dir:
                 write_log(version_dir, files)
             if connect is not None:
                 connect(staged)
             move_into_place(staged, version_dir / "App", work_root, engine.replace, package_path=package_path, version=version,
-                            log=log, skip=skip, replace=True)
-        return Populated({}, None)
+                            log=None if doubtful else old_log, skip=skip, replace=True, new_log=timed if timed != old_log else None,
+                            markers=changed_markers(version_dir / "App", staged, state.manifest, kept.persisted(state.manifest)))
+        return Populated({}, None, doubtful)
     finally:
-        remove_tree(work)
+        remove_work(work)
+
+
+def _take_archive(engine: Engine, place: Place, work: Path, held: ExitStack) -> Path:
+    """Keep an archive outside the root, and its file list, from being changed until *held* is closed; return it, or a copy in *work*."""
+    archive, folder = place.path, place.folder
+    there = held.enter_context(holding(engine, *(item for item in (folder / LOG_NAME, archive) if item != folder / LOG_NAME or item.is_file()), started=False))
+    if not there.why_copy:
+        # No checksum vouches for an archive of a source but its list, so it was judged by its folder; that must be the folder of this file.
+        for item in {path.parent for path in there.paths} if place.source is not None else ():
+            engine.scope.require_trusted(item, "the source")
+        return there.paths[-1]
+    emit(Step(f"copying {archive}: {there.why_copy}", "info"))
+    copy_archive(archive, folder, work / ARCHIVE_NAME)
+    return work / ARCHIVE_NAME
 
 
 # ---------------------------------------------------------------------------
-# Two copies
+# Files that can be had again
 # ---------------------------------------------------------------------------
 
 
-def settle_copies(
-    engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, *, needs_app: bool, just_unpacked: bool = False,
-) -> Settled:
-    """Delete one of the two copies of a version's files: ``App.7z`` when the version needs its ``App``, else ``App``.
-
-    A copy that does not have the files of the log is no copy. So nothing is deleted unless the other one is good, and of a good and a
-    damaged one the damaged one goes only when it is the archive: a changed ``App`` may hold something the user wants.
+def drop_app(
+    engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles, *, packed: bool = False, sources: Sequence[Path] = (),
+    copy: Callable[[], object] | None = None, raw: Callable[[], object] | None = None, own: Path | None = None,
+) -> str | None:
+    """Delete the ``App`` of a version whose files can be had again, unless they are not the installed ones.
 
     Parameters
     ----------
@@ -271,73 +443,17 @@ def settle_copies(
     name : str
         The package.
     state : VersionState
-        The version.
+        The version; ``plan_cleanup`` decided that it does not need its ``App``.
     kept : PackageFiles
         The files of the package.
-    needs_app : bool
-        Whether the version is active, or waits to be activated.
-    just_unpacked : bool
-        Whether this run has compared all of ``App`` with the log already.
-
-    Returns
-    -------
-    Settled
-        What was deleted, and why; or why both stay.
-
-    Raises
-    ------
-    OSError
-        If a file cannot be read, or the copy cannot be deleted (it is then unchanged).
-    """
-    version, skip = state.name, skipped_paths(state.manifest, kept)
-    app, archive = state.path / "App", archive_of(state.path)
-    work_root = require_work_folder(engine, package_path / DATA_DIR_NAME / "work")
-    log, why = settled_log(package_path, version, skip)
-    if log is None:
-        return Settled(None, f"both App and {ARCHIVE_NAME} are kept: {why}")
-
-    # Judge the archive, by its proof or by reading it now, unless App was just made from it.
-    damage = None
-    if not just_unpacked and not _is_proven(package_path, version):
-        require_trusted_tools(engine, engine.seven_zip_path())
-        try:
-            prove(SevenZip(engine.system, engine.seven_zip_path()), archive, log)
-            _note_proof(package_path, version)
-        except (DamagedArchive, SevenZipError) as error:
-            damage = str(error)
-
-    # Judge App: when the archive goes, App is the last copy, so all of it is read.
-    changed = None if just_unpacked else compare_app(app, log, skip, full=needs_app or damage is not None)
-    if changed:
-        hint = f"`gupkg verify {command_name(name)} --fix` restores them from {ARCHIVE_NAME}" if needs_app and damage is None else advice(name, version)
-        return Settled(None, f"both App and {ARCHIVE_NAME} are kept, because files of App differ from the installed ones ({changed}); {hint}")
-    if damage is not None or needs_app:
-        discard(archive, work_root, engine.replace)
-
-        # A second archive, in the place that gupkg used before, is as redundant: every file of App was compared with the log.
-        if needs_app and state.path / ARCHIVE_NAME != archive and (state.path / ARCHIVE_NAME).is_file():
-            discard(state.path / ARCHIVE_NAME, work_root, engine.replace)
-        drop_empty_src(state.path)
-        return Settled(ARCHIVE_NAME, f"it was damaged ({damage})" if damage is not None else "the version is unpacked")
-    _delete_app(engine, package_path, state, kept, work_root)
-    return Settled("App", f"its files are in {ARCHIVE_NAME}")
-
-
-def drop_app(engine: Engine, package_path: Path, name: str, state: VersionState, kept: PackageFiles) -> str | None:
-    """Delete the ``App`` of a version whose files the vendor still has, unless they are not the installed ones.
-
-    Parameters
-    ----------
-    engine : Engine
-        The machine.
-    package_path : Path
-        The package root.
-    name : str
-        The package.
-    state : VersionState
-        The version; ``plan_cleanup`` decided that it can be built again.
-    kept : PackageFiles
-        The files of the package.
+    packed : bool
+        The other copy is the ``App.7z`` of the root, which is read completely first.
+    sources : sequence of Path
+        The connected sources, in which a suggested name must be free.
+    copy, raw : callable, optional
+        Reads the other copy completely and raises when it is none: the archive in a source, or the file that ``App`` is made from.
+    own : Path, optional
+        The ``VERSION.local.N`` that has the files of ``App`` as they are now, though they are not the installed ones. *copy* reads its archive.
 
     Returns
     -------
@@ -348,56 +464,223 @@ def drop_app(engine: Engine, package_path: Path, name: str, state: VersionState,
     ------
     OSError
         If a file cannot be read or is in use; ``App`` is unchanged.
+    ValueError
+        Whatever *copy* or *raw* raises; ``App`` is unchanged.
     """
-    skip = skipped_paths(state.manifest, kept)
-    if not is_disposable(state.name):
+    skip, log = skipped_paths(state.manifest, kept), None
+    if own is not None:
+        # The list and the recipe of that version say what it has; its archive is read below.
+        log = log_or_none(own)
+        if log is None or not has_same_files(own, state, kept, full=True):
+            again = f"`gupkg pkg pack {command_name(name, state.name)} --as {own_name(name, state, sources)}`"
+            return f"its files are not those of {own} any more. Changed on purpose, to keep: {again}"
+    elif packed or not is_disposable(state.name):
+        # This may be the last look at these files, so all of them are read: a change can keep the size and the time.
         log, why = settled_log(package_path, state.name, skip)
         if log is None:
             return why
-        if changed := compare_app(state.path / "App", log, skip):
-            return f"its files differ from the installed ones ({changed}). {advice(name, state.name)}"
+        if changed := compare_app(state.path / "App", log, skip, full=True):
+            return f"its files differ from the installed ones. {advice(name, state, kept, sources, full=True)} ({changed})"
+    if own is None and (why := _why_markers_stay(package_path, state, kept, from_archive=packed or copy is not None)):
+        return f"{why}. {_way_to_keep_markers(name, state, kept, sources)}"
+
+    # The other copy is read last, because a drive can be pulled out at any time. Meanwhile a program may have changed App.
+    if packed and own is None:
+        require_trusted_tools(engine, engine.seven_zip_path())
+        try:
+            prove(SevenZip(engine.system, engine.seven_zip_path()), archive_of(state.path), log)
+        except (DamagedArchive, SevenZipError) as error:
+            return f"{ARCHIVE_NAME} is no copy of it ({error}). `gupkg pkg pack {command_name(name, state.name)}` makes a new one of a damaged archive"
+    elif prove_other := copy or raw:
+        prove_other()
+    if log is not None and (changed := compare_app(state.path / "App", log, skip)):
+        return f"its files changed while the other copy was read ({changed}). Close the program and run the command again"
+    # No list has the markers, so they are compared by themselves; only what was written since the look above is found here.
+    if not writes_markers(own, state, kept) if own is not None else _why_markers_stay(package_path, state, kept, from_archive=packed or copy is not None):
+        return "a file that marks the program as portable changed while the other copy was read. Close the program and run the command again"
     _delete_app(engine, package_path, state, kept, require_work_folder(engine, package_path / DATA_DIR_NAME / "work"))
     return None
 
 
-def advice(name: str, version: str) -> str:
-    """Return the three ways out when the files of a version differ from the installed ones.
+def edited_markers(state: VersionState, kept: PackageFiles, built: Mapping[str, str] | None = None) -> list[Path]:
+    """Return the marker files of ``App`` that are not what the recipe writes; neither an archive nor the log has anything about them.
 
     Parameters
     ----------
-    name, version : str
-        The package and the version.
+    state : VersionState
+        The version.
+    kept : PackageFiles
+        The files of the package. What it persists is in ``data`` and not meant here.
+    built : mapping of str to str, optional
+        The SHA-256 of the markers that the vendor's files had already, by path; empty when they had none. Such a file is left out while
+        it is as it was.
+
+    Returns
+    -------
+    list of Path
+        The files, below the ``App`` of the version.
+    """
+    names = marker_paths(state.manifest, kept.persisted(state.manifest))
+    texts = {plain_path(marker.path): (marker.content or "").encode("utf-8") for marker in state.manifest.portable.markers} if names else {}
+    found = []
+    for name in names:
+        path = state.path / "App" / name
+        if not os.path.lexists(path):
+            continue
+        if not is_reparse_point(path) and path.is_file():
+            content = path.read_bytes()
+            if content == texts[name] or (built or {}).get(name) == hashlib.sha256(content).hexdigest():
+                continue
+        found.append(path)
+    return found
+
+
+def warn_about_markers(package_path: Path, name: str, state: VersionState, kept: PackageFiles, sources: Sequence[Path] = ()) -> str | None:
+    """Warn when something in the place of a marker of ``App`` is not what the recipe writes: the archive of the version does not have it.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+    name : str
+        The package.
+    state : VersionState
+        The version, which was packed or copied under its own name.
+    kept : PackageFiles
+        The files of the package.
+    sources : sequence of Path
+        The connected sources, in which the suggested name must be free.
+
+    Returns
+    -------
+    str or None
+        The warning, which was emitted; ``None`` when nothing is missing.
+    """
+    try:
+        why = _why_markers_stay(package_path, state, kept, from_archive=True)
+        text = f"{why}. {_way_to_keep_markers(name, state, kept, sources)}" if why else None
+    except OSError as error:
+        text = f"a marker of {name} {state.name} cannot be read, so whether {ARCHIVE_NAME} lacks a change of yours is not known: {error}"
+    if text is not None:
+        emit(Warning(text))
+    return text
+
+
+# Why the log of a version is not trusted (``may_have_accepted_files``).
+ACCEPTED = "its file list may name files that were changed and then accepted with `pkg accept` of an older gupkg"
+
+
+def and_back(name: str, state: VersionState) -> str:
+    """Return what to add to an advice to install a version again that is not the active one: an installation goes to that version.
+
+    Parameters
+    ----------
+    name : str
+        The package.
+    state : VersionState
+        The version that is to be installed again.
 
     Returns
     -------
     str
-        One sentence for each cause.
+        The words in brackets after a space, with the command that goes back; empty for the active version and without an active one.
     """
-    return (
-        f"If the program keeps data there: `gupkg pkg persist {command_name(name)} PATH`. If you changed it on purpose: `gupkg pkg accept {command_name(name, version)}`. "
-        f"If it is damaged: `gupkg install {command_name(name, version)} --refresh`"
-    )
+    link = state.path.parent / "current"
+    active = Path(real_path(link))
+    if active.parent != Path(real_path(state.path.parent)) or not is_reparse_point(link) or active.name.casefold() == state.name.casefold():
+        return ""
+    return f" (that makes {state.name} the active version; `gupkg switch {command_name(name)} {active.name}` goes back to {active.name})"
 
 
-def compare_times(files: Mapping[str, FileRecord], log: Mapping[str, FileRecord]) -> bool:
-    """Return whether a file has another modification time than its record in the log.
+def advice(name: str, state: VersionState, kept: PackageFiles, sources: Sequence[Path] = (), *, full: bool = False) -> str:
+    """Return the ways out when the files of a version differ from the installed ones, short enough for the closing summary.
 
     Parameters
     ----------
-    files, log : mapping of str to FileRecord
-        The files on the disk and the log, which have the same contents.
+    name : str
+        The package.
+    state : VersionState
+        The version.
+    kept : PackageFiles
+        The files of the package.
+    sources : sequence of Path
+        The connected sources, which may have these files as an own version already, and in which the suggested name must be free.
+    full : bool
+        Read every file before one of them is said to have these files: the difference was found in a file whose size and time are the same.
 
     Returns
     -------
-    bool
-        Whether any time differs.
+    str
+        One sentence for each cause. gupkg itself is never packed, so that way is not named for it.
     """
-    times = {path.casefold(): item.mtime_ns for path, item in log.items()}
-    return any(times.get(path.casefold()) != item.mtime_ns for path, item in files.items())
+    version = command_name(name, state.name)
+    again = state.manifest is None or state.manifest.source.recoverable or state.packed
+    original = (f"`gupkg install {version} --refresh`{and_back(name, state)}" if again
+                else f"`gupkg install {version} --refresh` needs its {ARCHIVE_NAME}, which is not here")
+    if name.casefold() == "gupkg":
+        return f"Damaged: {original}. Changed on purpose: nothing is needed, `cleanup` does not delete changed files."
+    if (own := find_own(name, state, kept, sources, full=full)) is not None:
+        return f"Damaged: {original}. Changed on purpose: {own_words(name, state, own)}."
+    return (
+        f"Data: `gupkg pkg persist {command_name(name)} PATH`. Damaged: {original}. Changed on purpose, to keep: "
+        f"`gupkg pkg pack {version} --as {own_name(name, state, sources)}`; until then `cleanup` does not delete them."
+    )
+
+
+def ways_without_list(name: str, state: VersionState, kept: PackageFiles, sources: Sequence[Path] = ()) -> str:
+    """Return the ways out when nobody can tell whether the files of a vendor's version are the vendor's.
+
+    Parameters
+    ----------
+    name : str
+        The package.
+    state : VersionState
+        The version.
+    kept : PackageFiles
+        The files of the package.
+    sources : sequence of Path
+        The connected sources, which may have these files as an own version already, and in which the suggested name must be free.
+
+    Returns
+    -------
+    str
+        The commands. Nothing in a ``src`` is used for the original: an archive may have the same doubtful files.
+    """
+    version = command_name(name, state.name)
+    there = find_own(name, state, kept, sources)
+    own = "" if name.casefold() == "gupkg" else f"{_sentence(own_words(name, state, there))} " if there is not None else (
+        f"`gupkg pkg pack {version} --as {own_name(name, state, sources)}` packs the files of today under a version of their own. "
+    )
+
+    # A file in a src is no address to go to, so an archive there would come first again.
+    folders = (state.path, *(store / name.rsplit("/", 1)[-1] / state.name for store in sources))
+    archives = [archive_of(folder) for folder in folders if has_archive(folder)]
+    source = state.manifest.source
+    offered = source.download_url is not None or source.script is not None
+    first = "" if offered or not archives else f"To get the original, move {ARCHIVE_NAME} out of {' and '.join(str(item.parent) for item in archives)} first. "
+    again = "--refresh" + (" --ignore-saved" if offered and archives else "")
+    return own + first + f"`gupkg install {version} {again}`{and_back(name, state)} installs the original with a new list and keeps the files of today in .gupkg\\replaced"
+
+
+def with_times(log: Mapping[str, FileRecord], files: Mapping[str, FileRecord]) -> dict[str, FileRecord]:
+    """Return a log with the modification times that its files have now.
+
+    Parameters
+    ----------
+    log, files : mapping of str to FileRecord
+        The log and the files on the disk, which have the same contents.
+
+    Returns
+    -------
+    dict of str to FileRecord
+        Every record of the log; one without a file is unchanged.
+    """
+    times = {name_key(path): item.mtime_ns for path, item in files.items()}
+    return {path: replace(item, mtime_ns=times.get(name_key(path), item.mtime_ns)) for path, item in log.items()}
 
 
 # ---------------------------------------------------------------------------
-# Shared with gupkg.packing
+# What is compressed, and how
 # ---------------------------------------------------------------------------
 
 
@@ -417,6 +700,26 @@ def describe_level(level: str, dictionary: int) -> str:
         For example ``level normal: LZMA2, up to 8 threads, dictionary 32 MB``.
     """
     return f"level {level}: {PACK_LEVELS[level].summary}" + (f", dictionary {dictionary} MB" if dictionary else "")
+
+
+def warn_about_long_paths(package_path: Path, paths: Iterable[str]) -> None:
+    """Warn when a file of a pack has a path that is longer than Windows allows by default in the folder where it will be unpacked.
+
+    Parameters
+    ----------
+    package_path : Path
+        The package root.
+    paths : iterable of str
+        The files of the ``App``, relative to it.
+    """
+    staged = package_path / DATA_DIR_NAME / "work" / scratch_name("unpack") / ".unpack-0123456789" / "raw"
+    longest = max(paths, key=len, default="")
+    length = len(str(staged / longest))
+    if length > 259:
+        emit(Warning(
+            f"{longest} has a path of {length} characters while it is unpacked in this root. On a machine where Windows long paths are "
+            "not enabled, more than 259 fail: enable them there, or use a root with a shorter path"
+        ))
 
 
 def dictionary_size(unpacked: int, memory: int, largest: int) -> int:
@@ -546,6 +849,38 @@ def progress_bar(task: str, total: int) -> Iterator[Callable[[int], None]]:
 # --- supporting helpers ---
 
 
+def _sentence(words: str) -> str:
+    """Return *words* as a sentence; names of files in them stay as they are."""
+    return f"{words[:1].upper()}{words[1:]}."
+
+
+def _why_markers_stay(package_path: Path, state: VersionState, kept: PackageFiles, *, from_archive: bool) -> str | None:
+    """Return which marker files would not come back with the other copy, or ``None`` when all of them would.
+
+    An archive has none of them, so unpacking writes the text of the recipe. A build brings those of the vendor, which ``App.info`` names
+    unless an older gupkg made it. Without that note nobody can say whether the user changed a file.
+    """
+    noted = (read_receipt(package_path, state.name).data or {}).get("markers")
+    built = noted if isinstance(noted, dict) and not from_archive else None
+    if not (found := edited_markers(state, kept, built)):
+        return None
+    names = " and ".join(map(str, found))
+    if from_archive:
+        return f"{names} is not what {MANIFEST_NAME} writes there, and no archive has it"
+    if built is not None and all(path.is_file() and path.relative_to(state.path / "App").as_posix() in built for path in found):
+        return f"{names} was changed, and no copy has it"
+    return f"{names} is not what {MANIFEST_NAME} writes there, and whether the download has it is not known"
+
+
+def _way_to_keep_markers(name: str, state: VersionState, kept: PackageFiles, sources: Sequence[Path]) -> str:
+    """Return the command that keeps the changed markers with the program; what is no file has to leave the list of markers first."""
+    if (own := find_own(name, state, kept, sources)) is not None:
+        return _sentence(own_words(name, state, own))
+    others = [path for path in edited_markers(state, kept) if is_reparse_point(path) or not path.is_file()]
+    first = f"take {' and '.join(map(str, others))} out of `[portable] markers` in {state.path / MANIFEST_NAME}; then " if others else ""
+    return f"To keep it with the program, {first}run `gupkg pkg pack {command_name(name, state.name)} --as {own_name(name, state, sources)}`"
+
+
 def _delete_app(engine: Engine, package_path: Path, state: VersionState, kept: PackageFiles, work_root: Path) -> None:
     """Delete the ``App`` of an old version, after saving persisted data in it that ``data`` does not have.
 
@@ -558,14 +893,26 @@ def _delete_app(engine: Engine, package_path: Path, state: VersionState, kept: P
 
 
 def prove(tool: SevenZip, archive: Path, files: Mapping[str, FileRecord], *, listing_only: bool = False) -> None:
-    """Read *archive* back and require that it holds the files of the log.
+    """Read *archive* back and require that it holds the files of the log, each under its own name.
 
-    Sizes and CRC-32 are compared, not names: the listing is text, in which an unusual name may not survive. Unpacking compares each
-    file under its name. With *listing_only* the contents are not read: an archive that was cut off is noticed, flipped bits are not.
+    With *listing_only* the contents are not read: an archive that was cut off is noticed, flipped bits are not.
     """
     emit(Step(f"reading {archive.name} back"))
     entries = [entry for entry in tool.listing(archive).entries if not entry.is_dir]
-    if Counter((entry.size, entry.crc32) for entry in entries) != Counter((item.size, item.crc32) for item in files.values()):
+    left = Counter((name_key(entry.path.replace("/", "\\")), entry.size, entry.crc32) for entry in entries)
+    wanted = Counter((_listed_name(path), item.size, item.crc32) for path, item in files.items())
+    unnamed = Counter({key[1:]: 0 for key in wanted})
+    for (name, *content), count in wanted.items():
+        if name is None:
+            unnamed[tuple(content)] += count
+        elif left[name, *content] < count:
+            raise DamagedArchive(f"{archive} does not hold the files of {LOG_NAME}")
+        else:
+            left[name, *content] -= count
+    rest: Counter[tuple[int, int]] = Counter()
+    for (_, *content), count in left.items():
+        rest[tuple(content)] += count
+    if rest != unnamed:
         raise DamagedArchive(f"{archive} does not hold the files of {LOG_NAME}")
     try:
         check_member_set((entry.path for entry in entries), repeats=False)
@@ -577,21 +924,35 @@ def prove(tool: SevenZip, archive: Path, files: Mapping[str, FileRecord], *, lis
         tool.test(archive, show)
 
 
-def _state_of_copies(version_dir: Path) -> dict[str, object]:
-    """Return what a proof holds for: the size and time of the archive, and the hash of the log."""
-    status = archive_of(version_dir).stat()
-    return {
-        "size": status.st_size, "mtime_ns": status.st_mtime_ns,
-        "log_sha256": hashlib.sha256((version_dir / LOG_NAME).read_bytes()).hexdigest(),
-    }
+def _listed_name(path: str) -> str | None:
+    """Return a file name as 7-Zip's listing shows it, for a comparison without upper and lower case; ``None`` when that cannot be told.
+
+    The listing is read by lines, without the blanks at their ends. So a name is cut at the characters that end a line for Python, such as
+    U+2028, and loses blanks at its ends. Half of a surrogate pair, which Windows allows in a name, has no form in UTF-8.
+    """
+    if any("\ud800" <= character <= "\udfff" for character in path):
+        return None
+    return name_key(path.replace("/", "\\").splitlines()[0].strip())
 
 
-def _note_proof(package_path: Path, version: str) -> None:
-    """Write into the receipt that the archive holds the files of the log as both are now."""
-    update_receipt(package_path, version, {"packed": _state_of_copies(package_path / version)})
-
-
-def _is_proven(package_path: Path, version: str) -> bool:
-    """Return whether the proof in the receipt is still about these two files."""
-    proof = (read_receipt(package_path, version).data or {}).get("packed")
-    return proof is not None and proof == _state_of_copies(package_path / version)
+def _is_damaged(
+    tool: SevenZip, name: str, state: VersionState, kept: PackageFiles, files: Mapping[str, FileRecord], skip: Sequence[str], sources: Sequence[Path],
+) -> bool:
+    """Return whether 7-Zip cannot read all of the version's archive; refuse an intact one that does not hold *files*."""
+    # The log was made with the archive, so it says what is in it: perhaps also files that became data since. Without one the archive is
+    # asked, and a name that its listing does not show as it is leaves the question open.
+    archive, log = archive_of(state.path), log_or_none(state.path)
+    same = (all(_listed_name(path) == name_key(path.replace("/", "\\")) for path in files) if log is None else same_files(log, files, skip))
+    try:
+        prove(tool, archive, files if log is None else log)
+    except SevenZipError:
+        return True
+    except DamagedArchive:
+        same = False
+        try:
+            tool.test(archive)
+        except SevenZipError:
+            return True
+    if same:
+        return False
+    raise other_files(state.path, name, state, kept, sources)

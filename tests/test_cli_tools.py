@@ -1,6 +1,6 @@
 """Cover the commands that configure and maintain: registry, settings, link, pkg and self.
 
-Behaviour covered: ``registry sync`` publishes a cache (and a failure is exit 3 that keeps the previous tree), ``status`` and
+Behaviour covered: ``registry pull`` publishes a cache (and a failure is exit 3 that keeps the previous tree), ``status`` and
 ``list`` report it, ``add`` and ``remove`` edit ``[[registry]]`` in the settings file of the chosen layer, and the system root
 is written only from an administrator shell; ``settings show|path|init|set`` load the layers and write one file after the schema
 accepted the value; ``link`` follows another registry entry, none, or the same-name entry again; ``pkg new`` writes starters that
@@ -46,13 +46,13 @@ FULL = '[[shim]]\nname = "tool"\ntarget = "$App\\\\app.exe"\n'
 # ---------------------------------------------------------------------------
 
 
-def test_registry_sync_publishes_the_cache_and_status_and_list_report_it(cli_world: CliWorld) -> None:
-    """After add, sync and status: the registry is configured, synchronised, and its packages are counted."""
+def test_registry_pull_publishes_the_cache_and_status_and_list_report_it(cli_world: CliWorld) -> None:
+    """After add, pull and status: the remote source is configured, pulled, and its packages are counted."""
     assert cli_world.cli("registry", "remove", "main").code == 0
     assert cli_world.cli("registry", "add", "main", SOURCE).code == 0
     cli_world.fake.add_url(SOURCE, registry_zip(version_files("gamma", "1.0")))
 
-    synced = cli_world.cli("registry", "sync", "--json")
+    synced = cli_world.cli("registry", "pull", "--json")
     status = cli_world.cli("registry", "status", "--json").document()
     listed = cli_world.cli("registry", "list")
 
@@ -62,25 +62,25 @@ def test_registry_sync_publishes_the_cache_and_status_and_list_report_it(cli_wor
     assert (cli_world.user / ".gupkg" / "registry" / "main" / "state.toml").is_file()
 
 
-def test_a_failing_sync_is_exit_3_and_the_previous_tree_stays(cli_world: CliWorld) -> None:
-    """A registry that cannot be downloaded fails with exit code 3 and names the registry; the cache that was there stays valid."""
+def test_a_failing_pull_is_exit_3_and_the_previous_tree_stays(cli_world: CliWorld) -> None:
+    """A remote source that cannot be downloaded fails with exit code 3 and is named; the cache that was there stays valid."""
     cli_world.registry({"alpha": {"versions": {"1.0.0": None}}})
     assert cli_world.cli("registry", "remove", "main").code == 0
     assert cli_world.cli("registry", "add", "main", "https://example.org/unreachable.zip").code == 0
 
-    result = cli_world.cli("registry", "sync")
+    result = cli_world.cli("registry", "pull")
 
-    assert result.code == 3 and "registry main" in result.err + result.out
+    assert result.code == 3 and "source main could not be pulled, so its cache stays as it was" in result.err + result.out
     assert "alpha" in cli_world.cli("search", "alp", "--offline").out
 
 
-def test_registry_sync_of_an_unknown_name_is_a_usage_problem_and_offline_reports_the_cache(cli_world: CliWorld) -> None:
-    """Naming a registry that is not configured is exit 2; --offline syncs nothing and uses no network."""
+def test_registry_pull_of_an_unknown_name_is_a_usage_problem_and_offline_reports_the_cache(cli_world: CliWorld) -> None:
+    """Naming a source that is not configured is exit 2; --offline pulls nothing and uses no network."""
     cli_world.registry({"alpha": {"versions": {"1.0.0": None}}})
     cli_world.fake.fetch_log.clear()
 
-    unknown = cli_world.cli("registry", "sync", "nope")
-    offline = cli_world.cli("registry", "sync", "--offline", "--json")
+    unknown = cli_world.cli("registry", "pull", "nope")
+    offline = cli_world.cli("registry", "pull", "--offline", "--json")
 
     assert unknown.code == 2
     assert offline.code == 0 and offline.document()["registries"][0]["status"] == "offline" and cli_world.fake.fetch_log == []
@@ -98,15 +98,15 @@ def test_registry_add_and_remove_edit_the_user_settings_and_refuse_duplicates(cl
     assert [item["name"] for item in read_toml(cli_world.user / ".gupkg" / "settings.toml")["registry"]] == ["main"]
 
 
-def test_registry_sync_writes_the_cache_of_the_scopes_root(tmp_path: Path) -> None:
-    """A normal shell syncs into the user root's cache and never touches the system root; an elevated shell syncs into the system root's."""
+def test_registry_pull_writes_the_cache_of_the_scopes_root(tmp_path: Path) -> None:
+    """A normal shell pulls into the user root's cache and never touches the system root; an elevated shell pulls into the system root's."""
     normal = CliWorld(tmp_path / "a")
     elevated = CliWorld(tmp_path / "b", elevated=True)
     for machine in (normal, elevated):
         machine.fake.add_url("https://github.com/guraltsev/gupkg-registry/archive/HEAD.zip", registry_zip(version_files("gamma", "1.0")))
 
-    refused = normal.cli("registry", "sync")
-    synced = elevated.cli("registry", "sync")
+    refused = normal.cli("registry", "pull")
+    synced = elevated.cli("registry", "pull")
 
     assert refused.code == 0, refused.err
     assert (normal.user / ".gupkg" / "registry" / "main" / "state.toml").is_file() and not (normal.system_root / ".gupkg").exists()

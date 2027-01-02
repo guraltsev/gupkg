@@ -21,6 +21,7 @@ from gupkg.services.http import HttpClient
 from gupkg.services.prepare import PrepareError, run_prepare
 from gupkg.services.track import run_tracker
 from gupkg.services.unpack import UnpackError, UnpackPlan, unpack_artifact
+from gupkg.services.safepath import safe_file_name
 from gupkg.services.values import file_name_from_url
 from gupkg.system.fake import FakeHttp, FakeSystem
 from tests.support.archive import make_zip, tree
@@ -135,10 +136,10 @@ def test_a_case_only_rename_is_allowed_and_a_real_collision_is_not(tmp_path: Pat
     assert (app / "foo.exe").read_text() == "foo"
 
 
-def test_only_the_transport_and_the_elevation_module_touch_the_registry_ctypes_the_url_opener_or_a_shell() -> None:
+def test_only_the_system_and_elevation_modules_touch_the_registry_ctypes_the_url_opener_or_a_shell() -> None:
     """No service or other module of gupkg uses these directly."""
     pattern = re.compile(r"winreg|ctypes|" + "url" + r"open|powershell|subprocess\.run")
-    allowed = {Path("system/windows.py"), Path("selfmgmt/elevation.py")}
+    allowed = {Path("system/windows.py"), Path("system/hardlink.py"), Path("system/heldfile.py"), Path("selfmgmt/elevation.py")}
     offenders = [
         path.relative_to(SOURCE)
         for path in SOURCE.rglob("*.py")
@@ -147,3 +148,18 @@ def test_only_the_transport_and_the_elevation_module_touch_the_registry_ctypes_t
     ]
 
     assert offenders == []
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        pytest.param("a" * 200 + ".zip", "a" * 116 + ".zip", id="extension"),
+        pytest.param("a" * 200 + ".TAR.gz", "a" * 113 + ".TAR.gz", id="two-extensions"),
+        pytest.param("a" * 115 + ". b" + "c" * 90 + ".zip", "a" * 115 + ".zip", id="dot-and-blank-at-the-cut"),
+        pytest.param("a" * 119 + " " + "b" * 90, "a" * 119, id="blank-at-the-cut"),
+        pytest.param("a" * 100 + "." + "b" * 90, "a" * 100 + "." + "b" * 19, id="no-extension"),
+    ],
+)
+def test_a_long_file_name_keeps_its_extension_and_never_ends_in_a_dot_or_a_blank(name: str, expected: str) -> None:
+    """The extension says what kind of file it is, and Windows drops dots and blanks at the end, so the file would not be found again."""
+    assert safe_file_name(name) == safe_file_name(expected) == expected

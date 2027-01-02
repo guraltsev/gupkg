@@ -41,7 +41,8 @@ COMMANDS = [
 ]
 # The subcommands of the commands that have them.
 SUBCOMMANDS = [
-    ("registry", "sync"), ("registry", "status"), ("registry", "list"), ("registry", "add"), ("registry", "remove"),
+    ("source", "list"), ("source", "status"), ("source", "pull"), ("source", "add"), ("source", "set"), ("source", "move"), ("source", "rename"), ("source", "remove"),
+    ("registry", "pull"), ("registry", "status"), ("registry", "list"), ("registry", "add"), ("registry", "remove"),
     ("pkg", "new"), ("pkg", "check"), ("pkg", "adopt"), ("pkg", "pack"), ("pkg", "pin"), ("pkg", "bundle"), ("pkg", "launchers"), ("pkg", "export"),
     ("settings", "show"), ("settings", "path"), ("settings", "init"), ("settings", "set"),
     ("self", "status"), ("self", "repair"), ("self", "update"),
@@ -202,12 +203,15 @@ def test_a_bare_skip_checksum_does_not_swallow_the_next_word(cli_world: CliWorld
 
 
 def test_the_recorded_decision_names_who_allowed_the_skip(cli_world: CliWorld) -> None:
-    """The receipt records skipped-cli for the bare flag and skipped-setting / user-approved for the manager's reasons."""
-    for index, (flag, decision) in enumerate((("--skip-checksum", "skipped-cli"), ("--skip-checksum=setting", "skipped-setting"),
-                                              ("--skip-checksum=user-approved", "user-approved"))):
+    """The receipt records skipped-cli for the bare flag and skipped-setting / user-approved for the manager's reasons, and the warning says the same in words."""
+    setting = 'because the setting checksum.missing = "install" allows it'
+    for index, (flags, decision, why) in enumerate(((["--skip-checksum"], "skipped-cli", "because --skip-checksum was given"),
+                                                    (["--skip-checksum=setting"], "skipped-setting", setting), ([], "skipped-setting", setting),
+                                                    (["--skip-checksum=user-approved"], "user-approved", "because you allowed it"))):
         name = f"tool{index}"
         cli_world.publish(name, "1.0.0", hashed=False)
-        assert cli_world.cli("install", name, flag).code == 0
+        installed = cli_world.cli("install", name, *flags)
+        assert installed.code == 0 and why in installed.out + installed.err, (flags, installed)
         assert read_receipt(cli_world.user / name, "1.0.0").data["checksum"]["decision"] == decision
 
 

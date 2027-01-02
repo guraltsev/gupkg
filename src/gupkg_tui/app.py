@@ -27,7 +27,7 @@ HELP = [
     "  l shows the log, g reloads.",
     "While something runs",
     "  Esc asks whether to cancel after the current package; the package that runs finishes cleanly and the rest is skipped.",
-    "Everywhere: ? help, Esc back or quit, q quit.",
+    "Everywhere: ? help, Esc back or quit. q quits; in the log, the version list and this help it only goes back.",
 ]
 
 

@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+from gupkg.engine.holding import InPlace
 from gupkg.engine.installer import InstallerError, expand_arguments, run_installer
 from gupkg.engine.receipts import read_receipt
 from gupkg.model.checksum import ChecksumRecord, parse_skip_flag
@@ -171,7 +172,7 @@ def test_require_is_judged_after_the_installer_ran(world: World) -> None:
     result = world.one("install", "gimp")
 
     package = world.user / "gimp"
-    assert not result.ok and result.error["code"] == "unpack-failed" and "gimp-3.exe" in result.error["message"]
+    assert not result.ok and result.error["code"] == "installer-failed" and "gimp-3.exe" in result.error["message"]
     assert not (package / "1.0.0" / "App").exists() and not (package / "current").exists()
 
 
@@ -459,15 +460,38 @@ def test_a_normal_run_does_not_judge_the_folder(tmp_path: Path) -> None:
     assert len(double.calls) == 1
 
 
-def test_a_cached_file_that_changed_after_verification_is_not_run(tmp_path: Path) -> None:
-    """The installer is hashed again right before it is copied; a replaced file never runs."""
+@pytest.mark.parametrize("linked", [True, False], ids=["hard-link", "no-link-possible"])
+def test_nobody_can_change_a_downloaded_installer_while_it_runs(world: World, monkeypatch: pytest.MonkeyPatch, linked: bool) -> None:
+    """It is the file that was verified, under its own name; neither that name nor the one in the download cache can be written to."""
+    double, install = publish_installer(world), world.fake.processes[SETUP.lower()]
+    if not linked:
+        monkeypatch.setattr("os.link", lambda *_, **__: (_ for _ in ()).throw(OSError("other drive")))
+
+    def _attack(call: Any) -> Any:
+        """Try to change the installer under both names, then install."""
+        [cached] = (world.user / ".gupkg" / "cache").glob("*.file")
+        for name in (cached, *([Path(call.argv[0])] if linked else [])):
+            with pytest.raises(PermissionError):
+                name.write_bytes(b"MZ something else entirely")
+        return install(call)
+
+    world.fake.processes[SETUP.lower()] = _attack
+
+    result = world.one("install", "gimp")
+
+    assert result.ok and len(double.calls) == 1, result.error
+
+
+def test_a_file_that_cannot_be_linked_and_changed_since_is_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its copy is compared while it is made."""
     world, cached, work, stage = direct_world(tmp_path)
     double = InstallerDouble()
     world.fake.processes[SETUP.lower()] = double
     fetched = fetched_for(cached)
     cached.write_bytes(b"MZ something else entirely")
+    monkeypatch.setattr("os.link", lambda *_, **__: (_ for _ in ()).throw(OSError("other drive")))
 
-    with pytest.raises(Exception, match="changed after it was verified"):
+    with pytest.raises(InstallerError, match="changed after it was verified"):
         run_installer(world.engine, fetched, ["/DIR=$Stage"], stage, work, (), "gimp", "1.0.0")
 
     assert double.calls == []
@@ -749,7 +773,7 @@ def test_a_data_file_that_is_not_the_pinned_one_stops_the_install(world: World, 
 @pytest.mark.parametrize(("line", "where"), [
     pytest.param('files = { "a.bin" = "12" }', "files.a.bin", id="bad-hash"),
     pytest.param(f'files = {{ "../a.bin" = "{"0" * 64}" }}', "'../a.bin'", id="outside"),
-    pytest.param(f'files = {{ "a.bin" = "{"0" * 64}" }}', "file://", id="not-local"),
+    pytest.param(f'files = {{ "a.bin" = "{"0" * 64}" }}', "needs file", id="not-local"),
     pytest.param("timeout_minutes = 0", "timeout_minutes", id="no-time"),
     pytest.param("timeout_minutes = 1201", "timeout_minutes", id="too-long"),
     pytest.param('cleanup = "C:/x.ps1"', "source.installer.cleanup", id="script-elsewhere"),
@@ -818,7 +842,8 @@ def test_an_elevated_run_checks_and_runs_copies_of_the_data_files(tmp_path: Path
 
     run_installer(
         world.engine, fetched_for(cached), ["/DIR=$Stage"], stage, work, (), "gimp", "1.0.0",
-        beside=drive / SETUP, files={"setup-1.bin": hashlib.sha256(b"data").hexdigest()},
+        beside=InPlace((drive / SETUP, drive / "setup-1.bin"), "standard users can change it"),
+        files={"setup-1.bin": hashlib.sha256(b"data").hexdigest()},
     )
 
     assert Path(double.calls[0].argv[0]) == work / "installer" / SETUP

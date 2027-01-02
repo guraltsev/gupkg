@@ -27,6 +27,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from gupkg.report.summary import packages_text
 from gupkg.system.port import System
 from gupkg.system.windows import WindowsSystem
 
@@ -82,7 +83,7 @@ def _print_summary(outcomes: Sequence[Outcome]) -> None:
     """Print the counts, then the packages by outcome: updated, to review, failed (with the reason) and current."""
     # One summary line with the non-zero status counts.
     counts = {status: sum(1 for o in outcomes if o.status == status) for status in ("added", "pinned", "current", "failed")}
-    print("summary: " + ", ".join(f"{count} {status}" for status, count in counts.items() if count) + f" of {len(outcomes)} packages", flush=True)
+    print("summary: " + ", ".join(f"{count} {status}" for status, count in counts.items() if count) + f" of {packages_text(len(outcomes))}", flush=True)
     # Packages that changed the registry, with the subsets that need a human look.
     written = [o for o in outcomes if o.status in ("added", "pinned")]
     if written:
@@ -217,7 +218,7 @@ def _run_validate(args: argparse.Namespace, system: System, environ: Mapping[str
     for problem in report.problems:
         print(f"problem: {problem}")
     print(
-        f"{report.packages} packages, {report.versions} pinned versions, {len(report.hook_files)} hook files, "
+        f"{packages_text(report.packages)}, {report.versions} pinned versions, {len(report.hook_files)} hook files, "
         f"{len(report.unpinned)} unpinned: {'OK' if report.ok else str(len(report.problems)) + ' problems'}"
     )
     return 0 if report.ok else 1

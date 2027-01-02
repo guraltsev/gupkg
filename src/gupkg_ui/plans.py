@@ -37,6 +37,8 @@ class PackageRow(ListRow):
         The target the CLI understands for this row.
     status_word : str
         The status in the words a person uses.
+    version_word : str
+        The active version in the words of a table.
 
     Methods
     -------
@@ -62,13 +64,18 @@ class PackageRow(ListRow):
         """
         return cls(
             row.name, row.status, row.version, row.newest_known, row.path, row.following, tuple(literal(text) for text in row.warnings),
-            row.restriction, row.restriction_reason, row.problems,
+            row.restriction, row.restriction_reason, row.problems, row.maybe_installed, row.way_back,
         )
 
     @property
     def status_word(self) -> str:
         """The status in the words a person uses: ``update available`` for ``outdated``, ``needs repair`` for ``broken``."""
-        return STATUS_WORDS.get(self.status, self.status)
+        return "maybe installed" if self.maybe_installed else STATUS_WORDS.get(self.status, self.status)
+
+    @property
+    def version_word(self) -> str:
+        """The active version; ``unknown`` when it cannot be told, so that nobody takes a package that needs repair for uninstalled."""
+        return self.version or ("unknown" if self.status == "broken" or self.maybe_installed else "-")
 
     @property
     def target(self) -> str:

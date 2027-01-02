@@ -3,15 +3,15 @@
 ``gupkg-manager`` (or ``gupkg-manager tui``) opens the browser over every package. The other commands use the same words as the browser's keys and act
 on named packages or on ``--all``:
 
-- ``status [--json]``: one line per package (installed version, newest version known here, status, registry entry); it never contacts a vendor;
+- ``status [--json]``: one line per package (installed version, newest version known here, status, where its recipe is from); it never contacts a vendor;
 - ``update <names>|--all [--check-only|--download-only] [--refresh-recipe]``: ask each package's vendor, download and verify the new version and
   switch to it; ``--check-only`` reports and changes nothing, ``--download-only`` prepares and switches nothing, ``--refresh-recipe`` first
-  replaces each package's own update recipe with its registry's;
+  replaces each package's own update recipe with the one of its source;
 - ``verify <names>|--all [--fix]``, ``repair <names>|--all``, ``install <names>``, ``uninstall <names> [--purge]``;
-- ``sync``: refresh the registry's recipes.
+- ``pull``: refresh the caches of the remote sources (``sync`` is its older name).
 
 A command that changes something says in plain words what will happen and asks once (``--yes`` answers). The program manages the scope of its own
-process: an administrator's shell the system root, any other shell the user's. Every command but ``sync`` and ``status`` takes ``--json`` for one result
+process: an administrator's shell the system root, any other shell the user's. Every command but ``pull`` and ``status`` takes ``--json`` for one result
 document on standard output (human text then goes to standard error). Everything the manager does to a package is a call to the ``gupkg`` of the same
 gupkg tree. The removed spellings (``check-updates``, ``check``) are usage errors that print the new spelling.
 
@@ -51,7 +51,7 @@ from gupkg_ui.session import EXIT_FAILED, EXIT_INPUT, BatchOutcome, BatchSession
 from gupkg_ui.startup import StartupError, UiEnvironment, add_root_options, build_environment
 
 from .app.app import ManagerApp
-from .batch import load_inventory, named, pick, repair_all, update_all, verify_all
+from .batch import left_out, load_inventory, named, pick, repair_all, update_all, verify_all
 
 # Program name used in messages and as the parser's ``prog``.
 PROGRAM = "gupkg-manager"
@@ -142,8 +142,8 @@ async def _command(args: argparse.Namespace, environment: UiEnvironment, stdin: 
     # Human text goes to standard error when standard output carries the document.
     stream = stderr if args.json else stdout
     command = args.command
-    if command == "sync":
-        return await _sync(environment, stream)
+    if command in ("pull", "sync"):
+        return await _pull(environment, stream)
 
     # Inventory: one read-only read, in-process; without it nothing can be selected.
     try:
@@ -154,6 +154,19 @@ async def _command(args: argparse.Namespace, environment: UiEnvironment, stdin: 
     if command == "status":
         return _status(rows, stdout, json=args.json)
     chosen = named(rows, args.names) if args.names else pick(rows, command)
+    passed: list[str] = []
+    if command == "update" and not args.names:
+        passed = left_out(rows)
+    elif command == "repair":
+        # A plain install may activate another version than the one in use, so that package is not repaired without its version.
+        passed = left_out([row for row in chosen if row.way_back] if args.names else rows, command)
+    for line in passed:
+        print(line, file=stream)
+    if command == "repair" and passed and (args.names or not chosen):
+        print("Nothing was repaired.", file=stream)
+        if args.json:
+            stdout.write(dumps(outcome_document(command, BatchOutcome(problems=passed, exit_code=EXIT_FAILED))))
+        return EXIT_FAILED
     if not chosen:
         print(f"No packages to {command}.", file=stream)
         if args.json:
@@ -210,7 +223,7 @@ async def _confirmed_command(
     print(what, file=stream)
     print(f"  {'Package':<24} Installed", file=stream)
     for row in rows:
-        print(f"  {literal(row.name, limit=60):<24} {literal(row.version or '-', limit=40)}", file=stream)
+        print(f"  {literal(row.name, limit=60):<24} {literal(row.version_word, limit=40)}", file=stream)
     print(after, file=stream)
     # ``--yes`` was given without reading this; the run itself writes the same facts to its log.
     if command == "uninstall" and args.purge and not args.yes:
@@ -238,11 +251,11 @@ def _status(rows: Sequence[PackageRow], stdout: TextIO, *, json: bool) -> int:
     if not present:
         print("No packages.", file=stdout)
         return 0
-    print(f"{'Name':<24} {'Installed':<14} {'Newest known':<14} {'Status':<18} Registry entry", file=stdout)
+    print(f"{'Name':<24} {'Installed':<14} {'Newest known':<14} {'Status':<18} Recipe from", file=stdout)
     for row in present:
         newest = row.newest_known if row.status == "outdated" else "-"
         print(
-            f"{literal(row.name, limit=24):<24} {literal(row.version or '-', limit=14):<14} {literal(newest or '-', limit=14):<14} "
+            f"{literal(row.name, limit=24):<24} {literal(row.version_word, limit=14):<14} {literal(newest or '-', limit=14):<14} "
             f"{literal(row.status_word, limit=18):<18} {literal(row.following or '-', limit=60)}",
             file=stdout,
         )
@@ -250,11 +263,11 @@ def _status(rows: Sequence[PackageRow], stdout: TextIO, *, json: bool) -> int:
     return 0
 
 
-async def _sync(environment: UiEnvironment, stream: TextIO) -> int:
-    """Refresh what the sources offer (``gupkg registry sync``, which reads the folders too) and return its exit code."""
+async def _pull(environment: UiEnvironment, stream: TextIO) -> int:
+    """Refresh what the sources offer (``gupkg source pull``, which notes what the local ones hold too) and return its exit code."""
     session = BatchSession(environment.client, ConsoleSink(stream))
     logs = environment.settings.root / ".gupkg" / "logs"
-    outcome = await session.run([Step("registry sync", ("registry", "sync"), (), logs)])
+    outcome = await session.run([Step("source pull", ("source", "pull"), (), logs)])
     return outcome.exit_code
 
 
@@ -321,7 +334,7 @@ def _selection_problem(args: argparse.Namespace) -> str | None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    """Build the grammar: root options, then ``tui``, ``status``, ``update``, ``verify``, ``repair``, ``install``, ``uninstall`` or ``sync``."""
+    """Build the grammar: root options, then ``tui``, ``status``, ``update``, ``verify``, ``repair``, ``install``, ``uninstall`` or ``pull``."""
     parser = argparse.ArgumentParser(
         prog=PROGRAM, description="The general gupkg manager: a browser over every package, and the same operations as commands for scripts and schedules.",
     )
@@ -333,7 +346,9 @@ def _parser() -> argparse.ArgumentParser:
         description="One line per package: installed version, newest version known here, health, recipe source. No vendor is asked.",
     )
     status.add_argument("--json", action="store_true", help="print the list as one JSON document")
-    commands.add_parser("sync", help="Refresh what the sources offer.", description="Refresh what the sources offer (gupkg registry sync).")
+    commands.add_parser("pull", help="Refresh the caches of the remote sources.", description="Refresh the caches of the remote sources (gupkg source pull).")
+    # The older name still works and is not listed.
+    commands.add_parser("sync", description="Older spelling of `pull`.")
 
     # The commands that act on packages share one shape: names or --all, --yes and --json.
     for name, text, takes_all in (
@@ -347,7 +362,7 @@ def _parser() -> argparse.ArgumentParser:
         leaf = commands.add_parser(name, help=text, description=text)
         leaf.add_argument("names", nargs="*", metavar="NAME", help="the packages to act on")
         if takes_all:
-            leaf.add_argument("--all", action="store_true", help="act on every package (update and repair: every installed package)")
+            leaf.add_argument("--all", action="store_true", help="act on every package (update and repair: every installed package; what is left out is named)")
         leaf.add_argument("--json", action="store_true", help="print one JSON result document on standard output; human text goes to standard error")
         leaf.add_argument("--yes", action="store_true", help="answer the confirmation (and run without any question)")
         if name == "update":
@@ -356,7 +371,7 @@ def _parser() -> argparse.ArgumentParser:
             variant.add_argument("--download-only", action="store_true", help="download and prepare the new versions; switch nothing")
             leaf.add_argument(
                 "--refresh-recipe", action="store_true",
-                help="replace each package's own update recipe (_check_updates) with its registry's; the old one is saved in the package's .gupkg\\recipes",
+                help="replace each package's own update recipe (_check_updates) with the one of its source; the old one is saved in the package's .gupkg\\recipes",
             )
         if name == "verify":
             leaf.add_argument("--fix", action="store_true", help="repair what is wrong (asked first)")

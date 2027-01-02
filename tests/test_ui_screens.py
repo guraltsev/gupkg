@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from gupkg_ui.client import Client
+from gupkg_ui.console import closing_text
 from gupkg_ui.follow import EventStream
 from gupkg_ui.render import EventRenderer, Note, verdict_lines
 from gupkg_ui.screens.modals import ConfirmScreen
@@ -88,6 +89,8 @@ def test_every_screen_of_the_manager_has_a_hint_line_and_a_status_line(tmp_path:
         await pilot.press("question_mark")
         await wait_for(pilot, lambda: has(app, "Browser"), "help")
         assert_frame(app, width), seen.append("help")
+        # The end of the help fits on the large screen only.
+        assert width < 200 or has(app, "q quits; in the log, the version list and this help it only goes back")
         # Close the help, open the package view and its log view.
         await pilot.press("escape")
         await pilot.press("enter")
@@ -161,6 +164,7 @@ def test_the_package_program_has_the_frame_and_escape_leaves_it(tmp_path: Path, 
         """Open, check the frame, press Escape."""
         await wait_for(pilot, lambda: has(app, "Installed:"), "the package view")
         assert has(app, "alpha") and has(app, "Versions in the package folder")
+        assert [line.split("  ")[-1].strip() for line in screen_text(app) if "2.0.0" in line and "populated" in line] == ["no upstream"]
         assert_frame(app, size[0])
         assert screen_text(app)[0].strip() == "Esc quit  u update  c look only  v verify  r repair  s switch  ? help"
         await pilot.press("escape")
@@ -187,7 +191,7 @@ def test_the_keys_and_the_state_are_said_in_plain_words_at_80x24(tmp_path: Path,
     async def scenario(app, pilot) -> None:
         """Keep the browser, the help, the package view, the update confirmation and the finished run view as they are drawn."""
         await open_browser(app, pilot)
-        await wait_for(pilot, lambda: "registry main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
+        await wait_for(pilot, lambda: "source main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
         seen["browser"] = screen_text(app)
         await pilot.press("question_mark")
         await wait_for(pilot, lambda: has(app, "Browser"), "the help")
@@ -229,7 +233,7 @@ def test_the_browser_lists_the_packages_and_the_status_line_counts_them(tmp_path
     async def scenario(app, pilot) -> None:
         """Read the table and the status line."""
         await open_browser(app, pilot)
-        await wait_for(pilot, lambda: "registry main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
+        await wait_for(pilot, lambda: "source main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
         rows = screen_text(app)
         assert any(word in rows[1] for word in ("Name", "Version")) and any("alpha" in row and "update available → 2.0.0" in row for row in rows)
         assert "2 packages · 2 updates available · 0 need repair" in rows[-1]
@@ -245,7 +249,7 @@ def test_the_browser_shows_the_scope_on_the_status_line_at_80x24_and_has_no_mode
     async def scenario(app, pilot) -> None:
         """Wait for the inventory and keep what the screen and the app show."""
         await open_browser(app, pilot)
-        await wait_for(pilot, lambda: "registry main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
+        await wait_for(pilot, lambda: "source main @ 4f2a9c1" in app.registry and has(app, "2 packages"), "the registry state")
         shown["rows"], shown["title"], shown["label"] = screen_text(app), app.sub_title, app.env.scope_label
 
     # Act: show the browser and capture the rows.
@@ -398,7 +402,7 @@ def test_an_unreadable_inventory_is_shown_in_the_status_line_not_a_crash(tmp_pat
 
 
 def test_an_unreadable_registry_status_shows_a_message_in_the_status_line_at_80x24(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """A registry status that cannot be read is not left out silently: ``ERROR: registry unreadable: <reason>`` leads the program's part of the status line, the full text is in ``app.problems``, the browser still lists the packages."""
+    """A registry status that cannot be read is not left out silently: ``ERROR: sources unreadable: <reason>`` leads the program's part of the status line, the full text is in ``app.problems``, the browser still lists the packages."""
     recorded_fake.read_scenario["registry status"] = []
     recorded_fake.respond("registry status", error=OSError("cache is locked"))
     seen: dict[str, object] = {}
@@ -406,7 +410,7 @@ def test_an_unreadable_registry_status_shows_a_message_in_the_status_line_at_80x
     async def scenario(app, pilot) -> None:
         """Wait for the error and keep the screen."""
         await open_browser(app, pilot)
-        await wait_for(pilot, lambda: "registry unreadable" in screen_text(app)[-1], "the message in the status line")
+        await wait_for(pilot, lambda: "sources unreadable" in screen_text(app)[-1], "the message in the status line")
         seen["screen"], seen["problems"] = screen_text(app), list(app.problems)
 
     # Act: show the browser while the registry status cannot be read.
@@ -415,7 +419,7 @@ def test_an_unreadable_registry_status_shows_a_message_in_the_status_line_at_80x
     # Assert: the message is on the status line and the packages are still listed.
     screen = seen["screen"]
     print("\n".join(screen))
-    assert "ERROR: registry unreadable: cache is locked" in screen[-1] and len(screen[-1]) <= 80
+    assert "ERROR: sources unreadable: cache is locked" in screen[-1] and len(screen[-1]) <= 80
     assert any("alpha" in row for row in screen) and "OSError" in seen["problems"][0] and "locked" in seen["problems"][0]
 
 
@@ -441,6 +445,88 @@ def test_no_read_of_the_manager_starts_the_cli(tmp_path: Path, recorded_fake: Fa
     run_app(tmp_path, recorded_fake, scenario)
 
     assert recorded_fake.calls() == [] and {"list", "list --available", "info", "registry status"} <= set(recorded_fake.read_calls())
+
+
+def test_a_package_whose_active_version_cannot_be_read_is_unknown_not_uninstalled(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """A package whose ``current`` cannot be read needs repair and is not called "not installed"; what each source has is listed by its name, as in ``gupkg info``."""
+    document = fixture_json("info_alpha.json", tmp_path)
+    document["packages"][0].update(
+        status="broken", version=None, problems=['"current" could not be read: access denied'], following="main/alpha", registry_versions=["2.0.0"],
+        sources={"backup": ["1.0.0", "1.0.0.local.1"]},
+        last_check={"checked": "2026-01-02T03:04:05Z", "found": "2.0.0", "outcome": "newer", "phases": {}})
+    recorded_fake.read_scenario["info"].clear()
+    recorded_fake.respond("info", doc=document)
+
+    async def scenario(app, pilot) -> None:
+        """Read the view of ``gupkg-tui``."""
+        await wait_for(pilot, lambda: has(app, "Installed: unknown"), "the package view")
+        assert has(app, "status: needs repair") and has(app, "access denied") and not has(app, "not installed")
+        assert has(app, "In source main: 2.0.0") and has(app, "In source backup: 1.0.0, 1.0.0.local.1")
+        assert has(app, "Last look for updates: 2026-01-02T03:04:05Z, found 2.0.0 (newer)")
+
+    async def browse(app, pilot) -> None:
+        """Read the row of the browser, which says the same about the version."""
+        await wait_for(pilot, lambda: has(app, "needs repair"), "the browser")
+        assert any(row.split()[:4] == ["alpha", "unknown", "needs", "repair"] for row in screen_text(app)) and has(app, "· 1 need")
+        assert screen_text(app)[-1].count("1 package ·") == 1
+
+    run_app(tmp_path, recorded_fake, scenario, program="tui")
+    listed = list_doc([("alpha", "user", "broken", None, None, None)])
+    recorded_fake.read_scenario["list"].clear()
+    recorded_fake.respond("list", doc=listed)
+    run_app(tmp_path, recorded_fake, browse)
+
+
+def test_the_browser_says_what_an_install_does_and_which_packages_an_update_passes_over(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """Only an installed package is installed "again"; U names what it leaves out, and a package that may be installed is not called uninstalled."""
+    document = list_doc([
+        ("lost", "user", "broken", None, "2.0", str(tmp_path / "lost")), ("old", "user", "local", None, "1.0", str(tmp_path / "old")),
+        ("spare", "user", "local", None, "3.0", str(tmp_path / "spare")), ("tool", "user", "installed", "1.0", None, str(tmp_path / "tool")),
+        ("web", "user", "available", None, None, None),
+    ])
+    document["packages"][1]["maybe_installed"] = "it is not known whether it is installed: run one of two commands"
+    recorded_fake.read_scenario["list"].clear()
+    recorded_fake.respond("list", doc=document)
+    asked: list[str] = []
+
+    async def scenario(app, pilot) -> None:
+        """Open the question of every row, then press U."""
+        await wait_for(pilot, lambda: has(app, "spare"), "the browser")
+        assert any(row.split()[:4] == ["old", "unknown", "maybe", "installed"] for row in screen_text(app)) and has(app, "1 needs repair")
+        for _ in range(5):
+            await pilot.press("i")
+            await wait_for(pilot, lambda: has(app, "Install "), "the question")
+            asked.append(" ".join(" ".join(screen_text(app)).replace("│", " ").split()))
+            await pilot.press("escape")
+            await wait_for(pilot, lambda: not has(app, "Install "), "the browser")
+            await pilot.press("down")
+        await pilot.press("U")
+        await wait_for(pilot, lambda: has(app, "Left out, needs repair: lost") and has(app, "Left out, not known whether"), "what is left out")
+
+    run_app(tmp_path, recorded_fake, scenario, size=(120, 40), toasts=True)
+
+    lost, old, spare, tool, web = asked
+    assert "Install lost?" in lost and "Install old?" in old and all("not known which version was active" in text and "takes the newest version in its folder" in text for text in (lost, old))
+    # The list names the newest version anywhere (3.0), which may be one of a source; an install takes the newest one in the folder.
+    assert "Install spare?" in spare and "takes the newest version in its folder" in spare and "3.0" not in spare and "installed again" not in spare and "x uninstalls it" in spare
+    assert "Install or repair tool?" in tool and "the active version, 1.0, is installed again" in tool
+    assert "Install web?" in web and "newest version" in web and "installed again" not in web and recorded_fake.calls() == []
+
+
+def test_the_package_view_says_that_a_package_may_be_installed(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """The version, the status, the status line and the note agree, and no newer version is offered."""
+    document = fixture_json("info_alpha.json", tmp_path)
+    document["packages"][0].update(status="local", version=None, newest_known="2.0.0", problems=[], maybe_installed="it is not known whether it is installed: two ways")
+    recorded_fake.read_scenario["info"].clear()
+    recorded_fake.respond("info", doc=document)
+
+    async def scenario(app, pilot) -> None:
+        """Read the view of ``gupkg-tui``."""
+        await wait_for(pilot, lambda: has(app, "Installed: unknown"), "the package view")
+        assert any(line.strip() == "status: maybe installed" for line in screen_text(app)) and has(app, "Note: it is not known whether it is installed")
+        assert "alpha maybe installed" in screen_text(app)[-1]
+
+    run_app(tmp_path, recorded_fake, scenario, program="tui")
 
 
 def test_the_run_view_puts_the_run_state_before_the_scope_at_80x24(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
@@ -629,7 +715,7 @@ def test_the_purge_question_shows_the_other_copies(tmp_path: Path, recorded_fake
 
     async def scenario(app, pilot) -> None:
         """Open the package and ask for a purge."""
-        await wait_for(pilot, lambda: has(app, "Registry versions"), "the package view")
+        await wait_for(pilot, lambda: has(app, "Recipe"), "the package view")
         await pilot.press("X")
         await wait_for(pilot, lambda: has(app, "Delete alpha and ALL its data?"), "the question")
         assert has(app, "1.0 has a certified copy in games.") and has(app, "1.0: the same files are in games")
@@ -641,8 +727,8 @@ def test_the_purge_question_shows_the_other_copies(tmp_path: Path, recorded_fake
     assert [call["key"] for call in recorded_fake.calls()] == ["uninstall:plan"]
 
 
-def test_a_registry_that_was_never_downloaded_is_announced_in_the_hint_line_and_the_status_line(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """With no registry downloaded, the key-hint line leads with `s DOWNLOAD THE REGISTRY` (and still fits 78 columns) and the status line says it."""
+def test_a_remote_source_that_was_never_pulled_is_announced_in_the_hint_line_and_the_status_line(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """With a remote source that was never pulled, the key-hint line leads with `s PULL THE SOURCES` (and still fits 78 columns) and the status line says it."""
     recorded_fake.read_scenario["registry status"] = []  # the fixture's preset answer is replaced
     recorded_fake.respond("registry status", doc=registry_doc(None))
     seen: dict[str, str] = {}
@@ -650,23 +736,26 @@ def test_a_registry_that_was_never_downloaded_is_announced_in_the_hint_line_and_
     async def scenario(app, pilot) -> None:
         """Read the two frame lines once the browser has loaded."""
         await open_browser(app, pilot)
-        await wait_for(pilot, lambda: "NOT DOWNLOADED" in app.registry and app.registry_unsynced and has(app, "2 packages"), "the registry state")
+        await wait_for(pilot, lambda: "NOT PULLED YET" in app.registry and app.registry_unsynced and has(app, "2 packages"), "the registry state")
         rows = screen_text(app)
         seen["hint"], seen["status"], seen["full"] = rows[0], rows[-1], app.status_line()
+        await pilot.press("a")
+        await wait_for(pilot, lambda: "so its packages are not listed" in " ".join(" ".join(screen_text(app)).split()), "why nothing is listed")
 
-    # Act: show the browser of a root whose registry was never downloaded.
-    run_app(tmp_path, recorded_fake, scenario)
+    # Act: show the browser of a root whose remote source was never pulled.
+    recorded_fake.respond("list --available", doc=list_doc([]))
+    run_app(tmp_path, recorded_fake, scenario, toasts=True)
 
-    # Assert: the hint line and the status line say that the registry is not downloaded.
-    assert seen["hint"].strip().startswith("s DOWNLOAD THE REGISTRY") and "a avail" in seen["hint"] and len(seen["hint"].rstrip()) <= 78
-    assert seen["status"].strip().startswith("user · C:\\…\\") and "2 packages" in seen["status"]
-    assert "registry main: NOT DOWNLOADED, press s" in seen["full"]
+    # Assert: the hint line and the status line say that the source is not pulled.
+    assert seen["hint"].strip().startswith("s PULL THE SOURCES") and "a avail" in seen["hint"] and len(seen["hint"].rstrip()) <= 78
+    assert seen["status"].strip().startswith("user · C:\\…\\") and "source main: NOT PULLED YET, press s" in seen["status"]
+    assert "2 packages" in seen["full"]
 
 
-def test_the_s_key_synchronises_the_registry_with_one_cli_call_and_no_package(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """In the manager, ``s`` runs ``gupkg registry sync`` once with the machine options, names no package, and returns to the browser."""
-    doc = result("registry sync", [])
-    recorded_fake.respond("registry", doc=doc, events={"dir": str(tmp_path / "roots" / "user" / ".gupkg" / "logs"), "result": doc, "packages": []})
+def test_the_s_key_pulls_the_sources_with_one_cli_call_and_no_package(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """In the manager, ``s`` runs ``gupkg source pull`` once with the machine options, names no package, and returns to the browser."""
+    doc = result("source pull", [])
+    recorded_fake.respond("source", doc=doc, events={"dir": str(tmp_path / "roots" / "user" / ".gupkg" / "logs"), "result": doc, "packages": []})
 
     async def scenario(app, pilot) -> None:
         """Press ``s`` in the browser, wait for the run to finish and leave the run view."""
@@ -679,30 +768,61 @@ def test_the_s_key_synchronises_the_registry_with_one_cli_call_and_no_package(tm
     # Act: press s in the manager.
     run_app(tmp_path, recorded_fake, scenario)
 
-    (call,) = [item for item in recorded_fake.calls() if item["key"] == "registry" and "sync" in item["argv"]]
+    (call,) = [item for item in recorded_fake.calls() if item["key"] == "source" and "pull" in item["argv"]]
     assert call["targets"] == [] and "--no-input" in call["options"] and "--json" in call["options"] and "--events-file" in call["options"]
 
 
-def test_a_finished_registry_sync_does_not_say_nothing_to_do(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
-    """A sync returns no package results; its status line says it finished, never ``nothing to do`` for a call that ran."""
-    doc = result("registry sync", [])
-    # The manager writes the events of a sync into the logs of the run's root (the user root of ``make_env``).
-    recorded_fake.respond("registry", doc=doc, events={"dir": str(tmp_path / "roots" / "user" / ".gupkg" / "logs"), "result": doc, "packages": []})
+def test_a_finished_pull_does_not_say_nothing_to_do(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
+    """A pull returns no package results; the run view and its status line say it finished, never ``nothing to do`` for a call that ran."""
+    doc = result("source pull", [])
+    # The manager writes the events of a pull into the logs of the run's root (the user root of ``make_env``).
+    recorded_fake.respond("source", doc=doc, events={"dir": str(tmp_path / "roots" / "user" / ".gupkg" / "logs"), "result": doc, "packages": []})
+    recorded_fake.read_scenario["registry status"] = [{"doc": registry_doc(None)}, {"doc": registry_doc("1234567890")}]
     seen: dict[str, str] = {}
 
     async def scenario(app, pilot) -> None:
         """Press ``s`` and read the status line once the run has finished."""
         await open_browser(app, pilot)
+        assert "NOT PULLED YET" in app.status_line()
         await pilot.press("s")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run")
         await pilot.pause()
-        seen["status"] = screen_text(app)[-1]
+        seen["status"], seen["full"] = screen_text(app)[-1], app.screen.status_text()
+        assert has(app, "Done") and not has(app, "nothing to do")
 
-    # Act: synchronise the registry from the manager.
+    # Act: pull the sources from the manager.
     run_app(tmp_path, recorded_fake, scenario)
 
     # Assert: the status line reports the finished run without claiming that nothing was done.
     assert "Finished" in seen["status"] and "nothing to do" not in seen["status"]
+    # It also says that the source is pulled, before the log is left.
+    assert "source main @ 1234567" in seen["full"] and "NOT PULLED YET" not in seen["full"]
+
+
+@pytest.mark.parametrize("told", [pytest.param(True, id="with-a-reason"), pytest.param(False, id="without-one")])
+def test_a_failed_pull_shows_its_reason_and_no_package(tmp_path: Path, recorded_fake: FakeGupkg, told: bool) -> None:
+    """The summary names the source and why it could not be pulled; a call that gives no reason is still a failure that says so."""
+    why = "source main could not be pulled, so its cache stays as it was: no network"
+    doc = result("source pull", []) | {"ok": False, "exit_code": 3}
+    recorded_fake.respond("source", doc=doc, exit=3, events={
+        "dir": str(tmp_path / "roots" / "user" / ".gupkg" / "logs"), "result": doc, "packages": [], "warnings": [why] if told else []})
+    seen: dict[str, object] = {}
+
+    async def scenario(app, pilot) -> None:
+        """Press ``s`` and keep what the finished run shows."""
+        await open_browser(app, pilot)
+        await pilot.press("s")
+        await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run")
+        await pilot.pause()
+        seen["rows"], seen["outcome"] = screen_text(app), app.screen.outcome
+
+    run_app(tmp_path, recorded_fake, scenario, size=(120, 24))
+
+    shown = "\n".join(seen["rows"])
+    assert "no target" not in shown and ("returned no result" in shown) is not told and "nothing to do" not in shown
+    assert "Failed (exit code 3)" in seen["rows"][-1] and seen["outcome"].exit_code == 3
+    closing = "\n".join(closing_text(seen["outcome"]))
+    assert (why in shown and why in closing) if told else "returned no result" in closing
 
 
 def test_every_operation_is_one_cli_call_with_the_machine_options(tmp_path: Path, recorded_fake: FakeGupkg) -> None:
@@ -843,7 +963,7 @@ def test_ctrl_c_over_a_question_asked_during_a_run_is_ignored(tmp_path: Path, re
         assert has(app, "Install it once unverified?") and app.return_code is None
         await pilot.press("n")
         await wait_for(pilot, lambda: isinstance(app.screen, RunScreen) and app.screen.outcome is not None, "the run to finish")
-        assert "refused (no checksum)" in screen_text(app)[-1]
+        assert "refused (no download checksum)" in screen_text(app)[-1]
 
     run_app(tmp_path, recorded_fake, scenario, settings=ASK)
 

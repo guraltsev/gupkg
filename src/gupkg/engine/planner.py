@@ -17,8 +17,8 @@ such as an ``App`` that is missing with no way to rebuild it.
 Implementation Approach
 -----------------------
 Planning is a pure function of its arguments: it reads no file and calls no ``System`` method, so each rule is
-tested on plain data. The shipped-``App`` rules live here: a shipped ``App`` is never dropped by cleanup, never
-replaced by ``--refresh``, and recovered from its ``download_url`` only when it is missing. Facts the plan needs
+tested on plain data. The rules for an ``App`` without an upstream, or protected by ``shipped = true``, live here: cleanup drops it only when there is
+an ``App.7z`` of it, ``--refresh`` replaces it only from one, and an address is used only when it is missing. Facts the plan needs
 that only a disk can answer (whether a script's recorded inputs still exist, which receipts there are) are
 passed in as ``CleanupFacts``.
 """
@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cmp_to_key
 from pathlib import Path
 
@@ -48,8 +48,11 @@ from ..model.plan import (
     normalize_entry,
 )
 from ..model.scope import Scope, check_supported
+from ..model.settings import KEEP_NONE, KEEP_ROOT
 from ..model.state import Candidate, Effect, PackageView, VersionState
-from ..model.version import ARCHIVE_NAME, command_name, compare_versions
+from ..model.version import ARCHIVE_NAME, command_name, compare_versions, is_own_version
+from ..redact import redact_url
+from .places import Places
 
 # Process exit status that reports a request which cannot be planned.
 EXIT_PLAN = 2
@@ -59,6 +62,14 @@ class PlanError(ValueError):
     """Report a request that cannot be planned; the message says what to do instead."""
 
     exit_code = EXIT_PLAN
+
+
+class ActiveUnknown(PlanError):
+    """Refuse to delete anything of a package while it cannot be told which version is active."""
+
+
+class CannotBeMade(PlanError):
+    """Refuse a version whose ``App`` cannot be made here, which is known before anything is changed."""
 
 
 class NameConflict(PlanError):
@@ -516,6 +527,16 @@ class CleanupFacts:
         The versions whose directory holds a bundled gupkg folder.
     in_sources : Mapping[str, str]
         The versions whose very files a connected source holds, with its name.
+    lacking : Mapping[str, tuple[str, ...]]
+        Per version, the files of its recipe that no vendor offers and that are in no ``src``, here or in a connected source.
+    accepted : frozenset of str
+        The versions whose file list may name files that the user changed (``filelog.may_have_accepted_files``).
+    young_work : tuple[str, ...]
+        The other entries of the work folder.
+    saved_as : Mapping[str, str]
+        The versions whose files were changed, or may have been, with the folder of the ``VERSION.local.N`` that has them as they are now.
+    unasked : str
+        The end of a reason to keep an ``App`` that a source could let go: which sources are not connected. Empty when all are.
     """
 
     receipts: tuple[str, ...] = ()
@@ -523,6 +544,11 @@ class CleanupFacts:
     inputs_present: Mapping[str, bool] = field(default_factory=dict)
     bundled: tuple[str, ...] = ()
     in_sources: Mapping[str, str] = field(default_factory=dict)
+    lacking: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    accepted: frozenset[str] = frozenset()
+    young_work: tuple[str, ...] = ()
+    unasked: str = ""
+    saved_as: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -548,8 +574,18 @@ class CleanupPlan:
         The work entries that are removed.
     drop_bundled : tuple[str, ...]
         The versions whose bundled gupkg folder is removed.
-    settle : tuple[tuple[str, bool], ...]
-        ``(version, needs its App)`` of the versions with both ``App`` and ``App.7z``: one of the two is removed when both are good.
+    settle : tuple[str, ...]
+        The versions whose ``App`` is removed because an ``App.7z`` in the package folder has the same files, which the run reads first: their own, or that
+        of the version in ``saved_as``.
+    only_in_source : tuple[str, ...]
+        Those of ``drop_apps`` that may go only because a connected source has the same files: neither a file in a ``src`` nor the vendor
+        would give them back.
+    kept_work : tuple[str, ...]
+        The work entries that stay, because they changed too short a time ago to be given up.
+    told : tuple[str, ...]
+        Those of ``kept_apps`` whose reason the user can change, by a command or by connecting a source: the run names them too.
+    saved_as : Mapping[str, str]
+        ``CleanupFacts.saved_as`` of the versions that lose their ``App``: that folder is the other copy, whatever else there is.
     empty : bool
         Return whether there is nothing to remove.
     """
@@ -560,7 +596,11 @@ class CleanupPlan:
     drop_receipts: tuple[str, ...] = ()
     drop_work: tuple[str, ...] = ()
     drop_bundled: tuple[str, ...] = ()
-    settle: tuple[tuple[str, bool], ...] = ()
+    settle: tuple[str, ...] = ()
+    only_in_source: tuple[str, ...] = ()
+    kept_work: tuple[str, ...] = ()
+    told: tuple[str, ...] = ()
+    saved_as: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
@@ -580,7 +620,7 @@ class CleanupPlan:
             "kept_apps": [{"version": version, "why": why} for version, why in self.kept_apps],
             "drop_receipts": list(self.drop_receipts), "drop_work": list(self.drop_work),
             "drop_bundled": list(self.drop_bundled),
-            "settle": [{"version": version, "drop": ARCHIVE_NAME if needed else "App"} for version, needed in self.settle],
+            "settle": list(self.settle), "only_in_source": list(self.only_in_source), "kept_work": list(self.kept_work), "saved_as": dict(self.saved_as),
         }
 
 
@@ -596,6 +636,7 @@ def plan_install(
     chosen: Chosen,
     desired: Sequence[Effect],
     *,
+    places: Places,
     notes: Sequence[str] = (),
     copy_in: CopyIn | None = None,
     package_path: Path | None = None,
@@ -618,6 +659,8 @@ def plan_install(
         The version to activate and its manifest.
     desired : sequence of Effect
         The integration effects the version declares for this mode.
+    places : Places
+        Where ``App`` can be made from (``find_places``).
     notes : sequence of str
         Facts to report (the origin label, what the mode left out).
     copy_in : CopyIn, optional
@@ -665,8 +708,7 @@ def plan_install(
 
     # How App is obtained and whether anything has to happen.
     populate = plan_populate(
-        manifest, chosen.state, refresh=request.refresh, url_from=url_from, copy_in=copy_in is not None,
-        allow_installer=allow_installer,
+        manifest, chosen.state, places, refresh=request.refresh, url_from=url_from, allow_installer=allow_installer,
     )
 
     # The integration diff against what the install record says is applied now. An effect that is recorded but
@@ -700,14 +742,12 @@ def plan_install(
 
 
 def plan_populate(
-    manifest: Manifest, state: VersionState | None, *, refresh: bool, url_from: str, copy_in: bool = False,
-    allow_installer: bool = True,
+    manifest: Manifest, state: VersionState | None, places: Places, *, refresh: bool, url_from: str, allow_installer: bool = True,
 ) -> PopulatePlan:
     """Decide how the version's ``App`` is obtained and whether that has to happen now.
 
-    A populated ``App`` stays unless ``refresh`` asks to rebuild one that can be rebuilt; a shipped ``App`` is
-    never replaced. A missing ``App`` is rebuilt from the ``download_url`` or the populate script, whatever
-    ``shipped`` says; with neither there is no way to recover it.
+    A populated ``App`` stays unless ``refresh`` asks to rebuild it. One with ``shipped = true`` and an upstream is then replaced only
+    from an ``App.7z``. A missing ``App`` is made from the first of the *places*, whatever ``shipped`` says.
 
     Parameters
     ----------
@@ -715,12 +755,12 @@ def plan_populate(
         The manifest of the chosen version.
     state : VersionState or None
         The local version directory, when the version is on disk.
+    places : Places
+        Where ``App`` can be made from; only archives when ``shipped = true`` protects the one that is there.
     refresh : bool
-        Whether ``--refresh`` asks to rebuild a rebuildable ``App``.
+        Whether ``--refresh`` asks to rebuild ``App``.
     url_from : str
         Where the download URL comes from, reported in the checksum plan.
-    copy_in : bool
-        Whether the version directory is being copied into the package root.
     allow_installer : bool
         Whether a vendor installer may be planned.
 
@@ -731,8 +771,9 @@ def plan_populate(
 
     Raises
     ------
-    PlanError
-        With ``App is missing and no way to recover it.`` when nothing can populate a missing ``App``.
+    CannotBeMade
+        When ``App`` has to be made and no place has anything to make it from. The message starts with ``App is missing and no way to
+        recover it.`` when it is missing, and names what is refused and which sources are not connected.
     """
     # Classify how the App comes about, and what is already there.
     source = manifest.source
@@ -740,28 +781,34 @@ def plan_populate(
         "git" if source.kind == "git" else "download"
     )
     populated = bool(state is not None and state.populated)
-    recoverable = source.recoverable
+    recoverable, first = source.recoverable, places.first
 
-    # The nearest place is the archive beside pkg.toml: nothing is downloaded, built or run through an installer.
-    if state is not None and state.packed and (refresh or not populated):
-        return PopulatePlan("packed", True, f"{ARCHIVE_NAME} is unpacked", recoverable=True)
-    # Plan the checksum rules when there is a download to verify.
+    # Plan the checksum rules when there is a download, or a saved one, to verify.
     checksum = None
-    if source.download_url is not None:
+    if source.populate == "download":
         git = source.git
         checksum = plan_checksum(
-            source.download_url, source.sha256, url_from=url_from, commit=git.commit if git else None, git=kind == "git"
+            source.download_url or source.file, source.sha256, url_from=url_from, commit=git.commit if git else None, git=kind == "git"
         )
 
-    # A populated App is kept; only --refresh rebuilds it, and never a shipped one.
-    if populated:
-        if refresh and recoverable and not source.shipped:
-            return _populate_plan(kind, True, "--refresh rebuilds the App", source, checksum, recoverable, allow_installer)
-        why = "the shipped App is never replaced" if refresh and source.shipped else "App is already populated"
-        return _populate_plan(kind, False, why, source, checksum, recoverable, allow_installer)
-    if not recoverable:
-        raise PlanError(APP_MISSING_ERROR)
-    return _populate_plan(kind, True, "App is missing", source, checksum, recoverable, allow_installer)
+    # A populated App is kept; only --refresh rebuilds it. What `shipped` protects against is that the vendor has other files now.
+    protected = source.shipped and recoverable and (first is None or first.kind != "archive")
+    if populated and (not refresh or protected):
+        why = "shipped = true protects the App that is here" if refresh else "App is already populated"
+        return replace(_populate_plan(kind, False, why, source, checksum, recoverable, allow_installer), refused=places.refusals)
+    if first is None:
+        raise CannotBeMade(f"{'The App stays as it is: nothing is here to make it from again.' if populated else APP_MISSING_ERROR} {places.why_none()}")
+
+    # An archive is the finished program: nothing is downloaded, built or run through an installer.
+    why = "--refresh rebuilds the App" if populated else "App is missing"
+    if first.kind == "archive":
+        found = PopulatePlan("packed", True, f"{ARCHIVE_NAME} is unpacked", recoverable=True)
+    else:
+        found = _populate_plan(kind, True, why, source, checksum, recoverable, allow_installer)
+        found = replace(found, extra=tuple(
+            {**places.wanted(item.file).to_data(), "file": item.file, "url": item.download_url, "sha256": item.sha256} for item in source.extra
+        ))
+    return replace(found, place=first.to_data(), refused=places.refusals)
 
 
 def _populate_plan(
@@ -777,7 +824,7 @@ def _populate_plan(
     # A vendor installer is code from the vendor: it needs the setting and a pinned checksum.
     installer = source.installer.run if source.runs_installer and kind == "download" else None
     if installer is not None and needed and not allow_installer:
-        raise PlanError(
+        raise CannotBeMade(
             f"This version {INSTALLER_LABEL} ([source.installer]), and the setting hooks.allow_vendor_installers is false; "
             "nothing was installed."
         )
@@ -852,6 +899,19 @@ def _effect_line(item: PlannedEffect) -> PlanStep:
     return PlanStep(f"{item.effect.kind}  {label}{suffix}", kind)
 
 
+def _where(place: Mapping[str, str | None]) -> str:
+    """Return the path of a place, with the name of its source."""
+    return f"{place['path']}" + (f" (source {place['source']})" if place["source"] is not None else "")
+
+
+def _keeping(view: PackageView, context: Scope) -> list[PlanStep]:
+    """Return the step that says where the downloads are kept (``install.keep_sources``), if they are."""
+    place = context.settings["install.keep_sources"]
+    if place.casefold() == KEEP_NONE or view.name.casefold() == "gupkg":
+        return []
+    return [PlanStep("keep what was downloaded in " + ("src of the version folder" if place.casefold() == KEEP_ROOT else f"the source {place}"))]
+
+
 def _install_phases(
     request: Request,
     view: PackageView,
@@ -868,32 +928,39 @@ def _install_phases(
     # The Resolve phase says what is being moved, where from, in which scope, and any notes.
     version = chosen.candidate.version
     folder_source = context.source_name(chosen.candidate.path.parent.parent) if chosen.candidate.source == "store" else ""
-    where = {"local": "version folder in the package", "registry": f"registry {chosen.candidate.registry}", "store": f"source {folder_source}"}.get(
+    where = {"local": "version folder in the package", "registry": f"source {chosen.candidate.registry}", "store": f"source {folder_source}"}.get(
         chosen.candidate.source, chosen.candidate.source
     )
     move = f"{view.name}  {previous}  ->  {version}" if previous and previous != version else f"{view.name}  {version}"
     # The scope and the copy are said once by the run header and the log; only the move and the notes are shown to a person.
     resolve = [PlanStep(f"{move} ({where})"), PlanStep(context.describe(), "detail")]
     if copy_in is not None:
-        origin = {"distribution": "a distribution folder", "store": f"the source {folder_source}"}.get(copy_in.origin, f"registry {copy_in.registry}")
+        origin = {"distribution": "a distribution folder", "store": f"the source {folder_source}"}.get(copy_in.origin, f"the cache of source {copy_in.registry}")
         resolve.append(PlanStep(f"copy {copy_in.source} into the package root (from {origin})", "detail"))
     resolve.extend(PlanStep(text) for text in notes)
 
     # Decide which phases have work, and fill the steps of each.
-    fetching = populate.needed and populate.kind == "download"
-    verifying = populate.needed and populate.kind in ("download", "git")
+    place = populate.place or {}
+    saved = place.get("kind") == "file"
+    fetching = populate.needed and (populate.kind == "download" or bool(populate.extra))
+    verifying = populate.needed and (populate.kind in ("download", "git") or bool(populate.extra))
     building = populate.needed
     skip = "App is already populated" if not populate.needed else ""
     steps: dict[str, list[PlanStep]] = {name: [] for name in INSTALL_PHASES}
     steps["Resolve"] = resolve
-    if fetching:
-        steps["Fetch"].append(PlanStep(f"{'find' if chosen.manifest.source.on_drive else 'download'} {populate.url}"))
-    if verifying:
-        steps["Verify"].append(PlanStep(f"checksum: {populate.checksum.sha256 if populate.checksum else 'n/a'}"))
+    steps["Fetch"] += [
+        PlanStep(f"take {_where(item)}" if item["kind"] == "file" else f"download {item['file']} from {redact_url(item['url'])}") for item in populate.extra
+    ]
+    if fetching and populate.kind == "download":
+        steps["Fetch"].append(PlanStep(f"take {_where(place)}" if saved else f"{'find' if chosen.manifest.source.main_on_drive else 'download'} {populate.url}"))
+    steps["Verify"] += [PlanStep(f"download checksum of {item['file']}: {item['sha256']}") for item in populate.extra]
+    if verifying and populate.kind != "script":
+        steps["Verify"].append(PlanStep(f"download checksum: {populate.checksum.sha256 if populate.checksum else 'n/a'}"))
     # Building the App covers unpacking or running the populate source, then preparing it.
+    steps["Unpack"] += [PlanStep(reason) for reason in populate.refused]
     if building:
-        verb = {"script": f"run the populate script {populate.script}", "download": "unpack the file" if chosen.manifest.source.on_drive else "unpack the download",
-                "git": "check out the repository", "shipped": "recover the App", "packed": f"unpack {ARCHIVE_NAME}"}[populate.kind]
+        verb = {"script": f"run the populate script {populate.script}", "download": "unpack the file" if saved or chosen.manifest.source.main_on_drive else "unpack the download",
+                "git": "check out the repository", "packed": f"unpack {_where(place)}"}[populate.kind]
         if populate.kind == "download" and chosen.manifest.source.installer is not None:
             verb = "unpack the installer without running it"
         if populate.installer is not None:
@@ -908,6 +975,7 @@ def _install_phases(
         steps["Activate"].append(PlanStep(f"switch current to {version}"))
     steps["Integrate"] = [_effect_line(item) for item in effects if item.action != "keep"]
     steps["Finish"] = [PlanStep("write the receipt and the install record")]
+    steps["Finish"] += _keeping(view, context) if fetching else []
 
     # A phase without work is shown as skipped, with the reason.
     skipped_why = {
@@ -934,7 +1002,7 @@ def _install_phases(
 def plan_uninstall(request: Request, view: PackageView, context: Scope) -> InstallPlan:
     """Plan ``uninstall``: remove every recorded effect, then ``current``; ``--purge`` also deletes the package root.
 
-    The version directories (and their ``App`` folders, shipped ones above all) stay, so the package becomes
+    The version directories (and their ``App`` folders) stay, so the package becomes
     ``local`` again. ``extra`` names what ``--purge`` would delete and which ``App`` folders cannot be rebuilt,
     which is what the confirmation shows.
 
@@ -955,11 +1023,14 @@ def plan_uninstall(request: Request, view: PackageView, context: Scope) -> Insta
     Raises
     ------
     PlanError
-        If there is no package on disk.
+        If there is no package on disk, or its folder or ``current`` cannot be read.
     """
     # An uninstall needs a package on disk; every recorded effect is removed.
     if view.local is None or view.path is None:
         raise PlanError(f"'{view.name}' is not installed")
+    if view.local.current.status == "unreadable":
+        # ``current`` would stay unnoticed, and a purge could not name everything that it deletes.
+        require_known_active(view)
     effects = tuple(PlannedEffect("remove", item, item) for item in (view.record.effects if view.record else ()))
     previous = view.installed.version if view.installed is not None else None
 
@@ -1000,12 +1071,14 @@ def plan_uninstall(request: Request, view: PackageView, context: Scope) -> Insta
 def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> CleanupPlan:
     """Plan ``cleanup`` for one package (design 13.3).
 
-    Drops the ``App`` of recoverable versions that are not ``current`` beyond the newest ``keep`` older ones (when
-    nothing is installed, beyond the newest ``keep`` versions); keeps every
-    shipped ``App``, every ``App`` of a version newer than ``current`` (an update that ``update --download-only`` prepared), and the
-    ``App`` of a script-populated version whose inputs are gone (it could not be rebuilt), and every ``App`` whose file came from a
-    drive, unless a source has the version packed. Also drops receipts of versions that no longer
-    exist and everything in ``.gupkg\\work``. ``--bundled`` drops bundled gupkg copies of version directories.
+    Drops the ``App`` of every old version that has an ``App.7z``, and of recoverable versions that are not ``current`` beyond the
+    newest ``keep`` older ones (when nothing is installed, beyond the newest ``keep`` versions); keeps every
+    ``App`` without an upstream or protected by ``shipped = true``, every ``App`` of a version newer than ``current`` (an update that ``update --download-only`` prepared; one of the user's own unless ``keep`` is 0), the
+    ``App`` of a script-populated version whose inputs are gone (it could not be rebuilt), every ``App`` whose file came from a
+    drive, unless each of its files is in a ``src``, and every ``App`` that may have files which the user changed. An old version whose very files a
+    source has packed is dropped beyond ``keep`` all the same. One with changed files that a ``VERSION.local.N`` has takes no place among the ``keep``: it is
+    dropped like a packed one when that version is in the root, and with ``keep`` 0 when it is in a source. Also drops receipts of versions that no longer
+    exist and everything in ``.gupkg\\work``. ``--bundled`` drops bundled gupkg copies of version directories. Nothing in ``src`` goes.
 
     Parameters
     ----------
@@ -1024,67 +1097,122 @@ def plan_cleanup(request: Request, view: PackageView, facts: CleanupFacts) -> Cl
     Raises
     ------
     PlanError
-        If there is no package on disk.
+        If there is no package on disk, or it cannot be told which version is active.
     """
     # Cleaning needs a package root.
     if view.local is None:
         raise PlanError(f"'{view.name}' has no package root to clean")
+    require_known_active(view)
     # Sort every populated version into "kept, with a reason" or "candidate for dropping".
     current = view.installed.version if view.installed is not None else None
     kept: list[tuple[str, str]] = []
     candidates: list[VersionState] = []
     # Only populated Apps are in question; each is kept for a stated reason or becomes a candidate.
-    settle: list[tuple[str, bool]] = []
+    settle: list[str] = []
+    only_in_source: list[str] = []
+    told: list[str] = []
     for state in view.local.versions:
         if not state.populated:
             continue
-        source = state.manifest.source if state.manifest is not None else None
-
-        # A version with both copies loses the one it does not need, whatever its source is.
-        if state.packed and source is not None:
-            settle.append((state.name, needs_app(view, state.name)))
-            continue
+        source, needed = state.manifest.source if state.manifest is not None else None, needs_app(view, state.name)
+        is_saved = state.name in facts.saved_as and not needed
+        smaller = f"`gupkg pkg pack {command_name(view.name, state.name)}` and `gupkg cleanup {command_name(view.name)}` make it small"
         if current is not None and state.name.casefold() == current.casefold():
             kept.append((state.name, "current"))
         elif source is None:
             kept.append((state.name, "invalid version: kept"))
-        # A source has the same files: whatever made this App, it can come back from there.
-        elif state.name in facts.in_sources and not needs_app(view, state.name):
+        # The archive beside it, or that of a version of the user's own here, has the files and takes its space already: App goes whatever `keep` says.
+        elif not needed and (state.packed or is_saved and Path(facts.saved_as[state.name]).parent == view.path):
+            settle.append(state.name)
+        # Changed files are not what a user wants to go back to, so this App takes no place of a good version.
+        elif is_saved and request.keep:
+            kept.append((state.name, f"its files as they are now are in {facts.saved_as[state.name]}; `gupkg cleanup {command_name(view.name)} --keep 0` deletes this App"))
+            told.append(state.name)
+            continue
+        elif is_saved:
             candidates.append(state)
-        # An App that cannot be rebuilt (shipped, not recoverable, or script inputs gone) must never be dropped.
-        elif source.shipped:
-            kept.append((state.name, "shipped App is never dropped"))
+        elif state.name in facts.accepted and not needed:
+            kept.append((state.name, "its file list may name files that you changed; `gupkg verify` says what to do"))
+        # An App that cannot be rebuilt (no upstream, or script inputs gone) must never be dropped, nor one that the recipe protects.
         elif not source.recoverable:
-            kept.append((state.name, "cannot be rebuilt"))
+            kept.append((state.name, "no upstream: it cannot be made again"))
+        elif source.shipped:
+            kept.append((state.name, "shipped = true protects it"))
         elif source.populate == "script" and not facts.inputs_present.get(state.name, False):
             kept.append((state.name, "the populate script's inputs are gone"))
-        # A drive can be gone for good, and no vendor has the file then.
-        elif source.on_drive:
-            kept.append((state.name, f"its files came from a drive, not from a vendor; `gupkg pkg pack {command_name(view.name)}` makes it small"))
+        # A drive can be gone for good, and no vendor has the file then. What an installer does when it runs may change, so its file is no copy.
+        elif source.on_drive and (source.runs_installer or facts.lacking.get(state.name, source.drive_files)):
+            gone = facts.lacking.get(state.name, ())
+            what = ", ".join(source.drive_files) if source.vendor_files else "its files"
+            kept.append((state.name, f"{what} came from a drive, not from a vendor{f', and no src has {', '.join(gone)}' if gone else ''}; {smaller}"))
         # The vendor may replace a file without saying so. Without a hash nobody would notice that other files came back.
         elif source.populate == "download" and not (source.sha256 or (source.git is not None and source.git.commit)):
-            kept.append((state.name, f"no checksum says that the vendor still has the same file; `gupkg pkg pack {command_name(view.name)}` makes it small"))
+            kept.append((state.name, f"no download checksum says that the vendor still has the same file; {smaller}"))
         # A version newer than current is an update that `update --download-only` prepared.
-        elif needs_app(view, state.name):
+        elif needed:
             kept.append((state.name, "newer than current (an update is ready)"))
         else:
             candidates.append(state)
 
-    # Keep the newest `keep` older versions; drop the rest.
+        # Somewhere else there are the same files: whatever made this App, and whatever its list says, they can come back from there.
+        if needed or source is None or not kept or kept[-1][0] != state.name:
+            continue
+        if state.name in facts.in_sources:
+            kept.pop()
+            candidates.append(state)
+            only_in_source.append(state.name)
+            continue
+        # It stays. A source that is not connected may have them, and some reasons name a command: both are for the user to change.
+        kept[-1] = (state.name, kept[-1][1] + facts.unasked)
+        if facts.unasked or "`gupkg " in kept[-1][1]:
+            told.append(state.name)
+
+    # Keep the newest `keep` older versions; drop the rest. A version of the user's own that is newer than the active one is no older one
+    # and not counted; it goes only when the user wants no other version at all.
     candidates.sort(key=cmp_to_key(lambda left, right: compare_versions(right.name, left.name)))
-    for state in candidates[: request.keep]:
+    newer = [state for state in candidates if current is not None and is_own_version(state.name) and compare_versions(state.name, current) > 0]
+    older = [state for state in candidates if state not in newer]
+    for state in older[: request.keep]:
         kept.append((state.name, f"one of the {request.keep} newest older versions"))
+    if request.keep:
+        kept += [(state.name, "newer than current; `--keep 0` drops it") for state in newer]
+        newer = []
     # Receipts of vanished versions and bundled copies of existing ones are dropped too.
-    drop = tuple(state.name for state in candidates[request.keep:])
+    drop = tuple(state.name for state in (*newer, *older[request.keep:]))
     existing = {state.name.casefold() for state in view.local.versions}
     receipts = tuple(item for item in facts.receipts if item.casefold() not in existing)
     present = {name.casefold() for name in facts.bundled}
     bundled = tuple(state.name for state in view.local.versions if state.name.casefold() in present) if request.bundled else ()
-    return CleanupPlan(view.name, drop, tuple(kept), receipts, facts.work, bundled, tuple(settle))
+    return CleanupPlan(view.name, drop, tuple(kept), receipts, facts.work, bundled, tuple(settle),
+                       tuple(item for item in only_in_source if item in drop), facts.young_work, tuple(told),
+                       {version: folder for version, folder in facts.saved_as.items() if version in (*drop, *settle)})
+
+
+def from_vendor(source: Source) -> str:
+    """Return the words for the files of a recipe that have to come from their vendor again, to follow a list of others; or nothing."""
+    return f" and {' and '.join(source.vendor_files)} from its vendor" if source.vendor_files else ""
+
+
+def require_known_active(view: PackageView) -> None:
+    """Refuse to delete anything on the ground that a version is not active, when it cannot be told which one is.
+
+    Parameters
+    ----------
+    view : PackageView
+        The package.
+
+    Raises
+    ------
+    ActiveUnknown
+        If ``current`` is neither a version of the package nor absent, or is absent although the package may be installed.
+    """
+    if view.unknown_active is None:
+        return
+    raise ActiveUnknown(f"nothing was deleted, because gupkg cannot tell which version is active ({view.unknown_active}). To go on, {view.way_back}")
 
 
 def needs_app(view: PackageView, version: str) -> bool:
-    """Return whether a version is active, or newer than the active one and next in line for ``update``.
+    """Return whether a version is active, or newer than the active one and next in line for ``update``, which the user's own never is.
 
     Parameters
     ----------
@@ -1101,7 +1229,9 @@ def needs_app(view: PackageView, version: str) -> bool:
     if view.installed is None:
         return False
     order = compare_versions(version, view.installed.version)
-    return version.casefold() == view.installed.version.casefold() or (order > 0 and not view.kept.holds(version))
+    return version.casefold() == view.installed.version.casefold() or (
+        order > 0 and not view.kept.holds(version) and not is_own_version(version)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1111,7 +1241,7 @@ def needs_app(view: PackageView, version: str) -> bool:
 
 def plan_look(
     request: Request, view: PackageView, context: Scope, *, tracker_action: str, recipe: str, has_tracker: bool,
-    unfinished: str | None = None,
+    unfinished: str | None = None, problems: Sequence[str] = (),
 ) -> InstallPlan:
     """Plan ``update`` without asking the vendor (issue 038 §3.1): the recipe, the vendor, the write, the download, the switch.
 
@@ -1131,6 +1261,8 @@ def plan_look(
         Whether there is a recipe to ask the vendor with.
     unfinished : str or None
         The newest local version when it has no ``App``: with nothing newer on offer, it is the one prepared.
+    problems : sequence of str
+        What ``update`` will pass over and why.
 
     Returns
     -------
@@ -1142,19 +1274,19 @@ def plan_look(
     steps: dict[str, list[PlanStep]] = {name: [] for name in UPDATE_PHASES}
     # These steps explain the plan; a run shows them only in its log (the outcome says what was found).
     steps["Resolve"] = [PlanStep(f"{view.name}: look for a new version at the vendor", "detail"), PlanStep(context.describe(), "detail"),
-                        PlanStep(recipe, "detail")]
+                        PlanStep(recipe, "detail"), *map(PlanStep, problems)]
     if has_tracker and tracker_action in ("copy", "refresh"):
-        steps["Resolve"].append(PlanStep(f"{tracker_action} the registry's recipe into {view.name}\\_check_updates", "detail"))
+        steps["Resolve"].append(PlanStep(f"{tracker_action} the recipe of source {view.registry.registry} into {view.name}\\_check_updates", "detail"))
 
     # Track and Write: ask the vendor, then write the newer version (or prepare the newest local one still without App).
     if has_tracker:
         steps["Track"].append(PlanStep("run the recipe's [track] provider; compare with the local versions"))
         steps["Write"].append(PlanStep("render the pinned pkg.toml and write the version directory"))
     elif view.registry is not None and view.registry.versions:
-        steps["Track"].append(PlanStep(f"compare the newest version of registry {view.registry.registry} with the local versions"))
-        steps["Write"].append(PlanStep("copy the registry's version in when it is newer"))
+        steps["Track"].append(PlanStep(f"compare the newest version of source {view.registry.registry} with the local versions"))
+        steps["Write"].append(PlanStep("copy that version in when it is newer"))
     if context.stores:
-        steps["Track"].append(PlanStep(f"look for a newer packed version in {', '.join(map(str, context.stores))}"))
+        steps["Track"].append(PlanStep(f"look for a newer version in {', '.join(map(str, context.stores))}"))
     if unfinished is not None:
         steps["Track"].append(PlanStep(f"version {unfinished} has no App: with nothing newer on offer, it is the one to download"))
 
@@ -1166,6 +1298,7 @@ def plan_look(
     steps["Activate"] = [PlanStep("switch current to the newest prepared version; the old version stays")]
     steps["Integrate"] = [PlanStep("re-apply shortcuts, shims and PATH entries for the new version")]
     steps["Finish"] = [PlanStep("record the result in .gupkg\\state\\track.toml and the receipt")]
+    steps["Finish"] += _keeping(view, context)
 
     # --check-only stops after the vendor answered; --download-only before the switch.
     off: dict[str, str] = {}

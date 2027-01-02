@@ -92,7 +92,7 @@ class UiApp(App[int]):
         The scope comes first as ``user · <root>`` or ``system · <root>`` (the root shortened: ``~`` for the home folder, the middle of a long path as ``…``),
         so it is visible at 80 columns; a narrow terminal then clips the tail (the registry state), never the scope. The window title (``sub_title``)
         carries the full root. *own* is what a screen adds about itself (the package view: the package and its status), right after the scope. The run view
-        passes ``own_first=True``: the state of the run (``Synchronise the registry: Failed``) then comes before the scope, so a long root never pushes it out of an 80-column line.
+        passes ``own_first=True``: the state of the run (``Pull the sources: Failed``) then comes before the scope, so a long root never pushes it out of an 80-column line.
 
         Parameters
         ----------

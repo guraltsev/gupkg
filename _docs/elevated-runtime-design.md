@@ -339,10 +339,10 @@ Following `_docs/tests.md`:
 - **Settings.** The layered `settings.toml` (design section 11, schema 5 since issue 038) has the layers defaults, `$App`, the
   run's root and `--settings`. An elevated run is in system mode: it has no user layer to ignore, it refuses
   `--settings`, and it refuses a root layer whose folder is not admin-only.
-- **Registry source.** The package registry is its own repository (`gupkg-registry`). It is cloned only with a
+- **Remote source.** The official recipes are in their own repository (`gupkg-registry`). It is cloned only with a
   trusted `git` from an admin-only folder (user-writable copies on `PATH` are skipped, never run), with HTTPS only,
-  no hooks and user Git settings ignored; otherwise the repository archive is downloaded. Each registry is
-  cached in `<root>\.gupkg\registry\<registry name>`, and a system run uses only the system root's cache.
+  no hooks and user Git settings ignored; otherwise the repository archive is downloaded. Each remote source has
+  its cache in `<root>\.gupkg\registry\<name>`, and a system run uses only the system root's cache.
 
 ## 10. One scope per run (issue 035)
 

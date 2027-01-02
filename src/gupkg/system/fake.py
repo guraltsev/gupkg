@@ -682,9 +682,10 @@ class FakeSystem(WindowsLinks):
         str or None
             The reason, or ``None`` when admin-only.
         """
-        candidate = Path(os.path.abspath(path))
+        # Windows judges what a link leads to, and a folder with the link can be changed too.
+        candidates = (Path(os.path.abspath(path)), Path(os.path.realpath(path)))
         for untrusted in self.untrusted_dirs:
-            if candidate == untrusted or untrusted in candidate.parents:
+            if any(candidate == untrusted or untrusted in candidate.parents for candidate in candidates):
                 return f"Users can modify it (fake: {untrusted} is untrusted)"
         return None
 

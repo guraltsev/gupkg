@@ -91,7 +91,7 @@ def test_registry_name_selector_follows_that_entry_for_an_existing_local_package
     resolved = catalog.resolve("main/foo")
 
     assert resolved.view.status == "local" and resolved.view.following == "main/foo"
-    with pytest.raises(NotFound, match="registry entry 'main/nope'"):
+    with pytest.raises(NotFound, match="'main/nope' was not found"):
         catalog.resolve("main/nope")
 
 

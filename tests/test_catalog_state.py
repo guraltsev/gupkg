@@ -94,7 +94,7 @@ def test_invalid_version_is_invalid_alone_and_never_a_candidate(system, tmp_path
     ("record", "following", "note", "pinned"),
     [
         pytest.param(None, "main/foo", None, "1.3", id="no-link-follows-same-name"),
-        pytest.param(link_record("user", unlinked=True), None, "same name in registry: main (not followed)", None, id="unlink-opts-out"),
+        pytest.param(link_record("user", unlinked=True), None, "source main has the same name (not followed)", None, id="unlink-opts-out"),
         pytest.param(link_record("user", registry="main", name="bar"), "main/bar", None, "2.0", id="linked-to-another-entry"),
     ],
 )

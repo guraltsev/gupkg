@@ -74,7 +74,7 @@ def test_adopt_makes_a_package_of_the_unpacked_program_and_installs_it_in_place(
     assert result.code == 0, result.err
     manifest = read_toml(folder / "pkg.toml")
     rows = {row["name"]: row for row in manifest["shortcut"]}
-    assert manifest["format"] == 2 and manifest["source"] == {"shipped": True} and manifest["record_manifest"] is False
+    assert manifest["format"] == 2 and "source" not in manifest and manifest["record_manifest"] is False
     assert set(rows) == {"Game", "Editor"}
     assert rows["Game"] == {
         "name": "Game", "target": "$App\\game.exe", "arguments": "-windowed", "working_dir": "$App",
@@ -123,13 +123,15 @@ def test_adopt_lists_every_pkg_toml_key_and_comments_out_those_it_does_not_set(c
     assert result.code == 0, result.err
     text = (folder / "pkg.toml").read_text(encoding="utf-8")
     lines = text.splitlines()
-    assert {"[source]", "[[shortcut]]"} <= set(lines)
-    assert {"# [source.checksum]", "# [source.installer]", "# [source.git]", "# [[source.nested]]", "# [[source.extract]]",
+    assert "[[shortcut]]" in lines and "[source]" not in lines
+    assert {"# [source]", "# [source.checksum]", "# [source.installer]", "# [source.git]", "# [[source.nested]]", "# [[source.extract]]",
             "# [track]", "# [[track.level]]", "# [[track.fetch]]", "# [[prepare]]", "# [portable]", "# [[env]]", "# [[path]]",
             "# [[shim]]"} <= set(lines)
     # Assert: the keys adopt did not set are commented out with an example that parses once uncommented.
     commented = {line[2:].split(" = ")[0]: tomllib.loads(line[2:]) for line in lines if re.match(r"# [a-z0-9_]+ = ", line)}
     assert {"project_url", "modes", "requires_gupkg", "download_url", "sha256", "provider", "run_as_admin", "search_path"} <= set(commented)
+    # Assert: the old key that only repeats what a recipe without [source] says is not offered.
+    assert "shipped" not in text
 
 
 def test_adopt_never_replaces_a_pkg_toml_without_force_and_keeps_the_old_one_with_it(cli_world: CliWorld, tmp_path: Path) -> None:

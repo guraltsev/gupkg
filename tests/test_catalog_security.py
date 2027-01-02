@@ -18,6 +18,7 @@ packages.
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 
 import pytest
@@ -114,6 +115,26 @@ def test_current_that_is_a_plain_folder_or_dangling_is_reported(system, tmp_path
 
     assert read_current(folder_package, system).status == "not-a-link"
     assert read_current(dangling_package, system).status == "dangling"
+
+
+@pytest.mark.parametrize("call", ["lstat", "readlink", "scandir"], ids=str)
+def test_current_that_windows_cannot_read_is_not_taken_for_absent(system, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> None:
+    """A version that is not active may be deleted, so an error is a state of its own and keeps its text."""
+    package = make_catalog(system, tmp_path)[1]["user"] / "a"
+    write_version(package, "1.0")
+    activate(system, package, "1.0")
+    real, failing = getattr(os, call), package if call == "scandir" else package / "current"
+
+    def _read(path, *args, **options):
+        """Fail for the one folder."""
+        if Path(path) == failing:
+            raise PermissionError(5, "Access is denied", str(path))
+        return real(path, *args, **options)
+
+    monkeypatch.setattr(os, call, _read)
+    found = scan_package(package, system).current
+
+    assert found.status == "unreadable" and "Access is denied" in found.problem
 
 
 @pytest.mark.parametrize("name", ["1.0", "_check_updates"])

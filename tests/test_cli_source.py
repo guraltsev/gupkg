@@ -1,6 +1,7 @@
-"""Cover sources (issue 041): one ordered list of repositories and folders, and versions copied to a folder and taken from it.
+"""Cover sources (issue 041): one ordered list of remote addresses and local folders, and versions copied to a folder and taken from it.
 
-Behaviour covered: ``gupkg source`` edits the list, keeps the comments and the older settings file, and refuses a folder in a root; a
+Behaviour covered: ``gupkg source`` edits the list and pulls, keeps the comments and the older settings file, and refuses a folder in a root; what
+``install.keep_sources`` may name, and that it follows the name of its source; a
 version copied to a source installs in an empty root without a vendor, straight from the source; the order of the sources decides
 between equal versions; a damaged copy falls through to the next source; files that the root misses come from a source with the same
 ones; ``cleanup`` drops an ``App`` that a source has; other files under one version are refused; an unplugged source is named with the
@@ -18,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.cli import CliWorld
+from tests.support.archive import registry_zip
+from tests.support.cli import CliWorld, version_files
 
 
 def settings_text(world: CliWorld, mode: str = "user") -> str:
@@ -80,7 +82,8 @@ def test_the_list_is_edited_in_order_and_the_rest_of_the_settings_stays(cli_worl
         pytest.param(("add", "inside", "{root}\\backup"), "inside the root", id="inside-the-root"),
         pytest.param(("add", "bad name", "https://example.org/x.zip"), "must be a name", id="bad-name"),
         pytest.param(("remove", "nobody"), "there is no source 'nobody'", id="unknown"),
-        pytest.param(("rename", "main", "other"), "is a repository", id="rename-repository"),
+        pytest.param(("rename", "main", "other"), "is a remote source", id="rename-remote"),
+        pytest.param(("add", "Root", "{root}-backup"), "cannot be called Root", id="word-of-a-setting"),
     ],
 )
 def test_a_refused_edit_changes_no_settings(cli_world: CliWorld, words: tuple[str, ...], message: str) -> None:
@@ -88,6 +91,65 @@ def test_a_refused_edit_changes_no_settings(cli_world: CliWorld, words: tuple[st
     said = run(cli_world, "source", *(word.replace("{root}", str(cli_world.user)) for word in words), code=2)
 
     assert message in said and not (cli_world.user / ".gupkg" / "settings.toml").exists()
+
+
+@pytest.mark.unit
+def test_a_source_that_keeps_downloads_is_renamed_with_the_setting_and_not_removed(cli_world: CliWorld, tmp_path: Path) -> None:
+    """The setting must go on meaning the same folder; the rest of its table stays as it is."""
+    run(cli_world, "source", "add", "backup", str(tmp_path / "Backup"))
+    warned = run(cli_world, "settings", "set", "install.keep_sources", "backup")
+    file = cli_world.user / ".gupkg" / "settings.toml"
+    file.write_text(file.read_text(encoding="utf-8").replace("[install]\n", "[install]\n# mine\nrecord_manifest = false\n"), encoding="utf-8")
+
+    refused = [run(cli_world, "source", *words, code=2) for words in (
+        ("remove", "backup"), ("set", "backup", "https://example.org/x.zip"), ("rename", "backup", "none"))]
+    run(cli_world, "source", "rename", "backup", "drive")
+
+    assert "1.1.29 and older refuse every command" in warned and f"delete the line with keep_sources from {file}" in warned
+    assert all(words in text for words, text in zip(("First choose another place", "has to stay a local folder", "cannot be called none"), refused, strict=True))
+    assert tomllib.loads(settings_text(cli_world))["install"] == {"keep_sources": "drive", "record_manifest": False} and "# mine" in settings_text(cli_world)
+    run(cli_world, "settings", "set", "install.keep_sources", "none")
+    run(cli_world, "source", "remove", "drive")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        pytest.param("nobody", "there is no source 'nobody'", id="unknown"),
+        pytest.param("main", "main is a remote source", id="remote"),
+        pytest.param("E:/Backup", "there is no source", id="path"),
+    ],
+)
+def test_downloads_can_be_kept_only_in_the_root_or_in_a_local_source(cli_world: CliWorld, value: str, message: str) -> None:
+    """A wrong name would keep nothing, which is noticed only when the vendor is gone; nobody but the user writes the key."""
+    said = run(cli_world, "settings", "set", "install.keep_sources", value, code=2)
+    run(cli_world, "settings", "set", "ui.color", "never")
+
+    assert message in said and "keep_sources" not in settings_text(cli_world)
+    assert "install.keep_sources = 'none'    (defaults)" in run(cli_world, "settings", "show")
+
+
+@pytest.mark.unit
+def test_a_pull_refreshes_a_remote_source_and_says_that_a_local_one_needs_none(cli_world: CliWorld, tmp_path: Path) -> None:
+    """``pull`` takes all sources or the named one; ``sync``, its older name, still does the same for scripts, and no help names it."""
+    # Arrange: a remote source and a local one.
+    cli_world.fake.add_url("https://github.com/guraltsev/gupkg-registry/archive/HEAD.zip", registry_zip(version_files("gamma", "1.0")))
+    run(cli_world, "source", "add", "backup", str(tmp_path / "Backup"))
+    assert "not pulled yet: gupkg source pull" in run(cli_world, "source", "status")
+    assert "source main was not pulled yet, so its packages are not listed; run `gupkg source pull`" in run(cli_world, "list", "--available")
+    assert "not pulled" not in run(cli_world, "list")
+
+    # Act and assert: the local one is not pulled, and both are reported by name.
+    local = run(cli_world, "source", "pull", "backup")
+    assert "backup is a local folder: it is read directly and needs no pull (0 packages)" in local and "main" not in local
+    assert "source main: pulled" in run(cli_world, "source", "pull") and "gamma" in run(cli_world, "search", "--offline")
+    assert "gamma" in (listed := run(cli_world, "list", "--available")) and "not pulled" not in listed
+    assert "there is no source 'Nope'; configured: main, backup" in run(cli_world, "source", "pull", "Nope", code=2)
+    for group in ("source", "registry"):
+        document = cli_world.cli(group, "sync", "main", "--json").document()
+        assert document["command"] == f"{group} sync" and document["registries"][0]["status"] == "current"
+        assert "pull" in run(cli_world, group, "--help") and "sync" not in run(cli_world, group, "--help")
 
 
 @pytest.mark.process
@@ -149,6 +211,13 @@ def test_files_that_the_root_misses_come_from_a_source_and_cleanup_relies_on_it(
     run(cli_world, "source", "add", "backup", str(tmp_path / "Backup"))
     run(cli_world, "pkg", "pack", "tool@1.0", "-o", "backup")
 
+    # Act and assert: it stays while the source is not connected, and the run says so as its plan does.
+    (tmp_path / "Backup").rename(tmp_path / "away")
+    planned, ran = (run(cli_world, "cleanup", "tool", "--keep", "0", *plan) for plan in (["--plan"], []))
+    why = "the App of 1.0: no upstream: it cannot be made again; backup is not connected, so not asked"
+    assert old.is_dir() and f"keep {why}" in planned and f"kept {why}" in ran and "the App of 2.0" not in ran
+    (tmp_path / "away").rename(tmp_path / "Backup")
+
     # Act and assert: now it goes, and switching back takes it from the source.
     run(cli_world, "cleanup", "tool", "--keep", "0")
     assert not old.exists()
@@ -165,11 +234,11 @@ def test_other_files_under_the_same_version_are_refused_and_can_have_a_number_of
     run(cli_world, "source", "add", "backup", str(tmp_path / "Backup"))
     run(cli_world, "pkg", "pack", "tool", "-o", "backup")
     (cli_world.user / "tool" / "1.0" / "App" / "app.exe").write_text("modded", encoding="utf-8")
-    run(cli_world, "pkg", "accept", "tool")
 
     # Act: refused under the same number, accepted under another one.
     assert "--as 1.0.local.1" in run(cli_world, "pkg", "pack", "tool", "-o", "backup", code=3)
-    run(cli_world, "pkg", "pack", "tool@1.0", "-o", "backup", "--as", "1.0.local.1")
+    assert "gupkg switch tool 1.0.local.1" in run(cli_world, "pkg", "pack", "tool@1.0", "-o", "backup", "--as", "1.0.local.1")
+    assert "exists already" in run(cli_world, "pkg", "pack", "tool@1.0", "-o", "backup", "--as", "1.0.local.1", code=3)
 
     # Assert: a bare name takes the original, the full name the modded one.
     lose_root(cli_world)
@@ -189,7 +258,7 @@ def test_an_unplugged_source_is_named_with_the_version_that_it_held(cli_world: C
     run(cli_world, "install", "tool@2.0")
     run(cli_world, "source", "add", "games", str(tmp_path / "Games"))
     run(cli_world, "pkg", "pack", "tool@2.0", "-o", "games")
-    run(cli_world, "source", "sync", "games")
+    run(cli_world, "source", "pull", "games")
     run(cli_world, "install", "tool@1.0", "--yes")
     shutil.rmtree(cli_world.user / "tool" / "2.0")
     (cli_world.user / "tool" / ".gupkg" / "hold.toml").unlink(missing_ok=True)

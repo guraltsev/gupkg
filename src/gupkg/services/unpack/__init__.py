@@ -36,7 +36,9 @@ from pathlib import Path
 from ...model.manifest import ExtractRule, NestedArchive, Source
 from ...report.events import Step, emit
 from ...system.port import Mode, System
-from ..safepath import UnsafePath, confine, remove_tree, safe_file_name
+from ..safepath import UnsafePath, confine, safe_file_name
+from ..target import target_problem
+from ..workfolder import remove_work
 from .detect import detect_kind, require_kind
 from .extract import LOCAL_ARCHIVE_LIMITS, Budget, Limits, UnpackError, check_tree, extract_archive
 from .gitsource import checkout_commit
@@ -159,6 +161,8 @@ def unpack_artifact(
     ------
     UnpackError
         If the archive or an option is unsafe, a check fails, or the kind is wrong.
+    TargetError
+        If the disk is full or the folder of *destination* cannot be written.
     """
     # Refuse an existing destination, then work only inside a private scratch folder beside it.
     if destination.exists():
@@ -196,8 +200,10 @@ def unpack_artifact(
         # One last walk, then the tree appears under its final name in one rename.
         files, size = check_tree(raw, limits)
         os.replace(raw, destination)
+    except Exception as error:
+        raise target_problem(error, destination.parent) or error
     finally:
-        remove_tree(scratch)
+        remove_work(scratch)
     return UnpackReport(kind, files, size)
 
 
@@ -259,8 +265,10 @@ def unpack_git(system: System, mode: Mode, url: str, ref: str | None, commit: st
         # One last walk, then the tree appears under its final name in one rename.
         files, size = check_tree(raw, limits)
         os.replace(raw, destination)
+    except Exception as error:
+        raise target_problem(error, destination.parent) or error
     finally:
-        remove_tree(scratch)
+        remove_work(scratch)
     return UnpackReport("git", files, size, resolved)
 
 

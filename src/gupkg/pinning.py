@@ -10,7 +10,7 @@ Usage and API
 ``pin_hash(version_dir, record)`` edits ``<version_dir>\\pkg.toml`` and returns a ``PinResult``;
 ``pin_text(text, record)`` is the same edit on text. ``record`` is the receipt's
 ``ChecksumRecord`` (``gupkg.model.checksum.parse_checksum_record``). Errors are ``PinError``.
-``replace_source_keys(text, values)`` is the line edit itself, which ``gupkg.packing`` uses too.
+``replace_source_keys(text, values)`` is the line edit itself.
 
 Implementation Approach
 -----------------------

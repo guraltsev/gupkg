@@ -53,6 +53,7 @@ from ..model.checksum import is_https_url
 from ..model.trackspec import check_header_map
 from ..system.port import HttpResponse, Mode, ResponseTooLarge, System
 from .safepath import safe_file_name
+from .target import target_problem
 from .values import file_name_from_url
 
 # Default seconds one request may take before it fails.
@@ -827,7 +828,7 @@ class HttpClient:
         for _hop in range(MAX_REDIRECTS + 1):
             if require_https and not is_https_url(current):
                 part.unlink(missing_ok=True)
-                raise HttpError(f"{url[:80]} led to {current[:80]}, which is not https; a download without a checksum must be https on every hop")
+                raise HttpError(f"{url[:80]} led to {current[:80]}, which is not https; a file without a download checksum must come over https on every hop")
             delay = self.backoff
             response = None
             for attempt in range(self.retries + 1):
@@ -853,6 +854,9 @@ class HttpClient:
                 except HttpError:
                     raise
                 except OSError as error:
+                    # Trying again does not make room on the disk.
+                    if (problem := target_problem(error, part.parent)) is not None:
+                        raise problem from error
                     if time.monotonic() >= deadline:
                         raise HttpError(f"{url} took longer than the allowed {self.download_deadline:g} seconds in total") from error
                     if attempt == self.retries:

@@ -195,7 +195,7 @@ def test_a_skipped_checksum_is_listed_as_unverified(world: World) -> None:
     result = world.one("verify", "tool")
 
     notes = [note["message"] for note in result.details["notes"] if note["kind"] == "unverified"]
-    assert notes == ['installed without a checksum (checksum.missing = "install")']
+    assert notes == ['installed without a download checksum (checksum.missing = "install")']
 
 
 def test_an_unverified_install_says_so_in_its_own_result(world: World) -> None:
@@ -204,7 +204,7 @@ def test_an_unverified_install_says_so_in_its_own_result(world: World) -> None:
 
     result = world.one("install", "tool")
 
-    assert result.ok and result.warnings == ('tool 1.0.0: installed without a checksum (checksum.missing = "install")',)
+    assert result.ok and result.warnings == ('tool 1.0.0: installed without a download checksum (checksum.missing = "install")',)
 
 
 def test_a_skipped_checksum_is_shown_in_the_verify_phase_of_the_run(world: World) -> None:
@@ -235,7 +235,7 @@ def test_a_skipped_checksum_is_shown_in_the_verify_phase_of_the_run(world: World
             current = None
         elif isinstance(event, Warning) and current == "Verify":
             inside.append(event.text)
-    assert any("installed without a checksum (--skip-checksum)" in text for text in inside)
+    assert any("installed without a download checksum (--skip-checksum)" in text for text in inside)
 
 
 def test_a_stored_verified_is_shown_as_a_self_report_in_user_mode(world_with_tool_installed: World) -> None:

@@ -32,7 +32,7 @@ def main() -> None:
             for version in ("1.0.0", "2.0.0"):
                 folder = work / "home" / "opt" / name / version
                 (folder / "App").mkdir(parents=True)
-                (folder / "pkg.toml").write_text(f'format = 2\ndescription = "{name}"\n[source]\nshipped = true\n', encoding="utf-8")
+                (folder / "pkg.toml").write_text(f'format = 2\ndescription = "{name}"\n', encoding="utf-8")
                 (folder / "App" / "app.exe").write_text("x", encoding="utf-8")
         # Write settings that confine the recorded run to the temporary tree; with no registry the run never goes online.
         (work / "temp").mkdir()

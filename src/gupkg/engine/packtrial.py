@@ -25,8 +25,8 @@ from pathlib import Path
 from ..catalog.local import DATA_DIR_NAME
 from ..model.state import PackageFiles, VersionState
 from ..report.events import Step, emit
-from ..services.safepath import remove_tree
 from ..services.unpack.sevenzip import PACK_LEVELS, SevenZip, SevenZipError
+from ..services.workfolder import remove_work
 from .context import Engine, require_trusted_tools, require_work_folder
 from .filelog import skipped_paths
 from .packed import PackError, dictionary_size, list_app
@@ -115,7 +115,7 @@ def run_trials(engine: Engine, package_path: Path, state: VersionState, kept: Pa
     except SevenZipError as error:
         raise PackError(f"the levels could not be tried: {error}") from error
     finally:
-        remove_tree(work)
+        remove_work(work)
 
 
 def suggest(trials: Sequence[Trial], unpacked: int) -> tuple[str | None, str]:

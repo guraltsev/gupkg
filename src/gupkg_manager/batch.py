@@ -1,7 +1,8 @@
 """The manager's own batch logic: the inventory of every package, which packages a command acts on, and the batch commands.
 
 ``gupkg-manager`` reads the inventory in-process (the core functions behind ``gupkg list --json``) and selects the packages a command acts on: the
-named ones, or with ``--all`` (``update``: every installed package that is not broken; ``repair``: every installed package;
+named ones, or with ``--all`` (``update``: every installed package that is not broken; ``repair``: every installed package,
+except one whose active version is unknown and would have to be chosen;
 ``verify``: every package of the root). The confirmation and the
 execution (one call of the CLI, in the run's scope) are the shared flows of ``gupkg_ui.flows``, which the batch functions here apply to the selection.
 
@@ -24,6 +25,7 @@ from collections.abc import Sequence
 from gupkg_ui.flows import run_operation, run_update
 from gupkg_ui.interaction import Interaction
 from gupkg_ui.plans import PackageRow
+from gupkg_ui.render import literal
 from gupkg_ui.session import BatchOutcome, BatchSession, Sink
 from gupkg_ui.startup import UiEnvironment
 
@@ -65,7 +67,7 @@ def pick(rows: Sequence[PackageRow], command: str) -> list[PackageRow]:
     """Return the rows an ``--all`` batch of *command* acts on.
 
     ``update`` takes every installed package that is not broken (an update asks each one's vendor; a broken package needs repair first),
-    ``repair`` every installed package, and any other command every package that is in a root.
+    ``repair`` every installed package except one whose active version a person has to name, and any other command every package that is in a root.
 
     Parameters
     ----------
@@ -88,8 +90,38 @@ def pick(rows: Sequence[PackageRow], command: str) -> list[PackageRow]:
     if command == "update":
         return [row for row in rows if row.status in UPDATABLE]
     if command == "repair":
-        return [row for row in rows if row.status in INSTALLED]
+        return [row for row in rows if row.status in INSTALLED and row.way_back is None]
     return [row for row in rows if row.status != "available"]
+
+
+def left_out(rows: Sequence[PackageRow], command: str = "update") -> list[str]:
+    """Return why an update or a repair passes over some of *rows*, one sentence per reason; a repair names each way back.
+
+    Parameters
+    ----------
+    rows : Sequence of PackageRow
+        The packages that were listed.
+    command : str, default="update"
+        ``update`` or ``repair``.
+
+    Returns
+    -------
+    list of str
+        Nothing when no package is passed over that may be installed.
+
+    Examples
+    --------
+    >>> left_out([PackageRow("a", "broken", None, "1", None, None), PackageRow("b", "local", None, "1", None, None)])
+    ['Left out, needs repair: a']
+    """
+    repair = command == "repair"
+    choose = [row for row in rows if repair and row.way_back]
+    broken = [literal(row.name, limit=60) for row in rows if row.status == "broken" and not repair]
+    unknown = [literal(row.name, limit=60) for row in rows if row.maybe_installed and row not in choose]
+    lines = [f"Left out, not known which version was active: {literal(row.name, limit=60)}: {literal(row.way_back)}" for row in choose]
+    return lines + [f"Left out, {why}: {', '.join(names)}" for why, names in (
+        ("needs repair", broken), ("not known whether installed (`gupkg info NAME` says what to do)", unknown),
+    ) if names]
 
 
 def named(rows: Sequence[PackageRow], names: Sequence[str]) -> list[PackageRow]:

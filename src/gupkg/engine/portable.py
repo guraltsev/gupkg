@@ -13,7 +13,8 @@ Usage and API
 ``hand_over(system, app, data_dir, persist)`` links or copies it into the incoming ``App``;
 ``copy_whole(source, target)`` copies a file or folder so that *target* is complete or absent;
 ``named_items(persist, *folders)`` replaces patterns such as ``*.dcp`` by the names that match;
-``create_markers(app, manifest)`` creates the ``[portable] markers`` of a portable package in a staged ``App``. ``PortableError`` reports a persisted path that would leave ``App`` or ``data``.
+``create_markers(app, manifest)`` creates the ``[portable] markers`` of a portable package in a staged ``App``;
+``changed_markers(old, new, manifest, persist)`` names what the files there hold that another ``App`` does not have. ``PortableError`` reports a persisted path that would leave ``App`` or ``data``.
 
 Implementation Approach
 -----------------------
@@ -36,6 +37,7 @@ from ..catalog.local import canonical_path, is_inside, is_reparse_point
 from ..core import write_bytes_atomic
 from ..model.manifest import Manifest
 from ..model.state import is_pattern, path_matcher, plain_path
+from ..services.http import file_digest
 from ..services.safepath import remove_tree
 from ..system.port import System
 
@@ -258,6 +260,67 @@ def create_markers(app: Path, manifest: Manifest) -> list[str]:
         path.write_text(marker.content or "", encoding="utf-8", newline="")
         done.append(f"marker {marker.path}")
     return done
+
+
+def marker_paths(manifest: Manifest | None, persist: Sequence[str]) -> list[str]:
+    """Return the paths of the ``[portable] markers`` that are no persisted data.
+
+    Parameters
+    ----------
+    manifest : Manifest or None
+        The definition of the version.
+    persist : sequence of str
+        What the version persists; such a file is in ``data``.
+
+    Returns
+    -------
+    list of str
+        Relative paths with ``/``.
+    """
+    if manifest is None or manifest.portable is None:
+        return []
+    is_data = path_matcher(persist)
+    return [path for marker in manifest.portable.markers if not is_data(path := plain_path(marker.path))]
+
+
+def changed_markers(old: Path, new: Path, manifest: Manifest | None, persist: Sequence[str]) -> list[str]:
+    """Return the files in the place of a marker of *old* that *new* does not have with the same content.
+
+    No file list and no archive has them, so they would be lost with *old*.
+
+    Parameters
+    ----------
+    old, new : Path
+        An ``App`` and the one that replaces it.
+    manifest : Manifest or None
+        The definition of the version.
+    persist : sequence of str
+        What the version persists.
+
+    Returns
+    -------
+    list of str
+        Relative paths with ``/``. A folder in the place of a marker gives the files in it; links hold nothing and are left out.
+
+    Raises
+    ------
+    OSError
+        If a file cannot be read.
+    """
+    found: list[str] = []
+    is_data = path_matcher(persist)
+    for item in marker_paths(manifest, persist):
+        top = old / item
+        if is_reparse_point(top):
+            continue
+        files = [Path(folder, name) for folder, _, names in os.walk(top) for name in names] if top.is_dir() else [top] if top.exists() else []
+        for path in files:
+            name = path.relative_to(old).as_posix()
+            if is_reparse_point(path) or is_data(name):
+                continue
+            if not (new / name).is_file() or file_digest(new / name)[0] != file_digest(path)[0]:
+                found.append(name)
+    return found
 
 
 def scratch_name(prefix: str) -> str:

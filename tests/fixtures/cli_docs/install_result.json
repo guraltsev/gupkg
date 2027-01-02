@@ -14,9 +14,10 @@
       "mode": "user",
       "exit_code": 0,
       "receipt": "@ROOT@\\home\\opt\\gamma\\1.0.0\\App.info",
-      "log": "@ROOT@\\home\\opt\\gamma\\.gupkg\\logs\\20261226T201255Z-install.log",
+      "log": "@ROOT@\\home\\opt\\gamma\\.gupkg\\logs\\20270102T094024Z-install.log",
       "warnings": [],
       "details": {
+        "vendor": "not asked",
         "origin": "local",
         "populated": false
       }

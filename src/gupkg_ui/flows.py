@@ -290,7 +290,7 @@ async def purge_facts(env: UiEnvironment, rows: Sequence[PackageRow]) -> list[Te
     subjects, _ = safe_subjects("uninstall", [subject_of(row) for row in rows])
     lines: list[Text] = []
     try:
-        document = await env.client.query(["uninstall", *targets_after_options("uninstall", ["--purge", "--plan"], [item.target for item in subjects])])
+        document = await env.client.query(targets_after_options("uninstall", ["--purge", "--plan"], [item.target for item in subjects]))
         for item in document["plans"]:
             if "plan" not in item:
                 lines.append(Text(f"{literal(item['target'])}: it is not known what would be lost: {literal((item['result'].get('error') or {}).get('message'))}"))

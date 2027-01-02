@@ -241,7 +241,7 @@ def test_a_waived_optional_checksum_source_is_shown_returned_and_the_download_re
     text = (world.user / "tool" / "1.1.0" / "pkg.toml").read_text(encoding="utf-8")
     assert result.ok and result.version == "1.1.0" and "sha256" not in text and "[source.checksum]" not in text
     assert len(result.warnings) == 2 and "optional checksum source" in result.warnings[0] and result.details["notes"] == list(result.warnings)
-    assert result.warnings[1] == 'tool 1.1.0: installed without a checksum (checksum.missing = "install")'
+    assert result.warnings[1] == 'tool 1.1.0: installed without a download checksum (checksum.missing = "install")'
     assert any("optional checksum source" in line for line in seen)
     assert read_receipt(world.user / "tool", "1.1.0").data["checksum"]["decision"] == "skipped-setting"
 
@@ -569,4 +569,4 @@ def test_an_update_that_installs_unverified_says_so_in_its_result(world: World) 
 
     result = world.one("update", "tool")
 
-    assert result.ok and any("installed without a checksum" in text for text in result.warnings)
+    assert result.ok and any("installed without a download checksum" in text for text in result.warnings)

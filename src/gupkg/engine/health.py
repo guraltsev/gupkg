@@ -36,14 +36,15 @@ from ..model.checksum import unverified_note
 from ..model.manifest import Manifest, parse_manifest
 from ..model.plan import effect_key, effect_label
 from ..model.state import Effect, PackageFilesError, PackageView, VersionState
-from ..model.version import DATA_DIR_NAME, MANIFEST_NAME, command_name
+from ..model.version import ARCHIVE_NAME, DATA_DIR_NAME, MANIFEST_NAME, command_name
 from ..system.port import Mode, System
 from .effects import EffectContext, EffectError, desired_effects, verify_each
 from ..launchers import VERSION_LAUNCHERS, launcher_text
 from ..services.fingerprint import FingerprintError, differences, fingerprint_directory, verify_directory
 from .definitions import CORRECTABLE, definition_state
-from .filelog import NO_LOG, compare_app, is_self_updating, settled_log, skipped_paths
-from .packed import advice
+from .filelog import NO_LOG, compare_app, is_self_updating, may_have_accepted_files, settled_log, skipped_paths
+from .packed import ACCEPTED, advice, ways_without_list
+from .places import Places
 from .planner import diff_effects, provided_names
 from .receipts import read_receipt, receipt_checksum
 
@@ -120,7 +121,8 @@ class Diagnosis:
 
 def diagnose(
     system: System, view: PackageView, *, mode: Mode, full: bool = False,
-    owners: Mapping[tuple[str, str], str] | None = None, context: EffectContext | None = None,
+    owners: Mapping[tuple[str, str], str] | None = None, context: EffectContext | None = None, sources: Sequence[Path] = (),
+    places: Places = Places(),
 ) -> Diagnosis:
     """Diagnose one package.
 
@@ -139,6 +141,11 @@ def diagnose(
         another package is reported as a ``name-conflict`` problem. Nothing is changed.
     context : EffectContext, optional
         Where the effects of the package go; with it, what the active version declares is compared with the install record.
+    sources : sequence of Path
+        The connected sources, in which a version name that a message suggests must be free.
+    places : Places
+        Where ``App`` of the active version can be made from (``find_places``). A missing one can be fixed when there is any place; changed
+        files only from an ``App.7z``.
 
     Returns
     -------
@@ -153,23 +160,24 @@ def diagnose(
     # ``current`` and the install record itself.
     current = view.local.current
     if current.status not in ("absent", "valid"):
-        problems.append(Problem("current", current.problem or f"current is {current.status}"))
+        problems.append(Problem("current", f"{current.problem or f'current is {current.status}'}. To go on, {view.way_back}"))
     problems.extend(Problem("record", text) for text in view.problems)
     if view.kept.hold_problem is not None:
         notes.append(Problem("hold", view.kept.hold_problem))
     if current.status == "absent" and view.local.versions and view.record is not None and view.record.effects:
         problems.append(Problem("current-missing", _current_missing_text(view)))
     if view.installed is None:
-        return Diagnosis(False, tuple(problems), ())
+        unknown = (Problem("maybe-installed", f"{view.name}: {view.undecided}"),) if view.undecided is not None else ()
+        return Diagnosis(False, tuple(problems), unknown)
 
     # The active App must exist and be non-empty; a missing one is repaired when its source can rebuild it.
     version = view.installed.version
     state = view.local.version(version)
     manifest = state.manifest if state is not None else None
     if not view.installed.app_populated:
-        recoverable = bool(manifest is not None and (manifest.source.recoverable or state.packed))
+        why = f"; it cannot be made again: {places.why_none()}" if manifest is not None and manifest.source.recoverable and places.first is None else ""
         problems.append(Problem(
-            "app-missing", view.installed.app_problem or f"the App of {version} is missing or empty", recoverable,
+            "app-missing", f"{view.installed.app_problem or f'the App of {version} is missing or empty'}{why}", places.first is not None,
         ))
 
     # Every effect of the install record must still be on the machine.
@@ -201,6 +209,7 @@ def diagnose(
             ))
 
     # What the receipt says, and what can be checked again.
+    notes.extend(_accepted_notes(view, sources))
     receipt = read_receipt(view.local.path, version)
     if receipt.problem:
         notes.append(Problem("receipt", receipt.problem))
@@ -208,7 +217,8 @@ def diagnose(
         notes.extend(_receipt_notes(receipt.data, view))
     if state is not None and manifest is not None:
         if view.installed.app_populated:
-            found = _app_problems(view, state, full)
+            archived = any(item.kind == "archive" and not item.refused for item in places.items)
+            found = _app_problems(view, state, full, sources, archived)
             (notes if found and found[0].kind == "no-log" else problems).extend(found)
     if state is not None:
         if manifest is not None and manifest.unknown:
@@ -270,7 +280,7 @@ def _receipt_notes(data: dict, view: PackageView) -> list[Problem]:
     notes: list[Problem] = []
     record = receipt_checksum(data)
     if "checksum" in data and record is None:
-        return [Problem("receipt", "the receipt's checksum record is not valid; the install is treated as unverified")]
+        return [Problem("receipt", "what the receipt says about the download checksum is not valid; the install is treated as unverified")]
     if record is None:
         return notes
     # Either the checksum was skipped, or note whether the registry fingerprint left App uncovered.
@@ -283,8 +293,8 @@ def _receipt_notes(data: dict, view: PackageView) -> list[Problem]:
         if record.decision == "registry-fingerprint" and isinstance(origin, dict) and origin.get("app_covered") is False:
             notes.append(Problem(
                 "verified-partly",
-                "verified (App not covered): the shipped App is not covered by the registry fingerprint (version 1 of the "
-                "fingerprint ignores App); its files are compared only with the install-time record",
+                "verified (App not covered): the App comes with the version, and the fingerprint of the source "
+                "ignores it; its files are compared only with the file list that the installation wrote",
             ))
     # In user mode the receipt is editable, so its own "verified" is not proof.
     mode = view.record.mode if view.record is not None else None
@@ -297,8 +307,8 @@ def _receipt_notes(data: dict, view: PackageView) -> list[Problem]:
     return notes
 
 
-def _app_problems(view: PackageView, state, full: bool) -> list[Problem]:
-    """Compare the active ``App`` with its file log (decision D41): a difference is a fault, because ``App`` holds only the program."""
+def _app_problems(view: PackageView, state, full: bool, sources: Sequence[Path], archived: bool) -> list[Problem]:
+    """Compare the active ``App`` with its file list (decision D41): a difference is a fault, because ``App`` holds only the program."""
     try:
         skip = skipped_paths(state.manifest, view.local.kept)
     except PackageFilesError as error:
@@ -309,21 +319,35 @@ def _app_problems(view: PackageView, state, full: bool) -> list[Problem]:
         log, why = settled_log(view.path, state.name, skip)
         changed = compare_app(state.path / "App", log, skip, full=full) if log is not None else None
     except OSError as error:
-        return [Problem("app-unreadable", f"The App of {state.name} cannot be compared with its file log: {error}")]
+        return [Problem("app-unreadable", f"The App of {state.name} cannot be compared with its file list: {error}")]
     if log is None:
         if why == NO_LOG:
-            return [Problem("no-log", f"{view.name} {state.name}: {why}; `gupkg pkg accept {command_name(view.name)}` makes one of the files as they are now")]
-        return [Problem("app-modified", f"{view.name} {state.name}: {why}. {advice(view.name, state.name)}", state.packed)]
+            way = (ways_without_list(view.name, state, view.local.kept, sources) if state.manifest.source.recoverable
+                   else f"`gupkg pkg pack {command_name(view.name, state.name)}` makes one of the files as they are now")
+            return [Problem("no-log", f"{view.name} {state.name}: {why}. {way}")]
+        return [Problem("app-modified", f"{view.name} {state.name}: {why}. {advice(view.name, state, view.local.kept, sources)}", archived)]
 
-    # One problem per kind of difference, each naming at most ten files; the last one says what can be done.
+    # One problem per kind of difference, each naming at most ten files. The first one says what can be done, before its names: a
+    # summary shows only the beginning.
     found = []
     for kind, names, text in (("modified", changed.modified, "changed"), ("missing", changed.missing, "deleted"), ("extra", changed.extra, "added")):
         if names:
             shown = ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
-            found.append(Problem(f"app-{kind}", f"files of the App were {text} since the install: {shown}", state.packed))
-    if found:
-        found[-1] = Problem(found[-1].kind, f"{found[-1].message}. {advice(view.name, state.name)}", state.packed)
+            way = "" if found else f". {advice(view.name, state, view.local.kept, sources)} These files"
+            found.append(Problem(f"app-{kind}", f"files of the App were {text} since the install{way}: {shown}", archived))
     return found
+
+
+def _accepted_notes(view: PackageView, sources: Sequence[Path]) -> list[Problem]:
+    """Name the versions, active or not, whose file list an older gupkg may have made of changed files."""
+    return [
+        Problem("maybe-accepted", f"{view.name} {state.name}: {ACCEPTED}"
+                + (f", so `cleanup` keeps its App unless an {ARCHIVE_NAME} has the same files" if state.populated else "")
+                + f". {ways_without_list(view.name, state, view.local.kept, sources)}")
+        for state in view.local.versions
+        if (state.populated or state.packed) and not is_self_updating(view.name, state.name)
+        and may_have_accepted_files(view.path, view.name, state.name, state.manifest)
+    ]
 
 
 def _definition_problems(view: PackageView, state: VersionState) -> list[Problem]:
@@ -332,12 +356,12 @@ def _definition_problems(view: PackageView, state: VersionState) -> list[Problem
     outdated = outdated_files(view, state)
     command = f"`gupkg verify {command_name(view.name)} --fix`"
     if state.manifest is None:
-        way = f"{command} takes the registry's (the old one is kept)" if MANIFEST_NAME in outdated else "correct the file, or install another version"
+        way = f"{command} takes the one of the source (the old one is kept)" if MANIFEST_NAME in outdated else "correct the file, or install another version"
         return [Problem("definition", f"{view.name} {state.name}: this gupkg cannot use its {MANIFEST_NAME} ({'; '.join(state.problems)}); {way}", bool(outdated))]
     if outdated:
         return [Problem(
             "outdated",
-            f"{view.name} {state.name}: the registry has newer {', '.join(outdated)}; the program's files are not affected. "
+            f"{view.name} {state.name}: source {view.registry.registry} has newer {', '.join(outdated)}; the program's files are not affected. "
             f"{command} takes them (the old ones are kept)",
             True,
         )]
@@ -354,7 +378,7 @@ def _definition_problems(view: PackageView, state: VersionState) -> list[Problem
         return []
     return [Problem(
         "registry-fingerprint",
-        f"{view.name} {state.name} does not match the fingerprint of registry {view.registry.registry}: " + "; ".join(problems[:21]),
+        f"{view.name} {state.name} does not match the fingerprint of source {view.registry.registry}: " + "; ".join(problems[:21]),
     )]
 
 
@@ -452,8 +476,8 @@ def _unapplied(view: PackageView, version: str, declared: Sequence[Effect]) -> l
 def _current_missing_text(view: PackageView) -> str:
     """Say that a package with version directories and recorded integration has no ``current``, and how to activate a version again.
 
-    ``gupkg switch`` refuses a package that has no active version, so the way back is ``gupkg install <name>`` (it activates
-    the newest valid version and applies the integration again); ``verify --fix`` does not do that for a package it cannot call installed.
+    ``gupkg switch`` refuses a package that has no active version, so the way back is ``gupkg install``; ``verify --fix`` does not do that
+    for a package it cannot call installed. An uninstall that could not remove everything leaves the same state, and is run again.
     """
     shims = [Path(str(item.fields.get("path") or "")).name for item in view.record.effects if item.kind == "shim"]
     left = (
@@ -463,5 +487,5 @@ def _current_missing_text(view: PackageView) -> str:
     versions = ", ".join(item.name for item in view.local.versions)
     return (
         f"{view.name} has versions {versions} but no active version (`current` is missing) and {left}. "
-        f"Run `gupkg install {command_name(view.name)}` to activate a version again."
+        f"To go on, {view.way_back}"
     )

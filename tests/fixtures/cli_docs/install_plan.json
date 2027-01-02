@@ -22,9 +22,9 @@
             "name": "Resolve",
             "skipped": false,
             "steps": [
-              "copyq  1.0.0 (registry main)",
+              "copyq  1.0.0 (source main)",
               "user root @ROOT@\\home\\opt (--root)",
-              "copy @ROOT@\\home\\opt\\.gupkg\\registry\\main\\trees\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\pkgs\\copyq\\1.0.0 into the package root (from registry main)"
+              "copy @ROOT@\\home\\opt\\.gupkg\\registry\\main\\trees\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\pkgs\\copyq\\1.0.0 into the package root (from the cache of source main)"
             ]
           },
           {
@@ -38,7 +38,7 @@
             "name": "Verify",
             "skipped": false,
             "steps": [
-              "checksum: missing"
+              "download checksum: missing"
             ]
           },
           {
@@ -88,6 +88,11 @@
             "url": "https://example.org/tool-1.0.0.zip",
             "url_from": "registry main",
             "skippable": true
+          },
+          "place": {
+            "kind": "address",
+            "path": null,
+            "source": null
           }
         },
         "sha256": "missing",

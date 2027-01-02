@@ -29,6 +29,7 @@ from typing import Any
 from ..model.plan import EXIT_FAILED, EXIT_OK, BatchResult, InstallPlan, PackageResult
 from ..redact import redact_text
 from .events import API_VERSION
+from .summary import last_check_text
 
 
 def envelope(command: str, *, ok: bool, exit_code: int, **fields: Any) -> dict[str, Any]:
@@ -221,7 +222,9 @@ def format_listing(rows: Sequence[Mapping[str, Any]], *, details: bool) -> str:
             status = f"{status} ({row['restriction']})"
         lines.append(f"{row['name']:<{width}}  {version:<12} {status}")
 
-        # The refusal reason and the optional details follow the package line.
+        # What is not known and the refusal reason follow the package line, then the optional details.
+        if row.get("maybe_installed") and not details:
+            lines.append(f"    {row['maybe_installed']}")
         if row.get("restriction_reason"):
             lines.append(f"    reason: {row['restriction_reason']}")
         if details:
@@ -248,12 +251,11 @@ def format_info(row: Mapping[str, Any]) -> str:
     # Facts only ``info`` shows: checksum decision, last update check, log and receipts.
     checksum = row.get("checksum")
     if checksum:
-        lines.append(f"  checksum: {checksum.get('decision')} (url {checksum.get('url', '-')}, final url {checksum.get('final_url', '-')})")
+        lines.append(f"  download checksum: {checksum.get('decision')} (url {checksum.get('url', '-')}, final url {checksum.get('final_url', '-')})")
 
     # The most recent update check and where the run's records are.
     if row.get("last_check"):
-        check = row["last_check"]
-        lines.append(f"  last check: {check.get('checked', '?')}, found {check.get('found', '?')} ({check.get('outcome', '?')})")
+        lines.append(f"  last check: {last_check_text(row['last_check'])}")
     if row.get("log"):
         lines.append(f"  log: {row['log']}")
     if row.get("receipts"):
@@ -312,7 +314,7 @@ def format_root_cleanup(root: Path, planned: Mapping[str, Sequence[str]]) -> str
         The text: a line for every registry tree, and the old log files counted by folder.
     """
     lines = [f"Plan: cleanup of the root {root}"]
-    lines += [f"    remove the old registry copy {tree}" for tree in planned["registry_trees"]]
+    lines += [f"    remove the old cache copy {tree}" for tree in planned["registry_trees"]]
     folders = Counter(str(Path(item).parent) for item in planned["log_files"])
     lines += [f"    remove {count} old log file{'' if count == 1 else 's'} in {folder}" for folder, count in folders.items()]
     return "\n".join(lines if len(lines) > 1 else [*lines, "    nothing to remove"])
@@ -335,7 +337,7 @@ def _detail_lines(row: Mapping[str, Any]) -> list[str]:
         )
         lines.append(f"versions: {shown}")
     if row.get("registry_versions"):
-        lines.append(f"registry versions: {', '.join(row['registry_versions'])}")
+        lines.append(f"in source {(row.get('following') or '?').split('/')[0]}: {', '.join(row['registry_versions'])}")
 
     # Where the package comes from and whether the tracker is sound.
     if row.get("tracker") is not None:
@@ -345,7 +347,7 @@ def _detail_lines(row: Mapping[str, Any]) -> list[str]:
     if row.get("not_followed"):
         lines.append(row["not_followed"])
 
-    # Who wrote the definition of the active version, and the packed versions in folder sources.
+    # Who wrote the definition of the active version, and the versions in local sources.
     definition = row.get("definition")
     if definition:
         source = definition["source"] or "the package's own folder"
@@ -356,5 +358,7 @@ def _detail_lines(row: Mapping[str, Any]) -> list[str]:
     for item in row.get("notes") or []:
         lines.append(f"note: {item['message']}")
     lines.extend(f"problem: {item}" for item in row.get("problems") or [])
+    if row.get("maybe_installed"):
+        lines.append(f"note: {row['maybe_installed']}")
     lines.extend(f"warning: {item}" for item in row.get("warnings") or [])
     return lines

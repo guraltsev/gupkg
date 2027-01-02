@@ -61,7 +61,7 @@ def list_row(view: PackageView) -> ListRow:
     return ListRow(
         view.name, view.status, view.installed.version if view.installed is not None else None, candidates[0].version if candidates else None,
         str(view.path) if view.path is not None else None, view.following, tuple(view.warnings), view.restriction, view.restriction_reason,
-        tuple(view.broken_reasons),
+        tuple(view.broken_reasons), view.undecided, view.way_back if view.needs_choice else None,
     )
 
 
@@ -73,7 +73,7 @@ def info_row(view: PackageView, held: Mapping[str, Mapping[str, Sequence[str]]] 
     view : PackageView
         The package as the catalog describes it.
     held : mapping, optional
-        The packages and versions of each folder source (``read_index``).
+        The packages and versions of each local source (``read_index``).
 
     Returns
     -------
@@ -85,7 +85,8 @@ def info_row(view: PackageView, held: Mapping[str, Mapping[str, Sequence[str]]] 
     versions = tuple(
         VersionRow(
             state.name, state.status, tuple(state.problems),
-            INSTALLER_LABEL if state.manifest is not None and state.manifest.source.runs_installer else None,
+            None if state.manifest is None else INSTALLER_LABEL if state.manifest.source.runs_installer
+            else state.manifest.source.app_kind if state.manifest.source.shipped else None,
         )
         for state in (local.versions if local is not None else ())
     )
@@ -97,7 +98,7 @@ def info_row(view: PackageView, held: Mapping[str, Mapping[str, Sequence[str]]] 
     checksum = receipt.get("checksum") if receipt is not None else None
     logs = list_run_logs(view.path) if view.path is not None else []
 
-    # Where pkg.toml of the active version came from, and which folder sources have versions of the package.
+    # Where pkg.toml of the active version came from, and which local sources have versions of the package.
     active = local.version(view.installed.version) if local is not None and view.installed is not None else None
     folder = view.name.rsplit("/", 1)[-1].casefold()
     sources = {
@@ -174,7 +175,13 @@ def list_views(catalog: Catalog, chosen: str | None = None) -> tuple[list[Packag
         include_available=chosen == "available",
     )
     listing = catalog.list(filters)
-    return [view for view in listing.views if chosen != "installed" or view.installed is not None], tuple(listing.warnings)
+    # An empty list of what the sources offer would read as if they offered nothing.
+    unpulled = [
+        f"source {item.name} was not pulled yet, so its packages are not listed; run `gupkg source pull`"
+        for item in (catalog.scope.settings.registries if chosen == "available" else ())
+        if cache_state(registry_cache_dir(catalog.scope.root, item.name), catalog.scope).revision is None
+    ]
+    return [view for view in listing.views if chosen != "installed" or view.installed is not None], (*listing.warnings, *unpulled)
 
 
 def list_document(catalog: Catalog, scope: Scope, chosen: str | None = None) -> ListDocument:

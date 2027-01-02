@@ -19,12 +19,13 @@ act on them. Nothing is written.
 from __future__ import annotations
 
 import ast
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from gupkg.model.manifest import ManifestKind
-from gupkg.model.version import MANIFEST_NAME, TRACKER_DIR_NAME, is_version_name
+from gupkg.model.version import MANIFEST_NAME, SRC_NAME, TRACKER_DIR_NAME, is_version_name
 from gupkg.pkgcheck import CheckReport, check_directory
 from gupkg.services.fingerprint import FingerprintError, fingerprint_directory
 from gupkg.services.safepath import is_reparse_point
@@ -144,7 +145,10 @@ def validate_registry(root: Path) -> ValidationReport:
                 elif source.populate == "script":
                     problems.append(f"{key}: a registry version is populated by the built-in download, not a script")
                 if source.on_drive:
-                    problems.append(f"{key}: download_url names a file on a drive, which nobody else has")
+                    problems.append(f"{key}: [source] names a file on a drive, which nobody else has")
+            # gupkg ignores it in the cache of a remote source, and a repository is no place for large files.
+            if os.path.lexists(child / SRC_NAME):
+                problems.append(f"{key}: has a {SRC_NAME} folder, which gupkg uses only from a local source")
             problems.extend(_launcher_problems(key, child))
             # The fingerprint stored in the registry file must match the files on disk.
             published = fingerprints.get(key)

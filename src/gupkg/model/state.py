@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .manifest import Manifest
-from .version import compare_versions
+from .version import command_name, compare_versions, is_own_version
 
 # The install modes an install record may name.
 MODES = ("system", "user")
@@ -571,12 +571,13 @@ class CurrentState:
     ``status`` is ``absent`` (no ``current``), ``valid`` (a junction to a version directory
     of this package root), ``not-a-link``, ``dangling`` (the target is missing),
     ``escapes`` (the target lies outside the package root or is not one of its direct
-    children) or ``bad-target`` (not a version directory with a ``pkg.toml``).
+    children), ``bad-target`` (not a version directory with a ``pkg.toml``) or ``unreadable``
+    (Windows could not say, so a version may be active).
 
     Attributes
     ----------
     status : str
-        ``absent``, ``valid``, ``not-a-link``, ``dangling``, ``escapes`` or ``bad-target``.
+        ``absent``, ``valid``, ``not-a-link``, ``dangling``, ``escapes``, ``bad-target`` or ``unreadable``.
     version : str | None
         The version it points to, when valid.
     target : Path | None
@@ -837,10 +838,20 @@ class PackageView:
         ``system only`` or ``user only`` for an ``available`` package that the run's mode cannot install (Q14).
     restriction_reason : str or None
         The refusal text that goes with *restriction*.
+    maybe_installed : str or None
+        Why the package may be in use although ``current`` is missing (``gupkg.catalog.record.why_maybe_installed``).
     path : Path or None
         The package root directory.
     status : str
         The status of design 5.2.
+    unknown_active : str or None
+        Why it cannot be told which version is active, if so; then nothing may be deleted on the ground that it is not active.
+    undecided : str or None
+        What to tell about a package that may be installed or not: no fault, but not "not installed" either.
+    way_back : str
+        What to do then.
+    needs_choice : bool
+        Whether a plain install may activate another version than the one in use, so a person has to name it.
     """
 
     name: str
@@ -856,6 +867,7 @@ class PackageView:
     record: InstallRecord | None = None
     restriction: str | None = None
     restriction_reason: str | None = None
+    maybe_installed: str | None = None
 
     @property
     def path(self) -> Path | None:
@@ -877,7 +889,7 @@ class PackageView:
         """Return the text shown beside a package that opted out of its same-name registry entry."""
         if self.unfollowed is None:
             return None
-        return f"same name in registry: {self.unfollowed.registry} (not followed)"
+        return f"source {self.unfollowed.registry} has the same name (not followed)"
 
     @property
     def broken_reasons(self) -> tuple[str, ...]:
@@ -888,6 +900,8 @@ class PackageView:
             current = self.local.current
             if current.status not in ("absent", "valid"):
                 reasons.append(current.problem or f"current is {current.status}")
+            elif self.maybe_installed is not None and self.record is not None and self.record.effects:
+                reasons.append(self.maybe_installed)
         # An installed package is also broken when its active App is missing or its integration drifted.
         if self.installed is not None:
             if not self.installed.app_populated:
@@ -895,6 +909,47 @@ class PackageView:
             reasons.extend(f"drift: {item}" for item in self.installed.drift)
         reasons.extend(self.problems)
         return tuple(reasons)
+
+    @property
+    def unknown_active(self) -> str | None:
+        """Return why it cannot be told which version is active, or ``None``; a package that is not installed has no active one."""
+        if self.local is None or self.local.current.status == "valid":
+            return None
+        if self.local.current.status != "absent":
+            return self.local.current.problem or f"current is {self.local.current.status}"
+        return self.maybe_installed or ("; ".join(self.problems) or None if self.record is None else None)
+
+    @property
+    def undecided(self) -> str | None:
+        """Return the note for a package without ``current`` that may be installed, with both commands; ``None`` when it is known.
+
+        An uninstall of gupkg 1.1.29 and older left nothing that tells the two apart, so this is no fault of the package.
+        """
+        if self.maybe_installed is None or self.broken_reasons:
+            return None
+        return f"it is not known whether it is installed ({self.maybe_installed}): {self.way_back}"
+
+    @property
+    def way_back(self) -> str:
+        """Return what to do when ``unknown_active`` says something: the commands for a package that is used, and for one that is not."""
+        if self.local is not None and self.local.current.status == "unreadable":
+            return "try again, and restart Windows if it stays so"
+        # The command is complete when there is only one version to choose.
+        versions = self.local.valid_versions if self.local is not None else ()
+        wanted = command_name(self.name, versions[0].name if len(versions) == 1 else "VERSION")
+        choose = "" if len(versions) == 1 else " with the version that you use"
+        text = f"run `gupkg install {wanted}`{choose}, or `gupkg uninstall {command_name(self.name)}` if you do not use it (that deletes no version)"
+        return f"move {self.path / 'current'} away, then {text}" if self.local is not None and self.local.current.status == "not-a-link" else text
+
+    @property
+    def needs_choice(self) -> bool:
+        """Return whether a plain install may activate another version than the one in use: it is unknown, and there is not exactly one.
+
+        An install takes a local version before any of a source, and never one of the user's own without its number.
+        """
+        if self.unknown_active is None or self.local is None:
+            return False
+        return [is_own_version(item.name) for item in self.local.valid_versions] != [False]
 
     @property
     def status(self) -> str:
@@ -926,7 +981,8 @@ def known_candidates(view: PackageView) -> tuple[Candidate, ...]:
         The valid local version directories (including those written by earlier
         ``update`` runs) and the pinned versions of the followed registry entry.
         A registry version is left out when a local directory of the same name exists,
-        because a copy never overwrites. For an installed package only versions newer than
+        because a copy never overwrites. A version of the user's own (``2.0.local.1``) is never
+        listed: it is taken only when it is named. For an installed package only versions newer than
         ``current`` are listed. Every pinned version the registry holds is offered (D36).
     """
     local_names = {item.name.casefold() for item in view.local.versions} if view.local is not None else set()
@@ -939,6 +995,9 @@ def known_candidates(view: PackageView) -> tuple[Candidate, ...]:
             for item in view.registry.versions
             if item.name.casefold() not in local_names
         )
+
+    # A version of the user's own is taken only when it is named, wherever it is.
+    found = [item for item in found if not is_own_version(item.version)]
 
     # An installed package only moves forward; ``switch`` is the explicit way back (design 5.3 rule 4).
     if view.installed is not None:

@@ -99,9 +99,10 @@ class SelfWorld:
         self.root_data = self.world.user / ".gupkg"
         self.distribution = tmp_path / "downloads" / "gupkg" / OLD
         self._write_version_directory(self.distribution, OLD, hook_suffix)
-        shutil.copytree(SOURCE / "pkg.local", tmp_path / "tracker" / "pkg.local")
-        shutil.copy2(SOURCE / "pkg.toml", tmp_path / "tracker" / "pkg.toml")
-        self.tracker_source = tmp_path / "tracker"
+        # The release ZIP has the real tracker beside the version folder.
+        self.tracker = self.distribution.parent / "_check_updates"
+        shutil.copytree(SOURCE / "pkg.local", self.tracker / "pkg.local", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(SOURCE / "pkg.toml", self.tracker / "pkg.toml")
         self.fake.add_url(RELEASES_URL, releases_md())
 
     def _write_version_directory(self, folder: Path, version: str, hook_suffix: str = "") -> None:
@@ -120,10 +121,6 @@ class SelfWorld:
         """Install gupkg from its distribution folder (a bundled install of gupkg itself)."""
         return self.world.one("install", str(self.distribution))
 
-    def install_tracker(self) -> None:
-        """Put the real tracker (pkg.toml and hooks) into the installed package."""
-        shutil.copytree(self.tracker_source, self.package / "_check_updates")
-
     def publish(self, version: str = NEW, *, zip_bytes: bytes | None = None, digest: str | None = "from-zip", commit: str = COMMIT,
                 extra_rows: tuple[tuple[str, str, str | None], ...] = ()) -> bytes:
         """Serve RELEASES.md with a row for *version* and the release ZIP it names; return the ZIP bytes."""
@@ -140,10 +137,9 @@ class SelfWorld:
 
 @pytest.fixture
 def selfworld(tmp_path: Path) -> SelfWorld:
-    """gupkg installed at OLD from its distribution, with its real tracker in place."""
+    """gupkg installed at OLD from its distribution, which brings its real tracker."""
     selfworld = SelfWorld(tmp_path)
     assert selfworld.install().ok
-    selfworld.install_tracker()
     return selfworld
 
 
@@ -161,6 +157,68 @@ def test_installing_gupkg_copies_the_verified_tree_into_app_and_writes_gupkg_loc
     bin_dir = selfworld.world.mode_context("user").bin_dir
     assert {"gupkg.exe", "gupkg-tui.exe", "gupkg-manager.exe"} <= {item.name for item in bin_dir.iterdir()}
     assert [path.name for path in selfworld.fake.shortcuts()] == ["gupkg manager.lnk"]
+
+
+def test_installing_gupkg_again_brings_back_the_folder_that_it_looks_for_updates_with(selfworld: SelfWorld) -> None:
+    """Without `_check_updates` a look fails and names the bootstrap; the same install again repairs it, and an edited folder stays."""
+    world, tracker = selfworld.world, selfworld.package / "_check_updates"
+    selfworld.publish(NEW)
+    shutil.rmtree(tracker)
+
+    blind = world.one("update", "gupkg")
+
+    # A look that cannot be made is never "up to date", and it is not written down as one.
+    assert not blind.ok and "cannot look for updates" in str(blind.error) and "gupkg-bootstrap.cmd" in str(blind.error), blind
+    assert not (selfworld.package / NEW).exists() and (selfworld.package / "current").resolve().name == OLD
+
+    again = selfworld.install()
+
+    assert again.ok and again.warnings == (), again
+    assert sorted(path.name for path in tracker.rglob("*.py")) == sorted(path.name for path in selfworld.tracker.rglob("*.py"))
+    (tracker / "mine.txt").write_text("mine", encoding="utf-8")
+    assert selfworld.install().ok and (tracker / "mine.txt").is_file()
+    assert world.one("update", "gupkg").version == NEW
+
+
+def test_the_steps_for_a_missing_update_folder_work_after_a_self_update_and_with_a_newer_release(selfworld: SelfWorld, tmp_path: Path) -> None:
+    """A version that gupkg got by itself is not the one of the ZIP, so the bootstrap is refused there, and the folder is copied by hand."""
+    world, tracker = selfworld.world, selfworld.package / "_check_updates"
+    selfworld.publish(NEW)
+    assert world.one("update", "gupkg").version == NEW
+    shutil.rmtree(tracker)
+
+    blind = world.one("update", "gupkg")
+    newest = tmp_path / "zip" / "gupkg"
+    selfworld._write_version_directory(newest / NEW, NEW)
+    shutil.copytree(selfworld.tracker, newest / "_check_updates")
+    refused = world.one("install", str(newest / NEW))
+
+    assert not refused.ok and "differs" in str(refused.error) and not tracker.exists()
+    message = str(blind.error)
+    assert f"Copy the folder gupkg\\_check_updates from the release ZIP (https://github.com/guraltsev/gupkg/releases) into {selfworld.package}" in blind.error["message"], message
+
+    # The step of the message, and the other one, with a release that is not here yet.
+    shutil.copytree(newest / "_check_updates", tracker)
+    assert world.one("update", "gupkg").ok
+    shutil.rmtree(tracker)
+    later = f"{RUNNING_MAJOR}.52.0"
+    selfworld._write_version_directory(newest / later, later)
+    assert world.one("install", str(newest / later)).ok and (tracker / "pkg.toml").is_file()
+    assert "When there is a newer release, gupkg-bootstrap.cmd does it too" in blind.error["message"]
+
+
+def test_gupkg_is_installed_and_runs_when_its_update_folder_cannot_be_copied(tmp_path: Path) -> None:
+    """A link in the `_check_updates` of the distribution is not copied: gupkg is active and complete, and a warning says what is missing."""
+    selfworld = SelfWorld(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    selfworld.fake.create_junction(selfworld.tracker / "linked", tmp_path / "elsewhere")
+
+    result = selfworld.install()
+
+    assert result.ok and (selfworld.package / "current" / "App" / "gupkg.cmd").is_file(), result.error
+    (warning,) = result.warnings
+    assert "cannot look for updates" in warning and "gupkg-bootstrap.cmd" in warning and "link" in warning
+    assert not (selfworld.package / "_check_updates").exists() and not list(selfworld.package.glob(".gupkg/work/*"))
 
 
 def test_a_tree_that_does_not_match_its_manifest_is_never_installed(tmp_path: Path) -> None:

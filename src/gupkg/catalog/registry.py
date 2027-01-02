@@ -46,7 +46,7 @@ from pathlib import Path
 
 from ..core import ConfigValidationError
 from ..model.state import RegistryEntry, RegistryTracker, RegistryVersion
-from ..model.version import MANIFEST_NAME, TRACKER_DIR_NAME, compare_versions, is_version_name
+from ..model.version import MANIFEST_NAME, SRC_NAME, TRACKER_DIR_NAME, compare_versions, is_version_name
 from ..pkgcheck import CheckReport, check_directory
 from ..report.events import subprocess_lines
 from ..services.registrysource import (
@@ -271,9 +271,9 @@ def load_registry(name: str, cache_dir: Path, scope: Scope) -> RegistrySnapshot:
         return RegistrySnapshot(name, None, {}, (str(exc),))
     tree = state.tree_dir
     if tree is None:
-        return RegistrySnapshot(name, None, {}, () if state.revision is None else (f"The cache of registry {name} has no tree for {state.revision}",))
+        return RegistrySnapshot(name, None, {}, () if state.revision is None else (f"The cache of source {name} has no tree for {state.revision}",))
     if any(is_reparse_point(path) for path in (tree, tree / "pkgs")):
-        return RegistrySnapshot(name, state.revision, {}, (f"The cache of registry {name} contains a link and is not read",))
+        return RegistrySnapshot(name, state.revision, {}, (f"The cache of source {name} contains a link and is not read",))
 
     # A matching index spares re-validating the tree; anything else is rebuilt in memory.
     indexed = _read_index(name, tree, state.revision)
@@ -334,14 +334,14 @@ def build_snapshot(name: str, tree: Path, revision: str | None) -> RegistrySnaps
     try:
         settings = read_toml(settings_path)
     except FileNotFoundError:
-        raise ConfigValidationError(f"{REGISTRY_FILE_NAME} is missing: unsupported registry format") from None
+        raise ConfigValidationError(f"{REGISTRY_FILE_NAME} is missing: unsupported format") from None
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigValidationError(f"Cannot read {REGISTRY_FILE_NAME}: {exc}") from exc
 
     # Refuse any other layout outright.
     if settings.get("format") != REGISTRY_FORMAT:
         raise ConfigValidationError(
-            f"unsupported registry format ({settings.get('format', 'missing')!r}); this gupkg reads format {REGISTRY_FORMAT}"
+            f"unsupported format ({settings.get('format', 'missing')!r}); this gupkg reads format {REGISTRY_FORMAT}"
         )
 
     # The fingerprint table must map name/version to SHA-256 digests.
@@ -368,7 +368,7 @@ def build_snapshot(name: str, tree: Path, revision: str | None) -> RegistrySnaps
         if key in entries or key in skipped:
             entries.pop(key, None)
             skipped.add(key)
-            problems.append(f"{folder.name}: duplicate registry name (letter case differs); skipped")
+            problems.append(f"{folder.name}: duplicate package name (letter case differs); skipped")
             continue
 
         # Validate the folder on its own; a rejected one is remembered so a later duplicate is rejected too.
@@ -413,6 +413,8 @@ def _build_entry(
                 problems.extend(f"{name}/{TRACKER_DIR_NAME}: {message}; tracker dropped" for message in report.errors)
         elif is_version_name(child.name):
             report, _ = _check(child)
+            if (child / SRC_NAME).exists():
+                problems.append(f"{name}/{child.name}: its {SRC_NAME} folder is ignored; files are taken only from a local source")
             if report.ok:
                 # A fingerprint from ``_registry.toml`` is attached when the registry publishes one.
                 versions.append(RegistryVersion(
@@ -588,7 +590,7 @@ def sync_registry(
     # Offline mode reports the existing validated cache and downloads nothing.
     if offline:
         if current.tree_dir is None:
-            return SyncResult(False, error="No validated registry cache is available in offline mode")
+            return SyncResult(False, error="there is no cache yet, and --offline asks nobody")
         return SyncResult(True, "offline", current.revision)
 
     # All fetching happens in a throw-away work area inside the cache folder.
@@ -624,13 +626,13 @@ def sync_registry(
         shutil.copytree(registry, staged / "pkgs", ignore=_furniture)
         registry_file = registry / REGISTRY_FILE_NAME
         if not registry_file.is_file():
-            raise ConfigValidationError(f"{REGISTRY_FILE_NAME} is missing: unsupported registry format")
+            raise ConfigValidationError(f"{REGISTRY_FILE_NAME} is missing: unsupported format")
         shutil.copyfile(registry_file, staged / "registry.toml")
 
         # Validate the staged tree completely before it becomes visible.
         snapshot = build_snapshot(name, staged, revision)
         if not snapshot.entries:
-            raise ConfigValidationError("The registry contains no valid packages")
+            raise ConfigValidationError("it has no valid package")
 
         # Publish the tree under its revision, then index it; ``published`` lets a failure remove it.
         target = cache_dir / "trees" / revision
@@ -651,7 +653,7 @@ def sync_registry(
         if published is not None:
             shutil.rmtree(published, ignore_errors=True)
         _write_state(cache_dir, current, source=current.source or source, last_failure=str(exc))
-        return SyncResult(False, error=f"Registry synchronization failed: {exc}; the previous validated tree remains active.")
+        return SyncResult(False, error=str(exc))
     finally:
         # Git makes its object files read-only, which ``remove_tree`` can delete; what it cannot is left for the next sync.
         with suppress(OSError):
@@ -687,7 +689,7 @@ def _obtain(source: str, git: str | None, work: Path, scope: Scope) -> tuple[Pat
     # No trusted Git: download the ZIP archive through the system boundary.
     url = archive_url(source)
     if urllib.parse.urlparse(url).scheme.lower() not in {"http", "https", "file"}:
-        raise ConfigValidationError(f"Registry source must be an http(s):// or file: URL to a ZIP archive: {source}")
+        raise ConfigValidationError(f"a remote source needs an http(s):// or file: address of a ZIP archive: {source}")
 
     # Download and unpack the archive; a revision is derived from the archive.
     archive_path = work / "registry.zip"

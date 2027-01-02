@@ -6,7 +6,7 @@ are refused like any other invalid file; a version has one source, and the three
 `shipped` rules; `record_manifest`; path variables and their mode-dependent validity;
 templates and their filters; `[track]` and templates only in a tracker; `[source.checksum]` with an optional flag that
 is a boolean and survives writing; and ``render_pinned`` turning a tracker plus a discovered version into an ordinary
-version that keeps the download headers.
+version that keeps the download headers; ``[[source.extra]]`` and the names that it refuses.
 
 Real: the pure ``gupkg.model.manifest`` parser and writer on real TOML text. Mocked:
 nothing. Out of scope: reading files (see ``test_pkgcheck.py``) and the providers' own
@@ -217,6 +217,76 @@ def test_every_section_of_a_full_manifest_round_trips() -> None:
     assert parse_manifest(manifest_to_toml(original)) == original
 
 
+# A recipe that may have rows of ``[[source.extra]]``.
+GAME = f'format = 2\n[source]\nfile = "setup.exe"\nsha256 = "{SHA}"\n[source.installer]\nextract = true\nfiles = {{ "setup-1.bin" = "{SHA}" }}\n'
+
+
+def extra(*names: str, more: str = "") -> str:
+    """Return one ``[[source.extra]]`` row for each name."""
+    return "".join(f'[[source.extra]]\nfile = "{name}"\nsha256 = "{SHA}"\n{more}' for name in names)
+
+
+def test_extra_files_round_trip_beside_a_main_file_and_with_a_script_alone() -> None:
+    """The name, the checksum and the address are kept, and a version counts as one from a drive when a single file has no address."""
+    web = 'download_url = "https://x.test/dlc2.exe"\n'
+    game = parse_manifest(GAME + extra("dlc/dlc1.exe") + extra("dlc2.exe", more=web))
+    parts = parse_manifest('format = 2\n[source]\nscript = "pkg.local/populate.py"\n' + extra("dlc2.exe", more=web))
+
+    assert [(item.file, item.sha256, item.download_url) for item in game.source.extra] == [
+        ("dlc/dlc1.exe", SHA, None), ("dlc2.exe", SHA, "https://x.test/dlc2.exe")]
+    assert all(parse_manifest(manifest_to_toml(item)) == item for item in (game, parts))
+    assert game.source.on_drive and not parts.source.on_drive and parts.source.populate == "script"
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        pytest.param(GAME + '[[source.extra]]\nfile = "a.exe"\n', "needs file", id="no-checksum"),
+        pytest.param(GAME + f'[[source.extra]]\nsha256 = "{SHA}"\ndownload_url = "https://x.test/a.exe"\n', "needs file", id="no-file"),
+        pytest.param(GAME + extra("a.exe").replace(SHA, "abc"), "sha256", id="bad-checksum"),
+        pytest.param(GAME + extra("a.exe", more='download_url = "a.exe"\n'), "must be an http://", id="bad-address"),
+        pytest.param(GAME + extra("a.exe", more='unpack = true\n'), "unpack", id="unknown-key"),
+        pytest.param(GAME + extra("SETUP.exe"), "named twice", id="name-of-the-main-file"),
+        pytest.param(GAME + extra("Setup-1.BIN"), "named twice", id="name-of-a-data-file"),
+        pytest.param(GAME + extra("a.exe", "A.EXE"), "named twice", id="letter-case"),
+        pytest.param(GAME + extra("a", "a/b.exe"), "a file and a folder", id="file-and-folder"),
+        pytest.param(GAME + extra("app.7Z"), "a file of gupkg", id="archive"),
+        pytest.param(GAME + extra("saved.toml"), "a file of gupkg", id="notes"),
+        pytest.param(GAME + extra("../a.exe"), "plain path", id="outside"),
+        pytest.param(GAME + extra("dlc/nul.exe"), "device", id="device"),
+        pytest.param('format = 2\n' + extra("a.exe"), "needs download_url, file or script", id="alone"),
+        pytest.param('format = 2\n[source]\nkind = "git"\ndownload_url = "https://x.test/a.git"\n[source.git]\nref = "refs/heads/main"\n' + extra("a.exe"),
+                     "does not go with kind", id="git"),
+        pytest.param(f'format = 2\n[source]\ndownload_url = "store:G/a.7z"\nsha256 = "{SHA}"\n' + extra("a.exe"), "store: or source:", id="store"),
+    ],
+)
+def test_an_extra_file_that_could_be_mistaken_or_never_found_is_refused(text: str, message: str) -> None:
+    """Each file of a recipe needs a checksum and a name of its own, which Windows does not take for another one."""
+    with pytest.raises(ManifestError) as caught:
+        parse_manifest(text)
+
+    assert any("source.extra" in problem and message in problem for problem in caught.value.problems), caught.value.problems
+
+
+def test_a_recipe_for_updates_has_no_extra_files() -> None:
+    """The next version has other files, and nobody could say which."""
+    text = 'format = 2\n[source]\ndownload_url = "${asset_url}"\n' + extra("a.exe") + '[track]\nprovider = "github"\nrepo = "a/b"\nasset = "a.zip"\n'
+
+    with pytest.raises(ManifestError, match="a tracker cannot name files of one version"):
+        parse_manifest(text, ManifestKind.TRACKER)
+
+
+def test_an_installer_that_is_only_unpacked_stays_so_when_written() -> None:
+    """``extract = true`` survives a write and read, so the version that an update recipe writes does not run the installer instead."""
+    original = parse_manifest(
+        'format = 2\n[source]\ndownload_url = "https://x.test/setup.exe"\n[source.installer]\nextract = true\ntimeout_minutes = 45\n'
+    )
+
+    written = parse_manifest(manifest_to_toml(original))
+
+    assert written == original and written.source.installer.extract and not written.source.runs_installer
+
+
 def test_a_portable_package_round_trips() -> None:
     """``modes = ["portable"]`` with ``persist`` and ``markers`` survives a write and read, and the package is user only."""
     text = (
@@ -328,23 +398,31 @@ def test_invalid_toml_is_reported_as_an_error() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_shipped_defaults_to_true_without_a_populate_script_and_false_with_one() -> None:
-    """With no `shipped` key the effective value is true for a bare source and false for a download or a script."""
+def test_how_app_is_made_follows_from_the_source() -> None:
+    """A recipe with nothing to make App from has no upstream; a download or a script is named as what makes it."""
     bare = version_manifest()
     downloaded = version_manifest('[source]\ndownload_url = "https://x.test/a.zip"\n')
     scripted = version_manifest('[source]\nscript = "pkg.local/populate.py"\n')
 
-    assert (bare.source.shipped, bare.source.app_kind) == (True, "shipped")
+    assert (bare.source.shipped, bare.source.app_kind) == (True, "no upstream")
     assert (downloaded.source.shipped, downloaded.source.app_kind) == (False, "downloaded")
     assert (scripted.source.shipped, scripted.source.app_kind) == (False, "script-populated")
     assert bare.source.shipped_declared is None
+
+
+def test_an_old_recipe_with_shipped_and_no_upstream_says_the_same_as_one_without() -> None:
+    """The old key only repeats that there is no upstream, so both are equal, and neither writes the key or an empty [source]."""
+    old, new = version_manifest("[source]\nshipped = true\n"), version_manifest()
+
+    assert old == new
+    assert manifest_to_toml(old) == manifest_to_toml(new) and "source" not in manifest_to_toml(old)
 
 
 def test_shipped_false_without_a_populate_script_is_refused() -> None:
     """Nothing could ever populate such an App, so `shipped = false` alone is invalid."""
     found = problems("format = 2\n[source]\nshipped = false\n")
 
-    assert any("shipped = false needs a download_url or a script" in problem for problem in found)
+    assert any("shipped = false needs a download_url, a file or a script" in problem for problem in found)
 
 
 @pytest.mark.parametrize(
@@ -355,12 +433,13 @@ def test_shipped_false_without_a_populate_script_is_refused() -> None:
     ],
 )
 def test_shipped_true_with_a_recovery_source_is_accepted_and_reported(source: str) -> None:
-    """`shipped = true` next to a download or a script is valid and reported as shipped with a source."""
+    """`shipped = true` next to a download or a script protects App, is reported as that, and is still there after writing."""
     manifest = version_manifest(f"[source]\nshipped = true\n{source}\n")
 
     assert manifest.source.shipped is True
     assert manifest.source.recoverable
-    assert manifest.source.app_kind == "shipped (source available)"
+    assert manifest.source.app_kind == "protected by shipped = true"
+    assert "shipped = true" in manifest_to_toml(manifest) and parse_manifest(manifest_to_toml(manifest)) == manifest
 
 
 def test_one_populate_method_per_version() -> None:

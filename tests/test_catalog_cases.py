@@ -144,7 +144,7 @@ CASES = {
             c.registry(foo={"versions": ["1.0", "1.2"]}), installed(c, "1.0", ("1.0",)),
             write_record(c.foo, link_record("user", unlinked=True)),
         ],
-        status="installed", install="local:1.0", update="None", note="same name in registry: main (not followed)",
+        status="installed", install="local:1.0", update="None", note="source main has the same name (not followed)",
     ),
     "RVT-explicit-link-to-another-entry": Case(
         lambda c: [

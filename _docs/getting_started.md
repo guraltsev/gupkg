@@ -91,8 +91,8 @@ machine-specific path. A package can also declare Start Menu shortcuts
 (`[[shortcut]]`) and environment variables (`[[env]]`); see the
 [`pkg.toml` reference](../README.md#pkgtoml-reference-format-2). Many ready-made
 definitions live in the [`gupkg-registry`](https://github.com/guraltsev/gupkg-registry)
-repository, so you can often skip this step: `gupkg registry sync`, then
-`gupkg install pandoc` (see the [cookbook](cookbook.md)). In `gupkg-manager` the same two steps are keys: `s` synchronises the registries and `a` lists the registry's packages
+repository, which is a source of every new root, so you can often skip this step: `gupkg source pull`, then
+`gupkg install pandoc` (see the [cookbook](cookbook.md)). In `gupkg-manager` the same two steps are keys: `s` pulls the sources and `a` lists their packages
 that are not installed yet.
 
 ## 3. Check the file
@@ -103,8 +103,8 @@ gupkg pkg check %USERPROFILE%\opt\pandoc
 
 This validates everything without changing anything and reports *all* problems at
 once. Add `--install` to also install into a throw-away root on a pretend machine.
-Not sure what to write? `gupkg pkg new NAME --track github:OWNER/REPO` writes a
-documented starter.
+Not sure what to write? `gupkg pkg new NAME --track github:OWNER/REPO --dir %USERPROFILE%\opt` writes a
+documented starter (without `--dir`, into the folder that you are in).
 
 ## 4. Find the newest version and install it
 
@@ -133,8 +133,8 @@ allows only the other mode is refused with a message that says how to run it.
 again puts everything back without downloading the program. `gupkg install --plan pandoc`
 shows what a call would do, and `gupkg verify pandoc` reports what drifted.
 
-**A download with no checksum.** If nothing vouches for a version (no SHA-256 from the
-tracker, the registry or the version's `pkg.toml`), the setting `checksum.missing`
+**A download without a download checksum.** If nothing vouches for a version (no SHA-256 from the
+tracker, a remote source or the version's `pkg.toml`), the setting `checksum.missing`
 decides. By default (`install`) gupkg installs it and records it as unverified; `ask`
 asks you once, and `refuse` refuses it (then `--skip-checksum` installs it for that one
 call, over `https://` only). `gupkg verify` and `gupkg info pandoc` show an unverified
@@ -187,7 +187,7 @@ package's `.gupkg\logs\` folder, and a short run log into the root's
 
 ## Where next
 
-- Many packages at once, schedules, settings and registries:
+- Many packages at once, schedules, settings and sources:
   [Operations guide](operations.md) and the [cookbook](cookbook.md).
 - Something went wrong: [Troubleshooting](troubleshooting.md), which lists each
   error message with its fix.

@@ -10,7 +10,7 @@ Start at the top and stop when you have what you need.
    scheduled updates, rollback, uninstall, CI checks, adopting existing programs, repairs.
 3. [troubleshooting.md](troubleshooting.md) — every error message with its fix.
 4. [operations.md](operations.md) — the operator runbook: bootstrap, settings
-   layers, registries and the registry tool, schedules, the health check (`verify`), logs,
+   layers, sources and the registry tool, schedules, the health check (`verify`), logs,
    sandbox runs, self-repair, and releasing.
 5. [../README.md](../README.md) — the complete format 2 `pkg.toml` and command reference.
 

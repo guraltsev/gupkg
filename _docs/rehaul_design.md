@@ -21,8 +21,15 @@ Supersedes: the manager-mode and `_bootstrap` parts of issues 012 and 013.
 > follows `[checksum] missing = install | ask | refuse` for every program; `[manager] checksum_missing` and
 > `model/manager_policy.py` are gone. Settings are schema 5 (schema 4 is refused), the machine interface is `"api": 3`, and
 > removed spellings are usage errors (exit 2) that print the new spelling. `gupkg-manager` has `status`, `update`,
-> `verify`, `repair`, `install`, `uninstall` and `sync`. The tracker launcher keeps the file name `check-updates.cmd` and
+> `verify`, `repair`, `install`, `uninstall` and `pull` (up to 1.1.29 `sync`). The tracker launcher keeps the file name `check-updates.cmd` and
 > runs `gupkg update NAME --download-only`.
+
+> **Words, and what issue 044 changed** (`_issues/issue044-one-layout-for-root-sources-and-backup.md`). A place that packages come from is a
+> **source**. What this record calls a *registry* is a **remote source**, its copy below `<root>\.gupkg\registry` is the **cache** of that source, and
+> *synchronising* it is a **pull** (`gupkg source pull`; `sync` still works). A **local source** is a folder with the layout of a root and is read directly.
+> The `sha256` of a download is its **download checksum**, and `App.files` is the **file list** of an `App`. The keys of the settings and of the JSON
+> documents keep their old names. What `App` can be made from is in `src` of the version, in the root or in a local source. Where an older passage says
+> otherwise, issue 044 and the code win.
 
 Issues 016–019 were filed separately on the same day. They cover how gupkg
 itself is built, shipped and started:
@@ -245,14 +252,17 @@ Non-goals:
 | **Root** | The one directory that holds the packages of a run: `<root>\<name>\`. A run has exactly one root, found by the fallback chain of section 6.1 (`--root`, the settings, the built-in default). |
 | **Portable package** | A package whose `pkg.toml` has a `[portable]` table: its state lives in `<package>\data` and is handed over between versions. It is a kind of package, not a mode, and it installs in user mode only (section 6.3). |
 | **Version directory** | `<root>\<name>\<version>\` holding `pkg.toml`, an optional `App\`, and support files. Immutable once its `App` is populated. |
-| **Pinned version** | A version directory whose `[source]` is concrete: no templates, and either a fixed `download_url` (normally with a SHA-256) or a shipped `App` (section 4). The default unit of distribution. |
+| **Pinned version** | A version directory whose `[source]` is concrete: no templates, and either a fixed `download_url` (normally with a SHA-256) or no upstream, when the files are in `App` or its `App.7z` (section 4). The default unit of distribution. |
 | **Tracker** (`_check_updates`) | `<name>\_check_updates\`: a meta-package that discovers the newest upstream version and writes a *pinned version directory* for it, populated unless `--no-download` is given. That is all it does: it never activates anything and is never installed itself. Activating the new version is a separate `update` or `install`. Replaces `_bootstrap`. |
 | **Check for updates** | The `gupkg check-updates` operation: run trackers, write new pinned version directories (downloaded and populated by default), report. The only operation that discovers new versions (section 9.3). |
 | **Check** | The `gupkg check` operation: the health of installed packages (`App` against its fingerprint, `current`, integration effects, registry fingerprint). `--fix` repairs. Replaces 0.17's `doctor`. |
 | **Populated / unpopulated** | Whether a version directory's `App\` exists and is non-empty. |
 | **Populate script** | How a version's `App` is filled: the built-in download script, or a custom script in `pkg.local\` (section 4). |
 | **Current** | The `current` junction naming the active version. A package is *installed* exactly when `current` is valid and its target is populated. |
-| **Registry** | A read-only catalogue of package definitions (pinned versions and optional trackers), downloaded into a cache. Several registries may be configured; the official one is named `main`. |
+| **Source** | A place that packages come from, in one ordered list (`[[source]]` in the settings): a remote or a local one (issues 041 and 044). |
+| **Registry**, today **remote source** | A read-only catalogue of package definitions (pinned versions and optional trackers). gupkg reads its **cache**, a copy in `<root>\.gupkg\registry\<name>`; a **pull** refreshes that. Several may be configured; the official one is named `main`. |
+| **Local source** | A folder, such as one on an external drive, with the layout of a root: `<name>\<version>\` with `pkg.toml` and `src`. It is read directly and needs no pull. |
+| **Download checksum**, **file list** | `[source] sha256` says that a downloaded file is the one that the recipe means; `App.files` says that `App` is as it was installed. Neither stands in for the other. |
 | **Link** | Which registry entry a local package follows. By default it is the entry with the same name (D2); `gupkg link` points it elsewhere or opts out. Recorded in `<package>\.gupkg\package.toml`. |
 | **Install record** | `<package>\.gupkg\package.toml`: mode, link, and the integration effects last applied (used by uninstall and stale-effect cleanup). |
 | **Receipt** | `<package>\<version>\App.info` (owner decision after 1.0; a version that has only an old `<package>\.gupkg\receipts\<version>.toml` shows "no receipt" until it is reinstalled or repaired): how the `App` of one version was built (source URL, observed SHA-256, checksum decision, file fingerprint, `[built]` time and gupkg version); nothing about the runs, whose logs are in `.gupkg\logs`. |
@@ -281,6 +291,7 @@ Non-goals:
     .gupkg\
       package.toml                       # install record: mode, link, applied effects
             state\track.toml                   # last tracker check result
+            state\uninstalled                  # empty; written last by uninstall, deleted before `current` is made (issue 044)
       logs\                              # this package's run logs (section 14.3)
       locks\
       work\                              # disposable staging
@@ -322,53 +333,51 @@ Rules:
   download_url = "https://…/tool-1.2.3.zip"
   sha256 = "…"                      # optional; the checksum rules of section 9 apply
 
+  [source]                          #    or a file in src of the version, here or in a local source (issue 044);
+  file = "setup.exe"                #    a download_url beside it is then the last place
+  sha256 = "…"                      # required with file
+
   [source]                          # 2. a custom populate script in pkg.local\
   script = "pkg.local/populate.py"  # or .ps1, .cmd/.bat, or an executable
 
-  [source]                          # 3. shipped: App is already in the version directory
-  shipped = true
+                                    # 3. no [source]: no upstream; the files are in App, or packed in src\App.7z
   ```
 
   | Kind | `[source]` | Meaning |
   | --- | --- | --- |
   | **Downloaded** | `download_url` | The built-in download script downloads the artifact, verifies it (section 9), unpacks it (section 8.2), and then runs the package's remaining local install steps (`[[prepare]]`, section 8.3) through a hook. `App` is **recoverable**: it can be deleted and rebuilt at any time. |
-  | **Script-populated** | `script` | A custom populate script fills `App`. Python scripts are loaded as hooks; `.ps1`, `.cmd`/`.bat` and executables run as a subprocess and receive the context as JSON on standard input. The script can run the same `[[prepare]]` steps through its context. `App` is **as verified as the package itself** (section 9.2) and **recoverable while the script's inputs exist**. |
-  | **Shipped** | `shipped = true` | `App` is included in the version directory, and nothing populates it. Examples are proprietary software, or a licensed or internally built payload distributed on a share. gupkg never drops or replaces it. |
+  | **Script-populated** | `script` | A custom populate script fills `App`. Python scripts are loaded as hooks; `.ps1`, `.cmd`/`.bat` and executables run as a subprocess and receive the context as JSON on standard input. The `[[prepare]]` steps run after it (they were ignored there up to 1.1.29). `App` is **as verified as the package itself** (section 9.2) and **recoverable while the script's inputs exist**. |
+  | **No upstream** | no table | `App` is included in the version directory, or packed in `src\App.7z`, and nothing else brings it back. Examples are proprietary software, an adopted game, or an internally built payload distributed on a share. gupkg drops or replaces it only when an `App.7z` has the same files. |
 
-  - **`shipped = true` with a `download_url`** is valid, and `shipped` takes
-    precedence: gupkg never drops or replaces that `App`, and uses the URL
-    **only** to recover an `App` that is missing (with the checksum rules of
-    section 9).
-  - **The default** for `shipped` is `false` when `[source]` has a
-    `download_url` or a `script`, and `true` otherwise. `shipped = false`
-    with neither is **invalid**, because nothing could ever populate `App`.
   - **One populate method per version.** `[source]` has a `download_url`
-    or a `script`, not both. The one combination is `shipped = true` with
-    a `download_url`. (Designer's default; it can be relaxed later.)
-  - **gupkg's own tools always write the key explicitly:** `pkg new`,
-    `pkg bundle`, and `check-updates`'
-    `render_pinned`.
+    or a `script`, not both.
+  - **The old key `shipped`** (up to 1.1.29) is read, and not written into a new
+    recipe (issue 044, section 3.4). `shipped = true` alone says the same as no
+    `[source]`. Beside an upstream it means that `App` has files that the vendor
+    does not have: `cleanup` and `--refresh` treat it like one without an
+    upstream, the address is used **only** to recover an `App` that is missing,
+    and the key stays when gupkg writes the recipe again. `shipped = false`
+    without an upstream is **invalid**, because nothing could ever populate `App`.
   - **Scripts may use the network** (D28). Python cannot sandbox trusted
     code, so gupkg does not try. What a version fetches is reviewable in its
     `pkg.toml` and its scripts.
 
-  **Shipped is a first-class kind, not an exception.** For every
-  `shipped = true` version:
-  - `gupkg pkg check` requires a non-empty `App`. It accepts an
+  **No upstream is a first-class kind, not an exception.** For every such
+  version, and every one that `shipped = true` protects:
+  - `gupkg pkg check` requires a non-empty `App`, its `App.7z` or an upstream. It accepts an
     `App\MANIFEST.sha256` (or `[source] verify_manifest`), which `check`
     uses to detect modified files;
-  - `cleanup` never drops the `App`, and `install --refresh` never replaces
-    it;
+  - `cleanup` drops the `App`, and `install --refresh` replaces it, only when
+    an `App.7z` has the same files;
   - `uninstall` keeps the version directory with its `App`. Only
     `uninstall --purge` deletes it, after an explicit confirmation. That
     confirmation names the `App` as unrecoverable when there is no
-    `download_url`;
-  - `list --details` and `info` show `App: shipped`, or
-    `App: shipped (source available)`.
+    upstream;
+  - `list --details` and `info` show `no upstream`, or
+    `protected by shipped = true`.
 
   **When `App` is missing.** A version whose `App` is missing or empty is
-  repopulated from its `download_url` if it has one, whatever the value of
-  `shipped`, or by re-running its populate script when the script's inputs
+  repopulated from its `download_url` if it has one, or by re-running its populate script when the script's inputs
   are present. Otherwise `gupkg pkg check` and `install` fail with the error
   `App is missing and no way to recover it.` rather than trying to populate
   it.
@@ -388,9 +397,10 @@ Rules:
   - **The active `App` is not dropped.** Removing it is valid on disk but
     leaves the package `broken` until repaired, so `cleanup` never removes
     the active `App`, nor gupkg's own running one.
-  - **Every install logs the files of `App`** (D41, issue 041). `App.files`
-    beside `App` has the SHA-256, size and time of every file, and `verify`
-    reports modified, missing or extra files. `record_manifest = false` has
+  - **gupkg lists the files of every `App` that it builds or unpacks** (D41,
+    issues 041 and 044). `App.files` beside `App` has the SHA-256, size and
+    time of every file, and `verify` reports modified, missing or extra files.
+    Files that are found get a list only when the version has no upstream. `record_manifest = false` has
     no effect any more.
 
 - **`current` is switched only after a successful population.** Today it is
@@ -833,7 +843,7 @@ The hash it observes goes into the receipt only (section 9).
 | `$VersionRoot` | The version directory. |
 | `$PackageRoot` | The package root. |
 | `$Bin` | The mode's shim directory. |
-| `$Src` | The folder `src` of the version, here or in a folder source; only at the start of `download_url` (issue 043). |
+| `$Src` | The older spelling of `[source] file`: `download_url = "$Src/FILE"` means `file = "FILE"` (issue 044). |
 | `${version}` | The version, with filters: `${version\|replace:.:-}`, `${version\|major}`. |
 | `${name}` | A named capture from `[track]`. |
 | `${ENV}` | A braced environment reference, as today. |
@@ -1084,7 +1094,7 @@ context as JSON on standard input (section 4).
 
 The entry points are `track(ctx) -> TrackResult` (trackers only), `unpack(ctx)`, `prepare(ctx)` and
 `populate(ctx)`. The context carries `package`, `version`, `system`, `http` (the shared client),
-`paths` (`package_root`, `version_root`, `app`, `artifact`, `work`, `cache`), `options`,
+`paths` (`package_root`, `version_root`, `app`, `artifact`, `work`, `cache`), `files` (the checked files of `[[source.extra]]` by name, which nobody can change while the hook runs), `unpack(file, folder)`, `environment(**variables)` (for a child process, with its temporary files in `work`), `options`,
 `captures` and a `reporter`; the helpers of `gupkg.hooklib` take it as their first argument
 (`fetch_text(ctx, url)`). A module that does not declare `PKG_MODULE_API = 2` is rejected like any
 other invalid hook. **Trust:** `load_hook`, `run_custom_populate` and the `[[prepare]] module` step
@@ -1162,7 +1172,7 @@ The receipt records:
 - `observed_sha256`
 - `checksum_decision`: `verified`, `skipped-cli`, `skipped-setting` or
   `user-approved` for a download; for a version populated without a
-  download (a custom populate script, a shipped `App`, or a distribution
+  download (a custom populate script, an `App` that comes with the version, or a distribution
   folder), `registry-fingerprint` or `origin-not-verified` (below)
 - the URL, the final URL after redirects, and the size
 - whether a distribution folder it was copied from carried the Mark of the
@@ -1171,13 +1181,13 @@ The receipt records:
 **Installs with no download** (D29). A distribution folder is installed by
 copying it (section 21.4), and nothing is downloaded, so no trusted hash
 exists. Such an install is labelled **origin not verified**, unless the
-registry publishes a **fingerprint** for that package and version: one
+remote source publishes a **fingerprint** for that package and version: one
 SHA-256 over the version directory's files (`pkg.toml`, scripts and any
 shipped files), computed by the registry tool (section 17). gupkg computes
 the same fingerprint at install time, when the synced registry is on disk,
 and again in `check`:
 
-- a match labels the install **verified against registry `<name>`**;
+- a match is recorded as `registry-fingerprint`, and the run says `Verified against source <name>`;
 - a **mismatch refuses the install**, like a checksum mismatch, and names
   the files that differ. On an installed package, `check` reports it;
 - without a registry entry, or offline, the label stays *origin not
@@ -1188,13 +1198,13 @@ package itself** (D27): it carries the package's label.
 
 Details (issue 028). The **fingerprint** of a version directory has one definition, one
 implementation (`gupkg.services.fingerprint`) and one byte-exact contract, in section 17: the
-registry tool, install and `check` all call it. It ignores the top-level `App` and `gupkg` (so a
-shipped `App` is not part of it either) and refuses links. A match for a version that ships its `App` is therefore
+registry tool, install and `check` all call it. It ignores the top-level `App` and `gupkg` (so an
+`App` that comes with the version is not part of it either) and refuses links. A match for a version that comes with its `App` is therefore
 labelled **verified (App not covered)**: the receipt's `[origin]` has `app_covered = false`, the run warns and `check` shows a
 `verified-partly` note; the `App` is then compared only with the D41 install-time record. A local version that has
 launchers (`install.cmd`, `manage.cmd`) that the registry's copy lacks is compared without them. A **distribution folder** is copied, then judged: no
 published fingerprint labels the install *origin not verified*, a match
-*verified against registry `<name>`*, a mismatch refuses it, names the files that differ and
+`registry-fingerprint`, a mismatch refuses it, names the files that differ and
 removes the copy this run created. The same comparison runs for a version copied from a registry
 and, as a report only, for a version that was already in the root (the user's own edit wins,
 design 5.3). An install that downloads records the download's own checksum record instead; a
@@ -1433,7 +1443,7 @@ the **root data directory** `<root>\.gupkg\` of the root they belong to:
 
 ```text
 gupkg check-updates <target>... [--no-download] [--skip-checksum]   # run trackers; write and populate new version dirs; activate nothing
-gupkg install  <target>... [--skip-checksum] [--refresh] [--yes]
+gupkg install  <target>... [--skip-checksum] [--refresh [--ignore-saved]] [--yes]
 gupkg update   <target>... [--skip-checksum] [--yes]      # activate the newest KNOWN version; never runs a tracker
 gupkg switch   <target> <version>                         # activate another local version (rollback)
 gupkg uninstall <target>... [--purge] [--yes]             # remove integration; --purge also deletes the package root and data
@@ -1443,20 +1453,20 @@ gupkg info     <target>...                                # PackageView: version
 gupkg search   <query> [--registry R] [--offline]
 gupkg cleanup  [<target>...] [--keep N] [--bundled]       # old Apps, receipts, work, registry trees, logs (section 13.3); --bundled: section 21.8
 gupkg link     <target> [<source>[/<name>]] [--unlink]    # new versions from one source only, or follow no recipe (D2, issue 041)
-gupkg source   list|status|sync|add|set|move|rename|remove # repositories and folders in one ordered list (issue 041)
+gupkg source   list|status|pull|add|set|move|rename|remove # remote and local sources in one ordered list (issues 041, 044); sync is the older name of pull
 gupkg logs     [<target>] [--open | --path]
 gupkg shell                                               # print the PATH line for an integrate = "none" scope (section 6.1)
 
-gupkg registry sync|status|list|add|remove
+gupkg registry pull|status|list|add|remove                # the older spelling, for the remote sources
 gupkg pkg new <name>[@<version>] [--track github:owner/repo] [--dir D]   # authoring: a starter tracker and/or pinned version
 gupkg pkg check <path> [--install]                        # validate a package definition; --install runs a sandboxed install (section 16)
-gupkg pkg pack <target>... | --all                         # old versions: App -> src\App.7z (issues 041, 043)
-gupkg pkg pack [<version-dir>] -o STORE                   # App -> a 7z archive in STORE that the version installs from (issue 040)
-gupkg pkg pack <target>... -o SOURCE [--as VERSION] [--check]  # copy versions to a folder source (issue 041); --check reads one that is there
+gupkg pkg pack <target>... | --all                         # old versions, or the named one: writes src\App.7z; App stays (issue 044)
+gupkg pkg pack <target> --as VERSION.local.N              # the files as they are now, as a version of their own (issue 044)
+gupkg pkg pack <target>... -o SOURCE [--as VERSION] [--check]  # copy versions to a local source (issue 041); --check reads one that is there
                  [--level store|fast|normal|high|max]     # time against size, for each form of pack; default normal
 gupkg pkg pack <target>... --test [--seconds N]           # try every level on a sample and suggest one; packs nothing
+gupkg pkg backup <target>... [--to SOURCE] [--move] [--plan]  # copy the recipe and src to a local source, and delete them from src here (issue 044)
 gupkg pkg log <target> [-o FILE]                          # the SHA-256 of every file, for verify --against (issue 041)
-gupkg pkg accept <target>                                 # the present files of App become the reference of verify (issue 041)
 gupkg pkg persist <target> <path>...                      # move data from App to data\, for every version (issue 041)
 gupkg pkg pin <target>                                    # receipt hash -> pkg.toml (explicit)
 gupkg pkg bundle <version-dir>                            # embed the running gupkg and write the version's launchers (section 21)
@@ -1479,13 +1489,13 @@ Readings that the issue 029 implementation settled:
 
 - **Which commands take what.** `--yes`, `--no-input`, `--json` and `--events-file` belong to every command that runs
   through the engine (`check-updates`, `install`, `update`, `switch`, `uninstall`, `check`, `cleanup`, `link`, and
-  `self repair|check-updates|update`) and to `registry sync`; `--plan` to every one of those except `check` and
-  `registry sync`; the reading commands take `--json` only. `--skip-checksum[=cli|setting|user-approved]`
+  `self repair|check-updates|update`) and to `source pull`; `--plan` to every one of those except `check` and
+  `source pull`; the reading commands take `--json` only. `--skip-checksum[=cli|setting|user-approved]`
   belongs to `check-updates`, `install`, `update`, `self check-updates|update` and `pkg check`; a bare flag takes no word
   after it as its reason.
 - **Confirmations (D25)** are asked for `uninstall --purge` and for any engine call with more than one target (including the
   expansion of `check --fix` and `cleanup` with no target). `pkg pin` asks before it writes.
-  The command line never asks about checksums.
+  The command line asks about a missing download checksum only under `checksum.missing = "ask"` (issue 038).
 - **`self`.** `self check-updates|update|repair` are `check-updates gupkg`, `update gupkg` and `repair gupkg` in the scope
   of the run; they produce the same result document as the long spelling.
   `self status` reports the interpreter and the `MANIFEST.sha256` check and exits 3 when either fails.
@@ -1494,7 +1504,7 @@ Readings that the issue 029 implementation settled:
   chain, with the same admin-only rule in system mode), and refuse `--settings` and `--sandbox` before the command, which they could not
   honour (the programs take `--settings`, `--root` and `--sandbox` themselves, before their own command; `gupkg --root DIR manager` forwards the one that is the same as theirs).
 - **Settings, registries and logs.** `settings init|set` and `registry add|remove` write the settings file of layer 3 of the
-  run's root (section 6.2) after the schema accepted the change; `registry sync|status|list` use the cache in the data
+  run's root (section 6.2) after the schema accepted the change; `source pull|status|list` use the cache in the data
   directory of the run's root; `logs` lists the run logs of a package (or of the root), `--path` prints the newest and
   `--open` opens it.
 
@@ -1649,7 +1659,8 @@ allow_vendor_installers = true
 # the standard library, what the release bundle ships, and their own pkg.local\.
 
 [install]
-record_manifest = true        # false: no package records the SHA-256 of every App file (D41)
+keep_sources = "none"         # none | root | the name of a local source: where downloads are kept (issue 044)
+record_manifest = true        # no effect any more: App.files is always written (issue 041)
 
 [store]
 paths = []                    # folders of packed versions, searched in this order (issue 040)
@@ -1662,7 +1673,7 @@ Removed from schema 3: the default-mode key, the portable root key, and the tabl
 `[integration.system]`, `[integration.user]` and `[integration.portable]`.
 
 Machine state that is not configuration lives in `state.toml` in the same root
-data directory: the last registry sync, and nothing else. Users never need
+data directory: the last pull of each remote source, and nothing else. Users never need
 to edit it.
 
 ## 12. Architecture and module boundaries
@@ -1853,10 +1864,12 @@ implementations.
   - non-current *recoverable* `App`s beyond `--keep N` (default 1 previous).
     This is safe because a recoverable `App` can be rebuilt (section 4). Each
     version directory and its `pkg.toml` stays, so switching back rebuilds
-    `App` from `[source]`. A shipped `App` is never dropped, nor one that
-    changed, is in use, or has no checksum for its download;
-  - the unneeded one of `App` and `App.7z` when a version has both and both
-    are good (issue 041);
+    `App` from `[source]`. An `App` without an upstream is not dropped, nor one that
+    changed, is in use, or has no download checksum;
+  - the `App` of an old version that has an `App.7z` with the same files,
+    whatever `--keep` says, as does an `App` whose changed files are in a `VERSION.local.N` in the root (in a source: with `--keep 0`; it takes no place among the N); both are read completely first, the archive
+    right before the deletion. No `App.7z` and
+    nothing else in `src` is ever deleted (issue 044);
   - receipts of versions that no longer exist;
   - `.gupkg\work`;
     - registry trees other than the active one;
@@ -1901,21 +1914,23 @@ A distribution folder that is refused (a fingerprint mismatch, a source that cha
 copied) leaves nothing of its copy behind. If the junction cannot be switched, the previous one is
 put back. `App` is staged in `.gupkg\work` and renamed into place; with `--refresh` the old `App`
 is moved aside first and restored if the new one cannot be put in place. The receipt
-(`<version>\App.info`: `[source]`, `[checksum]`, `[origin]`, `[app]`, `[inputs]`,
+(`<version>\App.info`: `[source]`, `[checksum]`, `[origin]`, `[app]`, `[inputs]`, `[markers]`,
 `[built]`: the App only, no run data) and then the install record are written last; a download-only update
 (`update` preparing a version) writes the receipt only.
 
 **Repair.** `install` of an installed package, `repair` and `check --fix` rebuild a missing `App`
-(from the `download_url`, or the script when its inputs exist, whatever `shipped` says) and apply
+(from `src` of the version in the root, then in each local source, then from the `download_url`, or the script when its inputs exist;
+`engine/places.py`, issue 044) and apply
 again every recorded effect that `check` finds missing, and every difference between what the active version declares and the
 install record (an effect that failed is not in the record; `verify` reports it as `not-applied`); `--refresh` also rebuilds an `App` that can
-be rebuilt and never a shipped one. A shipped `App` with neither URL nor script cannot be recovered:
+be rebuilt, one without an upstream only from an `App.7z` with the same `App.files`, and `--refresh --ignore-saved` uses no `src`. An `App` with neither an upstream nor an `App.7z` cannot be recovered:
 `App is missing and no way to recover it.`.
 
 **Cleanup.** For each package, `cleanup` drops the `App` of recoverable versions that are not
 `current` beyond the newest `--keep N` older ones (default 1; with nothing installed, beyond the
-newest N). It keeps shipped Apps, Apps of versions newer than `current` (an update `check-updates`
-prepared), and Apps of script-populated versions whose recorded inputs (the top-level entries of the
+newest N). It keeps Apps without an upstream, Apps whose file list may name files accepted with an older gupkg (unless an `App.7z`, also of a `VERSION.local.N`, has the same files), Apps with changed files that no `VERSION.local.N` has, Apps of versions
+newer than `current` (an update `check-updates` prepared, or a `.local.` version, which `--keep 0` drops), Apps with a marker that the other
+copy would not bring back (`[markers]` in the receipt names those that the vendor's files had already), and Apps of script-populated versions whose recorded inputs (the top-level entries of the
 version directory and the files of `pkg.local`, listed in the receipt) are no longer all there. It
 removes receipts of versions that no longer exist and the entries of `.gupkg\work`. `cleanup_root`
 prunes the root's logs and every package's logs beyond `[logs]` and the registry trees that are not
@@ -1931,7 +1946,7 @@ that is a drive, the root itself or a folder that holds it.
 **Portable.** `data\` holds what `[portable] persist` names. The first population moves the vendor's
 defaults there; every activation copies the outgoing `App`'s persisted state back into `data\` and
 then links it into the incoming `App` (a folder becomes a junction, a file is copied in), and saved
-state wins over what a new `App` ships. Markers are created only in an `App` that gupkg built, never in a shipped one. The `App` comparison of `check` skips the
+state wins over what a new `App` ships. Markers are created only in an `App` that gupkg built, never in one that came with the version. The `App` comparison of `check` skips the
 persisted paths.
 
 **Origin copies.** A registry pinned version is copied into the package root only when it is chosen
@@ -1955,7 +1970,7 @@ can only stop the run) is checked between packages: the package that is running 
 **Trust in an elevated run.** `${NAME}` in a package's declarations sees only the machine's variables
 (`SystemRoot`, `ProgramData`, `ProgramFiles`, `ALLUSERSPROFILE`, `COMSPEC`... never `USERPROFILE`,
 `APPDATA` or `TEMP`), so the user's environment cannot steer what an elevated install writes. The download
-cache, the package's work folder, the interpreter that
+cache (so a download is hashed once, when it is complete), the package's work folder, the interpreter that
 starts the regex worker, the worker script and 7-Zip must be in admin-only folders, judged before
 anything starts; `git` is resolved only from admin-only folders of `PATH` and started by its full
 path with a `PATH` that holds only such folders; hooks and populate scripts are judged by
@@ -1979,16 +1994,17 @@ it is older than a day (no operation takes that long, and a recycled process id 
 ever) or when its text is unreadable and not brand new; a lock of another host is judged by age only. A
 lock is released on every exit, failure and cancel included. An elevated run locks only in an admin-only
 `locks` folder. `cleanup` of a package the user names that another run holds fails with `package-busy` (exit 3); a
-sweep over a whole root (`Request.sweep`) leaves it alone and reports it as `locked` (not a failure). Even when it holds
+sweep over a whole root (`Request.sweep`) leaves it alone and reports it as `locked` (not a failure). In the same way a sweep reports `active-unknown` for a package
+without `current` that may be installed: it has an install record, a receipt or the log of an install, and no `state\uninstalled` that is as new as the record. Even when it holds
 the lock, `cleanup` removes only the `.gupkg\work` entries older than 24 hours, so a run in flight keeps its staging folder.
 
 **Vendor installers.** `[source.installer]` is implemented by `engine.installer` (section 8.4): the
-verified, hashed-again `.exe` runs once into the staging folder. It needs `hooks.allow_vendor_installers`
+verified `.exe`, which nobody can change meanwhile, runs once into the staging folder. It needs `hooks.allow_vendor_installers`
 not false (read from admin-only layers in an elevated run), the plan, the output, the receipt
 (`[source] installer`) and `--plan --json` (`populate.label`) say `runs vendor installer`, and
-`list --details` shows the same label from the version's manifest (`INSTALLER_LABEL`). The installer is
-copied to the work folder under its published name, hashed once more and judged admin-only in an elevated
-run; it gets a minimal environment (machine-level variables, those that name the usual folders, and a `TEMP` inside the work folder), no
+`list --details` shows the same label from the version's manifest (`INSTALLER_LABEL`). A downloaded
+installer gets its published name by a hard link in the work folder, and a local one runs where it is; an elevated run judges the folder that it
+runs from and works on hard links in its work folder, or on copies from another drive, when standard users can change that folder (`engine.holding`, issue 044); it gets a minimal environment (machine-level variables, those that name the usual folders, and a `TEMP` inside the work folder), no
 standard input and `timeout_minutes`, else `engine.installer_timeout` (30 minutes); in an elevated run its `PATH` holds only the admin-only
 folders of the process `PATH`. `$Stage` expands to the staged `App`; after the expansion every value of an
 option (`/DIR=...`, `-dir:...`, `-o...`) or bare argument must be the stage, a path below it, or a plain word: a value
@@ -2110,7 +2126,7 @@ Rendering rules (issue 039; `gupkg.report.layout` lays out the lines for the CLI
 | --- | --- |
 | a package's part of a run | `<root>\<name>\.gupkg\logs\` of that package (D26) |
 | the run as a whole: global information, with links to the package logs | `<root>\.gupkg\logs\` of the root it acts on: `C:\opt\.gupkg\logs\` (admin-only) for system mode, `<user root>\.gupkg\logs\` (default `%USERPROFILE%\opt\.gupkg\logs\`) for user mode |
-| a bundled gupkg's run that involves no package (`search`, `registry status`) | the logs of the package the bundled copy belongs to |
+| a bundled gupkg's run that involves no package (`search`, `source status`) | the logs of the package the bundled copy belongs to |
 | an installed gupkg's run that ends before any package starts (an unknown name) | `<root>\.gupkg\logs\` of the root it acts on, which need not be the root gupkg is installed in |
 
 - **Two files per run and location.** Each location gets
@@ -2126,7 +2142,7 @@ Rendering rules (issue 039; `gupkg.report.layout` lays out the lines for the CLI
 
 > **Superseded in part by issue 038.** `gupkg-manager` has the commands `status [--json]`, `update <names>|--all
 > [--check-only|--download-only]`, `verify <names>|--all [--fix]`, `repair`, `install <names>`, `uninstall <names>
-> [--purge]` and `sync`; `check-updates` and `check` are usage errors. The browser keys are `u`/`U` update, `c`/`C` look
+> [--purge]` and `pull`; `check-updates` and `check` are usage errors. The browser keys are `u`/`U` update, `c`/`C` look
 > for updates (changes nothing), `v` verify, `i`, `x`, `l`, `a`, `s`, `r`; the package view has `u c v V r s x X l g`. The
 > manager no longer decides about missing checksums itself (`model/manager_policy.py` is gone); the CLI applies
 > `[checksum] missing`. Schedules use `gupkg-manager update --all --download-only --yes` and
@@ -2189,13 +2205,13 @@ bundled. The manager's layout changes completely (no title bar, no borders, no M
 same frame for one package:
 
 ```text
- Enter open  / find  a avail  c check  u update  U all  s sync  ? help  q quit     ← key-hint line (1 line, always)
+ Enter open  u update  U all  c look only  v verify  a avail  ? help  q quit       ← key-hint line (1 line, always)
  Name       Version  Status             Registry                                   ← body: package table (frameless), or the
  firefox    135.0.1  outdated → 136.0   main                                       run log (RichLog, append-only,
  ripgrep    14.1.0   installed           main                                       follows the tail, scrollable)
  my-tool    0.3      local               —
  …
- user · C:\…\ann\opt · 3 outdated · 1 broken · registry main @ 4f2a9c1  ← status line (1 line, always)
+ user · C:\…\ann\opt · 3 outdated · 1 broken · source main @ 4f2a9c1    ← status line (1 line, always)
 ```
 
 - **One application, many screens.** Opening a package, running an
@@ -2399,7 +2415,7 @@ old text stays in those rows.
 | D26 | **Logs.** Per-package logs in `<package>\.gupkg\logs\`; the root's `.gupkg\logs\` holds global run information with links. `--events-file` takes a plain name. A bundled gupkg logs package-less runs into its own package (section 14.3). | Per-mode log directory only; a caller-chosen events path |
 | D27 | **Populate scripts are first class** (section 4): the built-in download script, or a custom script (Python, `.ps1`, `.cmd`/`.bat`, executable). A custom-populated `App` is as verified as the package, and recoverable while the script's inputs exist. `[source] local` is removed. | `[source] local` copying a shipped folder (the earlier draft) |
 | D28 | **Version-directory scripts may use the network.** Python cannot sandbox trusted code. D10 keeps only "no update-discovery code in version directories". | A contract that version-directory hooks get no HTTP client, with an import warning |
-| D29 | **Installs with no download** are labelled *origin not verified*, unless a registry fingerprint matches (then *verified against registry*). A mismatch refuses the install (section 9.2). | `verified-by-bootstrap`; the bootstrap vouching for its ZIP |
+| D29 | **Installs with no download** are labelled *origin not verified*, unless a registry fingerprint matches (then `registry-fingerprint`). A mismatch refuses the install (section 9.2). | `verified-by-bootstrap`; the bootstrap vouching for its ZIP |
 | D30 | **Elevated launchers check everything they will run, recursively**, follow `current` safely, and trust `%SystemRoot%` (sections 9.6, 21.3). | Root and version directory only (job 07, spike S1 showed admin-only parents with user-writable children) |
 | D31 | **Superseded by D49 (issue 035).** (Now structural: `Scope` has no field for another root.) **An elevated gupkg never acts on a user root**, neither through the `auto` fallback nor an explicit `--mode user` (nor `--mode portable`: a portable root is user-writable too). | Fall back to user mode; drop elevation for user-mode work |
 | D32 | **Superseded by D52 (issue 035).** **Which gupkg runs.** The installed gupkg through the root forwarder, unless `--no-system-gupkg=true`; otherwise the bundled copy. No version comparison. Carry-forward copies the package's own bundle; bundles stay until an explicit `cleanup --bundled`. | Copy the running gupkg, never an older one; drop old versions' bundles |
@@ -2779,7 +2795,8 @@ installation (D54).
    for system mode (there is no mode option, section 6.1).
    - **User mode:** the launcher in staging finds no `gupkg-location` file, so the bundled
      gupkg runs and copies the version directory into
-     `%USERPROFILE%\opt\gupkg\<version>\`.
+     `%USERPROFILE%\opt\gupkg\<version>\`, and last its `_check_updates`
+     folder beside it, when the package has none.
    - **System mode:** the elevated launcher in `C:\opt\gupkg\<version>\`
      verifies everything it will run (section 21.3). It runs the bundled gupkg
      first, which is inside the verified root.
@@ -2794,8 +2811,8 @@ installation (D54).
      Start Menu entry;
    - creates the **root data directory** `<root>\.gupkg\`, with the
      `gupkg-location` file and default settings;
-   - labels the install like any distribution install: *verified against
-     registry* when the registry's fingerprint matches, otherwise *origin
+   - labels the install like any distribution install: `registry-fingerprint`
+     when the registry's fingerprint matches, otherwise *origin
      not verified* (D29). The bootstrap's own ZIP check is not passed on.
 4. **Done.** Launchers of packages in that root that carry no bundled gupkg now find the installed
    gupkg through the `gupkg-location` file. The bootstrap script has no install logic of

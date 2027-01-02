@@ -19,7 +19,6 @@ from pathlib import Path
 import pytest
 
 from gupkg.engine.appbuild import AppBuildError, populate_version
-from gupkg.model.checksum import ChecksumMismatch
 from gupkg.model.manifest import parse_manifest
 from gupkg.report.events import PhaseStart, use_reporter
 from gupkg.system.fake import FakeHttp
@@ -38,28 +37,31 @@ def build(world: World, version_dir: Path, **options):
 
 
 class Tamper:
-    """A reporter that, as the Unpack phase starts, replaces every cached download with other bytes of the same size."""
+    """A reporter that, as the Unpack phase starts, tries to replace every cached download with other bytes of the same size."""
 
     def __init__(self, cache: Path) -> None:
-        self.cache = cache
+        self.cache, self.refused = cache, []
 
     def handle(self, event: object) -> None:
         """On the start of Unpack, reverse the bytes of each cached file."""
         if isinstance(event, PhaseStart) and event.phase == "Unpack":
             for item in self.cache.rglob("*"):
-                if item.is_file():
-                    item.write_bytes(bytes(reversed(item.read_bytes())))
+                if item.suffix == ".file":
+                    try:
+                        item.write_bytes(bytes(reversed(item.read_bytes())))
+                    except PermissionError:
+                        self.refused.append(item)
 
 
-def test_a_cached_file_replaced_after_its_verification_stops_the_population(world: World) -> None:
-    """The file is hashed again right before it is unpacked: a replacement between the check and the use is a checksum mismatch."""
-    folder = world.publish("tool", "1.0.0")
+def test_a_cached_file_cannot_be_replaced_between_its_verification_and_its_use(world: World) -> None:
+    """The file is hashed once, when it is complete, and from then on nobody can write to it; afterwards it is free again."""
+    folder, cache = world.publish("tool", "1.0.0"), world.user / ".gupkg" / "cache"
 
-    with use_reporter(Tamper(world.user / ".gupkg" / "cache")):
-        with pytest.raises(ChecksumMismatch, match="changed after it was verified"):
-            build(world, folder)
+    with use_reporter(tamper := Tamper(cache)):
+        build(world, folder)
 
-    assert not (folder / "App").exists()
+    assert tamper.refused == list(cache.glob("*.file")) and len(tamper.refused) == 1 and any((folder / "App").iterdir())
+    tamper.refused[0].write_bytes(b"free")
     work = folder.parent / ".gupkg" / "work"
     assert not work.exists() or list(work.iterdir()) == []
 

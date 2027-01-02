@@ -4,7 +4,7 @@ This is the part of the built-in download script that issue 026 owns. Downloadin
 verifying the artifact (issue 027) and activating the result (issue 028) happen around it:
 the caller passes the verified file and a destination that does not exist yet, and gets
 back either a complete ``App`` or nothing. A custom populate script (decision D27) does its
-own work but can call ``prepare_app`` to run the package's declarative steps on its result.
+own work; the caller then runs the package's steps on its result with ``prepare_app``.
 
 Usage and API
 -------------
@@ -23,18 +23,22 @@ only when every step succeeded.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
+from ..model.checksum import ChecksumError
 from ..model.manifest import Manifest
 from ..report.events import subprocess_lines
 from ..model.scope import Scope
-from ..system.port import System
-from .hooks import HookContext, HookError, call_populate, load_hook, require_trusted_code
+from ..system.port import Mode, System
+from .artifact import ArchiveNotFound
+from .hooks import HookContext, HookError, ScriptFailed, call_populate, load_hook, require_trusted_code
+from .http import HttpError
 from .prepare import run_prepare
 from .safepath import UnsafePath, confine, remove_tree
-from .unpack import Limits, UnpackReport, plan_from_source, unpack_artifact, unpack_git
+from .unpack import Limits, UnpackError, UnpackReport, plan_from_source, unpack_artifact, unpack_git
 
 
 def populate_app(
@@ -155,10 +159,20 @@ def run_custom_populate(
 
     Raises
     ------
-    HookError
-        If the script is missing, outside the version directory or behind a link, or exits
-        with a non-zero status.
+    ScriptFailed
+        If the script is missing, outside the version directory or behind a link, exits
+        with a non-zero status, or passes on a failure of the services of gupkg, such as a download.
     """
+    try:
+        _run_script(context, script, timeout, entry)
+    except HookError as error:
+        raise ScriptFailed(str(error)) from error
+    except (ArchiveNotFound, ChecksumError, HttpError, UnpackError) as error:
+        raise ScriptFailed(f"{script} failed: {error}") from error
+
+
+def _run_script(context: HookContext, script: str, timeout: float | None, entry: Callable[[ModuleType, HookContext], None]) -> None:
+    """Run a script as ``run_custom_populate`` says; a failure of a service that it used is raised as it is."""
     # A Python script is a hook module; its ``populate(ctx)`` receives the context object.
     root = context.paths.version_root
     if script.lower().endswith(".py"):
@@ -175,8 +189,10 @@ def run_custom_populate(
     require_trusted_code(context.scope, root, path)
     # Start the script with the context as JSON on standard input and report its output lines.
     command = [str(path)]
+    # In system mode the temporary files of the script are not where every program of the user can exchange them.
+    temp = {name: value for name, value in context.environment().items() if name in ("TEMP", "TMP")} if context.scope.mode is Mode.SYSTEM and context.paths.work is not None else {}
     result = context.system.run(
-        command, cwd=root, input_text=context.to_json(), on_line=subprocess_lines(command), timeout=timeout
+        command, cwd=root, env={**os.environ, **temp} if temp else None, input_text=context.to_json(), on_line=subprocess_lines(command), timeout=timeout
     )
     if result.returncode != 0:
         raise HookError(f"{script} exited with status {result.returncode}")

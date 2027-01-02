@@ -244,9 +244,9 @@ def closing_text(outcome: BatchOutcome) -> list[str]:
     Returns
     -------
     list of str
-        The summary lines (``gupkg.report.summary.summary_lines``), which name the log of each failed package.
+        The summary lines (``BatchOutcome.summary``), which name the log of each failed package.
     """
-    return summary_lines(outcome.entries)
+    return outcome.summary()
 
 
 # --- supporting helpers ---

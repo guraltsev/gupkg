@@ -78,7 +78,9 @@ DEFAULT_PACK_LEVEL = "normal"
 
 
 class SevenZipError(RuntimeError):
-    """Report that 7-Zip failed or that an archive's table of contents is unusable."""
+    """Report that 7-Zip failed or that an archive's table of contents is unusable; ``output`` is all that 7-Zip printed, if it ran."""
+
+    output: str = ""
 
 
 @dataclass(frozen=True)
@@ -233,7 +235,9 @@ class SevenZip:
                 for line in lines:
                     show(line)
         if not finished:
-            raise SevenZipError(_failure("extract", archive, result.stdout, result.stderr, result.returncode))
+            failed = SevenZipError(_failure("extract", archive, result.stdout, result.stderr, result.returncode))
+            failed.output = f"{result.stdout}\n{result.stderr}"
+            raise failed
 
     def pack(self, folder: Path, archive: Path, dictionary_mb: int, progress: Callable[[int], None] | None = None,
              exclude: Sequence[str] = (), level: PackLevel = PACK_LEVELS[DEFAULT_PACK_LEVEL]) -> None:

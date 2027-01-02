@@ -178,7 +178,7 @@ class RunSession:
 
 
 class _RunWarnings:
-    """Collect the warnings emitted outside every package (a registry that could not be synchronised): the summary repeats them."""
+    """Collect the warnings emitted outside every package (a source that could not be pulled): the summary repeats them."""
 
     def __init__(self) -> None:
         self.texts: list[str] = []

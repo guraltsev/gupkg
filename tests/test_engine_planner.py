@@ -164,9 +164,9 @@ def test_the_uninstall_plan_lists_every_recorded_effect_and_what_purge_destroys(
     assert purge.extra["purge"]["unrecoverable_apps"] == ["1.0.0"] and purge.purge
 
 
-def test_the_cleanup_plan_keeps_shipped_apps_updates_that_are_ready_and_the_newest_previous(world: World) -> None:
-    """Shipped, newer-than-current and the newest `--keep` older Apps stay; the others are dropped."""
-    # Arrange: an installed package, three updates, a downloaded newer version and an older shipped one.
+def test_the_cleanup_plan_keeps_apps_without_an_upstream_ready_updates_and_the_newest_old_one(world: World) -> None:
+    """Apps without an upstream or protected by `shipped = true`, newer ones and the newest `--keep` older ones stay; the others are dropped."""
+    # Arrange: an installed package, three updates, a downloaded newer version, an older one without an upstream and one that `shipped = true` protects.
     world.publish("tool", "1.0.0", tables=ENV)
     world.one("install", "tool")
     for version in ("1.1.0", "1.2.0", "1.3.0"):
@@ -176,6 +176,7 @@ def test_the_cleanup_plan_keeps_shipped_apps_updates_that_are_ready_and_the_newe
     world.publish("tool", "2.0.0", tables=ENV)
     world.one("update", "tool", download_only=True)
     world.publish_shipped("tool", "0.9.0", tables=ENV)
+    world.publish_shipped("tool", "0.8.0", tables=ENV, download=True)
 
     # Act: plan the cleanup.
     plan = planned(world, "cleanup", "tool").extra["cleanup"]
@@ -183,7 +184,8 @@ def test_the_cleanup_plan_keeps_shipped_apps_updates_that_are_ready_and_the_newe
     # Assert: the oldest apps are dropped, and the others are kept for the stated reasons.
     kept = {item["version"]: item["why"] for item in plan["kept_apps"]}
     assert sorted(plan["drop_apps"]) == ["1.0.0", "1.1.0"]
-    assert kept["1.3.0"] == "current" and kept["2.0.0"].startswith("newer than current") and "shipped" in kept["0.9.0"]
+    assert kept["1.3.0"] == "current" and kept["2.0.0"].startswith("newer than current") and kept["0.9.0"] == "no upstream: it cannot be made again"
+    assert kept["0.8.0"] == "shipped = true protects it"
     assert "newest older" in kept["1.2.0"]
 
 
@@ -216,11 +218,36 @@ def test_cleanup_keeps_an_app_that_came_from_a_drive_unless_a_source_has_it_pack
 
     # Act: plan without and with a packed copy in a source.
     alone = plan_cleanup(Request("cleanup", "tool", keep=0), view, CleanupFacts())
-    copied = plan_cleanup(Request("cleanup", "tool", keep=0), view, CleanupFacts(in_sources={"1.0.0": "games"}))
+    accepted = frozenset({"1.0.0"})
+    doubtful = plan_cleanup(Request("cleanup", "tool", keep=0), view, CleanupFacts(accepted=accepted))
+    copied = plan_cleanup(Request("cleanup", "tool", keep=0), view, CleanupFacts(in_sources={"1.0.0": "games"}, accepted=accepted))
 
-    # Assert: the App stays with its reason, and goes only when a source has it.
+    # Assert: the App stays with its reason, and goes only when a source has it, also when its list may name files of the user.
     assert alone.drop_apps == () and "drive" in dict(alone.kept_apps)["1.0.0"]
-    assert copied.drop_apps == ("1.0.0",)
+    assert doubtful.drop_apps == () and "may name files" in dict(doubtful.kept_apps)["1.0.0"]
+    assert copied.drop_apps == copied.only_in_source == ("1.0.0",) and "1.0.0" not in dict(copied.kept_apps)
+
+
+def test_an_app_that_an_own_version_saves_takes_no_place_of_an_old_version(world: World, tmp_path: Path) -> None:
+    """The one old version that is kept to go back to is one with the installed files."""
+    for version in ("1.0.0", "2.0.0", "3.0.0"):
+        world.publish("tool", version, tables=ENV)
+        world.one("install", f"tool@{version}")
+    view = Catalog(world.scope, world.fake).describe("tool")
+
+    def plan(folder: Path, keep: int) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str]]:
+        """Plan with the changed files of 2.0.0 in *folder*, and return what goes and what stays."""
+        made = plan_cleanup(Request("cleanup", "tool", keep=keep), view, CleanupFacts(saved_as={"2.0.0": str(folder)}))
+        return made.settle, made.drop_apps, dict(made.kept_apps)
+
+    here, there = view.path / "2.0.0.local.1", tmp_path / "Backup" / "tool" / "2.0.0.local.1"
+
+    settled, dropped, kept = plan(here, 1)
+    assert settled == ("2.0.0",) and dropped == () and "newest older" in kept["1.0.0"]
+    settled, dropped, kept = plan(there, 1)
+    assert settled == dropped == () and "newest older" in kept["1.0.0"] and "`gupkg cleanup tool --keep 0`" in kept["2.0.0"]
+    settled, dropped, kept = plan(there, 0)
+    assert settled == () and sorted(dropped) == ["1.0.0", "2.0.0"] and kept.keys() == {"3.0.0"}
 
 
 def test_the_cleanup_plan_is_made_from_the_facts_it_is_given_and_never_looks_at_the_disk(world: World) -> None:

@@ -291,10 +291,10 @@ def test_the_elevated_sweep_leaves_a_busy_system_package_alone(cli_elevated_worl
     # Act: sweep the root with ``cleanup``.
     result = cli_elevated_world.cli("cleanup", "--yes", "--json")
 
-    # Assert: the busy package is left alone and the other one is cleaned.
+    # Assert: the busy package is left alone, and the other one has nothing to remove.
     document = result.document()
     assert result.code == 0, result.err
-    assert {item["package"]: item["status"] for item in document["results"]} == {"other": "cleaned", "tool": "locked"}
+    assert {item["package"]: item["status"] for item in document["results"]} == {"other": "nothing-to-remove", "tool": "locked"}
     assert "system" in document["root_cleanup"]
 
 

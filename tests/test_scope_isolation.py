@@ -2,7 +2,7 @@
 
 Behavior covered: with the other mode's root holding a ``settings.toml`` that is not TOML, a ``state.toml`` of junk, a package whose
 populate script would write a marker file and a registry cache of another revision, the commands ``list``, ``verify``, ``install``,
-``update``, ``cleanup`` and ``registry sync`` and a manager started on the browser all succeed, open no file and list no folder
+``update``, ``cleanup`` and ``source pull`` and a manager started on the browser all succeed, open no file and list no folder
 below the other root, print nothing that names it, start no process of it and leave the marker unwritten. It holds both ways: an
 elevated run (system root) with a poisoned user root, and a normal run (user root) with a poisoned system root.
 
@@ -126,7 +126,7 @@ def test_a_run_never_considers_the_poisoned_root_of_the_other_mode(tmp_path: Pat
     # Run every command that could consult a root: registry, install, update, verify and cleanup.
     run("registry", "remove", "main")
     run("registry", "add", "main", SOURCE)
-    run("registry", "sync")
+    run("source", "pull")
     run("list")
     run("install", "tool", "--yes")
     world.publish("tool", "2.0.0", mode=own)

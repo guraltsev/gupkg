@@ -52,7 +52,7 @@ from .manifest import INSTALLER_LABEL
 from .state import Effect
 
 # Every operation a ``Request`` may name.
-OPERATIONS = ("install", "update", "switch", "uninstall", "cleanup", "repair", "verify", "link", "pack", "accept", "persist")
+OPERATIONS = ("install", "update", "switch", "uninstall", "cleanup", "repair", "verify", "link", "pack", "backup", "persist")
 
 # The phases of an install-like plan, in order (design 13.1).
 INSTALL_PHASES = ("Resolve", "Fetch", "Verify", "Unpack", "Prepare", "Activate", "Integrate", "Finish")
@@ -149,6 +149,8 @@ class Request:
         The version ``switch`` activates.
     refresh : bool
         ``install --refresh``: rebuild an ``App`` that can be rebuilt.
+    ignore_saved : bool
+        ``--ignore-saved``: rebuild it from the address or the script, and use no ``src``.
     purge : bool
         ``uninstall --purge``: also delete the package root and its data.
     keep : int
@@ -185,17 +187,19 @@ class Request:
     discard_edits : bool
         ``--discard-edits``: do so although the file was edited here.
     against : str, optional
-        ``verify --against``: a file log or a list of ``sha256sum`` to compare ``App`` with; empty for the one of a source.
+        ``verify --against``: a file list or a list of ``sha256sum`` to compare ``App`` with; empty for the one of a source.
     output : Path, optional
-        ``pack -o``: the folder of the source that gets a copy.
+        ``pack -o`` and ``backup --to``: the folder of the source that gets a copy.
     as_version : str, optional
-        ``pack -o --as``: the version name of the copy.
+        ``pack --as``: the name of the new version that gets the files, here or with *output* in the source.
     level : str, optional
         ``pack --level``: how hard to compress; the engine's default when omitted.
     try_seconds : int, optional
         ``pack --test``: only try each level on a sample, for so many seconds at most.
     check : bool
         ``pack -o --check``: read a copy that is there already completely.
+    move : bool
+        ``backup --move``: delete from ``src`` in the root what is in the source then.
     """
 
     operation: str
@@ -224,6 +228,8 @@ class Request:
     level: str | None = None
     try_seconds: int | None = None
     check: bool = False
+    ignore_saved: bool = False
+    move: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an operation the engine does not know and a negative or non-integer ``keep``.
@@ -406,7 +412,7 @@ class PopulatePlan:
     Attributes
     ----------
     kind : str
-        ``download``, ``git``, ``script`` or ``shipped`` (the ``[source]`` kind).
+        ``download``, ``git``, ``script``, ``packed`` (an ``App.7z``) or ``shipped``, which programs read: no upstream.
     needed : bool
         Whether ``App`` is built now: it is missing or empty, or ``--refresh`` rebuilds a recoverable one.
     reason : str
@@ -421,6 +427,13 @@ class PopulatePlan:
         Whether a missing ``App`` can be rebuilt (a download URL, a git source or a script).
     installer : tuple of str, optional
         The ``[source.installer] run`` arguments when the version runs a vendor installer (labelled ``runs vendor installer``).
+    place : Mapping, optional
+        Where the files come from when nothing turns out to be wrong with them: ``kind``, ``path`` and ``source``
+        (``gupkg.engine.places.Place``). Only when ``App`` is built now.
+    refused : tuple of str
+        The places before it that are passed over, each with the reason.
+    extra : tuple of Mapping
+        The same for each file of ``[[source.extra]]``, with its ``file``, ``url`` and ``sha256`` in the recipe.
     """
 
     kind: str
@@ -431,6 +444,9 @@ class PopulatePlan:
     script: str | None = None
     recoverable: bool = False
     installer: tuple[str, ...] | None = None
+    place: Mapping[str, str | None] | None = None
+    refused: tuple[str, ...] = ()
+    extra: tuple[Mapping[str, str | None], ...] = ()
 
     def to_data(self) -> dict[str, Any]:
         """Return the JSON-ready description of the population.
@@ -438,7 +454,7 @@ class PopulatePlan:
         Returns
         -------
         dict
-            The kind, need and reason, plus the installer, URL, checksum and script when set.
+            The kind, need and reason, plus the installer, URL, checksum, script, place, refused places and extra files when set.
         """
         # Always-present fields first, then the optional ones that are set.
         data: dict[str, Any] = {"kind": self.kind, "needed": self.needed, "reason": self.reason, "recoverable": self.recoverable}
@@ -452,6 +468,12 @@ class PopulatePlan:
             data["checksum"] = self.checksum.to_data()
         if self.script is not None:
             data["script"] = self.script
+        if self.place is not None:
+            data["place"] = dict(self.place)
+        if self.refused:
+            data["refused"] = list(self.refused)
+        if self.extra:
+            data["extra"] = [{**item, "url": redact_url(item["url"]) if item["url"] is not None else None} for item in self.extra]
         return data
 
 
@@ -620,8 +642,9 @@ class PackageResult:
     ok : bool
         Whether it succeeded.
     status : str
-        ``installed``, ``repaired``, ``updated``, ``up-to-date``, ``switched``, ``uninstalled``, ``purged``, ``cleaned``,
-        ``prepared``, ``update-available``, ``healthy``, ``unhealthy``, ``not-installed``, ``skipped`` or ``failed``.
+        ``installed``, ``repaired``, ``updated``, ``up-to-date``, ``switched``, ``uninstalled``, ``purged``, ``cleaned``, ``nothing-to-remove``,
+        ``prepared``, ``update-available``, ``healthy``, ``unhealthy``, ``not-installed``, ``skipped`` or ``failed``;
+        ``locked`` and ``active-unknown`` for a package that a ``cleanup`` of the whole root left alone.
     version : str, optional
         The version now active (or found, for ``update --check-only`` and ``--download-only``).
     previous : str, optional

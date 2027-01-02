@@ -52,7 +52,7 @@ class Certificate:
     sha256: str
 
 
-def certify(folder: Path, now: datetime) -> None:
+def certify(folder: Path, now: datetime, sha256: str | None = None) -> None:
     """Write the certificate of an archive that was just read back completely and agreed with ``App.files``.
 
     Parameters
@@ -61,17 +61,20 @@ def certify(folder: Path, now: datetime) -> None:
         The version folder with ``App.7z`` and ``App.files``.
     now : datetime
         The time of the proof.
+    sha256 : str, optional
+        The checksum of the archive, when it was written just now and is known from that. Without it the archive is read once more.
 
     Raises
     ------
     OSError
         If the archive cannot be read or the certificate cannot be written.
     """
-    emit(Step(f"recording the checksum of {ARCHIVE_NAME}"))
+    if sha256 is None:
+        emit(Step(f"recording the checksum of {ARCHIVE_NAME}"))
     archive = archive_of(folder)
     write_toml(certificate_of(folder), {
         "schema": _SCHEMA, "certified": now.isoformat(), "gupkg": __version__,
-        "archive": {"name": ARCHIVE_NAME, "size": archive.stat().st_size, "sha256": _checksum(archive)},
+        "archive": {"name": ARCHIVE_NAME, "size": archive.stat().st_size, "sha256": sha256 or _checksum(archive)},
         "files": {"name": LOG_NAME, "sha256": _list_checksum(folder)},
     })
 

@@ -1,7 +1,7 @@
 """The package view: one package's versions, link, data folder, last receipt and log, with its operations on keys.
 
 The view answers "what is this package and what can I do with it": its identity and active version first (taken from the directory identity, not from
-metadata), then warnings and problems, then the versions in the package root, the registry's versions, the tracker, the link, the data folder and the last receipt and
+metadata), then warnings and problems, then the versions in the package root, the versions in the sources, the recipe, the link, the data folder and the last receipt and
 log. Operations are keys: update (``u``: look at the vendor, download and switch), look for updates without changing anything (``c``), verify (``v``;
 ``V`` also repairs), repair (``r``), switch version (``s``), uninstall (``x``, purge ``X``), logs (``l``). Every operation is a ``gupkg`` call through the
 shared flows; after a run the view reloads.
@@ -30,8 +30,9 @@ from textual.css.query import NoMatches
 from textual.widgets import Static
 
 from gupkg.report.documents import InfoRow, VersionRow
+from gupkg.report.summary import last_check_text
 
-from ..plans import STATUS_WORDS, PackageRow
+from ..plans import PackageRow
 from ..render import literal
 from .actions import PackageActions
 from .frame import FrameScreen
@@ -40,7 +41,7 @@ from .versions import VersionPicker
 
 
 def info_lines(info: InfoRow) -> list[Text]:
-    """Return the lines of the package view for *info*: identity first, then problems, versions, registry, tracker, link, data, receipt and log.
+    """Return the lines of the package view for *info*: identity first, then problems, versions here and in the sources, recipe, data, receipt and log.
 
     Parameters
     ----------
@@ -54,16 +55,19 @@ def info_lines(info: InfoRow) -> list[Text]:
     """
     # The identity and the active version lead the view.
     row = info.row
-    installed = literal(row.version) if row.version else "not installed"
-    newer = f" → {literal(row.newest_known)}" if row.newest_known and row.newest_known != row.version else ""
+    # Without a readable ``current`` nobody knows whether a version is active; "not installed" would contradict "needs repair".
+    installed = literal(row.version) if row.version else "unknown" if row.status == "broken" or row.maybe_installed else "not installed"
+    newer = f" → {literal(row.newest_known)}" if row.newest_known and row.newest_known != row.version and not row.maybe_installed else ""
     lines = [Text(f"{literal(row.name)} {literal(row.version or '')}  Installed: {installed}", style="bold")]
-    lines.append(Text(f"status: {literal(STATUS_WORDS.get(row.status, row.status))}{newer}"))
+    lines.append(Text(f"status: {literal(PackageRow.of(row).status_word)}{newer}"))
     if row.restriction:
         lines.append(Text(f"{literal(row.restriction)}: {literal(row.restriction_reason or '', limit=400)}", style="yellow"))
 
     # Problems and warnings first: they change what the person decides.
     for reason in row.problems:
         lines.append(Text(f"Problem: {literal(reason)}", style="bold red"))
+    if row.maybe_installed:
+        lines.append(Text(f"Note: {literal(row.maybe_installed)}", style="yellow"))
     for warning in (*row.warnings, *info.diverged):
         lines.append(Text(f"Warning: {literal(warning)}", style="yellow"))
     for note in info.notes:
@@ -81,14 +85,15 @@ def info_lines(info: InfoRow) -> list[Text]:
         problem = f"  PROBLEM: {literal('; '.join(version.problems))}" if version.problems else ""
         lines.append(Text(f"  {name:<14} {literal(version.status, limit=40)}{mark}{extra}{problem}"))
 
-    # What the registry offers, and the recipe `update` asks the vendor with (issue 038: "recipe from main/firefox", not "follows").
-    lines.append(Text(f"Registry versions: {literal(', '.join(info.registry_versions)) or 'none'}"))
+    # What the sources have, and the recipe `update` asks the vendor with (issue 038: "recipe from main/firefox", not "follows").
+    held = {(row.following or "?").split("/")[0]: info.registry_versions} if info.registry_versions else {}
+    lines += [Text(f"In source {literal(name)}: {literal(', '.join(versions))}") for name, versions in (*held.items(), *info.sources.items())]
     if info.link is not None and info.link.unlinked:
-        source = "this package's own copy (no registry entry)"
+        source = "this package's own copy (it follows no source)"
     else:
         source = literal(row.following) if row.following else "this package's own copy"
     if info.tracker is None and row.following:
-        lines.append(Text(f"Recipe from {source}: not copied here yet (the next update copies it if the entry has one)"))
+        lines.append(Text(f"Recipe from {source}: not copied here yet (the next update copies it if the source has one)"))
     elif info.tracker is None:
         lines.append(Text("Recipe: none (update considers only local versions)"))
     else:
@@ -100,7 +105,7 @@ def info_lines(info: InfoRow) -> list[Text]:
     lines.append(Text(f"Data folder: {literal(data)}" if data is not None and data.is_dir() else "Data folder: none"))
     lines.append(Text(f"Last receipt: {literal(info.receipts[-1]) if info.receipts else 'none'}"))
     if info.last_check:
-        lines.append(Text(f"Last look for updates: {literal(info.last_check)}"))
+        lines.append(Text(f"Last look for updates: {literal(last_check_text(info.last_check))}"))
     lines.append(Text(f"Log: {literal(info.log) if info.log else 'none yet'}"))
     return lines
 
@@ -203,7 +208,7 @@ class PackageScreen(PackageActions, FrameScreen):
             The text of the bottom line.
         """
         row = self.info.row if self.info is not None else self._row
-        own = f"{literal(row.name)} {literal(STATUS_WORDS.get(row.status, row.status))}" if row is not None else literal(self._target, limit=120)
+        own = f"{literal(row.name)} {literal(PackageRow.of(row).status_word)}" if row is not None else literal(self._target, limit=120)
         return str(getattr(self.app, "status_line", lambda own="": own)(own))
 
     def compose_body(self) -> ComposeResult:

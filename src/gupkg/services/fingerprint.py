@@ -19,9 +19,9 @@ Implementation Approach
 The algorithm is versioned (version 1).
 
 1. The files covered are every regular file below the directory, except the top-level entries
-   ``App`` and ``gupkg`` (the unpacked payload and a bundled gupkg are not part of a pinned version;
-   letter case is ignored for those two names). Nothing else is skipped: ``pkg.toml``, ``pkg.local``,
-   the launchers and any support file all count.
+   ``App``, ``App.7z``, ``App.files``, ``App.info``, ``src`` and ``gupkg`` (the program, what it is made from, what
+   gupkg notes about it and a bundled gupkg are not part of a pinned version; letter case is ignored for
+   these names). Nothing else is skipped: ``pkg.toml``, ``pkg.local``, the launchers and any support file all count.
 2. Each file is described by one text line ``<size> <sha256 of its bytes> <path>`` followed by
    ``\\n``. The size is decimal with no padding; the hash is lower-case hexadecimal; the path is
    relative to the directory, uses ``/`` as separator and is written as UTF-8.
@@ -39,7 +39,7 @@ contains one is not a tree this fingerprint can vouch for.
 
 Limits and names: a tree with more than ``MAX_FILES`` files, ``MAX_DIRECTORIES`` directories, ``MAX_DEPTH`` levels
 or ``MAX_TOTAL_BYTES`` bytes is refused (a
-version directory holds a manifest, scripts and small support files; the payload is ``App``, which is
+version directory holds a manifest, scripts and small support files; the large ones are in ``App`` and ``src``, which are
 skipped), so a hostile directory cannot make the check run for ever. Paths are used exactly as the file
 system reports them: there is **no Unicode normalisation**, so two spellings of one name are two names.
 """
@@ -225,7 +225,7 @@ def verify_directory(directory: Path, expected: str, reference: Path | None = No
     # On a mismatch, name the differing files when the registry's own copy is at hand.
     if actual == expected:
         return []
-    problems = [f"the fingerprint is {actual}, the registry publishes {expected}"]
+    problems = [f"the fingerprint is {actual}, the source publishes {expected}"]
     if reference is not None:
         try:
             found = differences(reference, directory)
@@ -233,7 +233,7 @@ def verify_directory(directory: Path, expected: str, reference: Path | None = No
                 return []
             problems.extend(f"differs: {line}" for line in found)
         except FingerprintError as error:
-            problems.append(f"cannot compare with the registry copy: {error}")
+            problems.append(f"cannot compare with the copy in the cache: {error}")
     return problems
 
 

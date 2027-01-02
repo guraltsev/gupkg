@@ -41,8 +41,8 @@ from pathlib import Path
 from .catalog.local import DATA_DIR_NAME, canonical_path, is_inside, is_reparse_point
 from .model.manifest import ManifestError, parse_manifest
 from .model.scope import ModeRefused, Scope, check_supported
-from .model.version import ARCHIVE_NAME, MANIFEST_NAME, SRC_NAME, is_version_name
-from .payload import archive_of, has_archive
+from .model.version import MANIFEST_NAME, SRC_NAME, is_version_name
+from .services.target import no_room, writes_to
 
 # Name of the alternate data stream Windows uses for the Mark of the Web.
 MARK_STREAM = "Zone.Identifier"
@@ -112,9 +112,9 @@ class CopyResult:
 
 
 def copy_distribution(
-    source: Path, root: Path, *, required: Scope | None = None, limits: CopyLimits = CopyLimits(), leave_archive: bool = False,
+    source: Path, root: Path, *, required: Scope | None = None, limits: CopyLimits = CopyLimits(),
 ) -> CopyResult:
-    """Copy the version directory *source* to ``<root>\\<name>\\<version>``, never overwriting.
+    """Copy the version directory *source* to ``<root>\\<name>\\<version>``, never overwriting; an ``App.7z`` and ``src`` stay behind.
 
     Parameters
     ----------
@@ -127,9 +127,6 @@ def copy_distribution(
         refused (``ModeRefused``) before anything is moved into the root.
     limits : CopyLimits
         Bounds on entries, bytes, depth and the size of ``pkg.toml``; a source beyond them is refused.
-    leave_archive : bool
-        Whether an ``App.7z`` stays behind, because the caller unpacks it from where it is. Everything else in ``src``
-        always stays behind.
 
     Returns
     -------
@@ -186,10 +183,8 @@ def copy_distribution(
         # Copy the source tree into the staging folder, translating a mid-copy change into a refusal.
         staged.mkdir(parents=True)
         try:
-            # Of src only an archive is ever copied, and only when the caller does not read it from where it is.
-            brings_src = not leave_archive and has_archive(source) and archive_of(source).parent != source
-            skip = {"app.certificate", *(("app.7z",) if leave_archive else ()), *(() if brings_src else (SRC_NAME,))}
-            marked, count = _copy_tree(source, staged, limits, skip=frozenset(skip))
+            # What App is made from is read from where it is.
+            marked, count = _copy_tree(source, staged, limits, skip=frozenset({"app.certificate", "app.7z", SRC_NAME}))
         except (FileNotFoundError, NotADirectoryError) as error:
             # Something that was listed is gone or is not what it was: the source changed while it was being read.
             raise DistributionRefused(f"{source} changed while it was being read ({error}); refusing the copy") from error
@@ -271,6 +266,38 @@ def _name_problem(name: str) -> str | None:
     return None
 
 
+def copy_archive(archive: Path, source: Path, target: Path) -> None:
+    """Copy one file of any size out of the version directory *source*, under the rules of an install: never through a link.
+
+    Parameters
+    ----------
+    archive : Path
+        The file, which lies inside *source*.
+    source : Path
+        The version directory.
+    target : Path
+        The new file.
+
+    Raises
+    ------
+    DistributionRefused
+        If the file or a folder on the way to it is a link or junction, or the file is exchanged while it is read.
+    TargetError
+        If the copy does not fit on the disk or cannot be written.
+    OSError
+        If the file cannot be read.
+    """
+    for folder in (source, archive.parent):
+        _require_plain(folder, source)
+    size, free = archive.stat().st_size, shutil.disk_usage(target.parent).free
+    if size > free:
+        raise no_room(target.parent, f"a copy of {archive}", size)
+
+    # No more than the size that fits is read, also when somebody lets the file grow.
+    with writes_to(target.parent):
+        _copy_file(archive, target, source, CopyLimits(bytes=size), [0])
+
+
 def _copy_tree(source: Path, target: Path, limits: CopyLimits, skip: frozenset[str] = frozenset()) -> tuple[bool, int]:
     """Copy *source* into the existing folder *target*; return whether any file was marked and the file count.
 
@@ -300,9 +327,6 @@ def _copy_tree(source: Path, target: Path, limits: CopyLimits, skip: frozenset[s
 
         if folder == source:
             entries = [entry for entry in entries if entry.name.casefold() not in skip]
-        # Of src only the packed App is ever copied; an installer or its data files stay where they are.
-        elif folder == source / SRC_NAME:
-            entries = [entry for entry in entries if entry.name.casefold() == ARCHIVE_NAME.casefold()]
 
         # Enforce the entry limit, then check and copy every entry of this folder.
         entries_seen += len(entries)

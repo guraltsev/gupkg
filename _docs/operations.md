@@ -35,12 +35,12 @@ What it does, in order: choose the root (`%USERPROFILE%\opt` in user scope, `C:\
 a ZIP, or in user scope an extracted folder; default: the newest row of `RELEASES.md` of the official repository) and
 verify it against `-Sha256` (default: the digest in that same row; a `-Source` without `-Sha256` prints a warning);
 refuse a payload without `gupkg\python\python.exe`; check every file against `gupkg\MANIFEST.sha256`; unpack to
-`<root>\gupkg\<version>` (system scope: straight into an admin-only `C:\opt`, which the script creates, or refuses when an
+`<root>\gupkg\<version>`, with `_check_updates` beside it, which gupkg looks for its own updates with (system scope: straight into an admin-only `C:\opt`, which the script creates, or refuses when an
 existing `C:\opt` is not admin-only); and run that version's `install.cmd`, which starts the bundled gupkg and installs
 the `gupkg` package like any other. That creates the `current` junction, the `gupkg`, `gupkg-tui` and `gupkg-manager`
 shims, their `PATH` entry, the Start Menu entry (in system mode also "gupkg manager (administrator)", whose link asks Windows for administrator rights), and the root data folder `<root>\.gupkg\` with the one-line file
 `<root>\.gupkg\gupkg-location` (the folder that holds `gupkg.cmd`) that the package launchers of that root use to find the installed gupkg. Every step is
-repeatable. The only downloads are `RELEASES.md` and the ZIP, and nothing needs to be installed first.
+repeatable; a second run also puts `_check_updates` into a user install that an older bootstrap left without it (not when `gupkg self update` installed that release: then it refuses, see `troubleshooting.md`). The only downloads are `RELEASES.md` and the ZIP, and nothing needs to be installed first.
 
 There is one distribution: the release ZIP `gupkg-<version>-win-amd64.zip`, holding the version directory with the
 embedded CPython, the hash-locked dependencies, the native shims, the programs, the package files, `gupkg\RELEASE.txt`
@@ -59,7 +59,7 @@ layers, lowest priority first:
 4. `--settings PATH`, **user mode only** (a system-mode run refuses the option).
 
 There is no system layer for a user run and no user layer for a system run, and no machine-wide policy: each mode has its own
-settings, registry cache, state and logs and never reads the other's. `[roots]` (keys `system` and `user`) is read only from
+settings, caches, state and logs and never reads the other's. `[roots]` (keys `system` and `user`) is read only from
 layers 2 and 4, never from a root's own file, because a root cannot name itself. A bundled gupkg reads the same files when they
 exist. The root of the run comes from `--root DIR` first (in system mode it must be admin-only), then from the root that the targets stand in when
 they are paths (a folder that holds `.gupkg`; refused when the mode may not use it), then from a fixed chain per mode
@@ -86,7 +86,7 @@ start_menu = '%APPDATA%\Microsoft\Windows\Start Menu\opt'   # default is the %Pr
 integrate = "full"            # full | none (none: shims in <root>\bin, no Start Menu, no environment)
 
 [checksum]
-missing = "install"           # install | ask | refuse: a download whose version has no known SHA-256 (gupkg, gupkg-tui, gupkg-manager)
+missing = "install"           # install | ask | refuse: a download whose version has no known download checksum (gupkg, gupkg-tui, gupkg-manager)
 
 [manager]
 keep_screen = true            # print the last run's summary after a UI program closes
@@ -109,6 +109,7 @@ color = "auto"                # auto | always | never (NO_COLOR is honoured)
 allow_vendor_installers = true
 
 [install]
+keep_sources = "none"         # or "root", or the name of a local source: where the downloads of a version are kept. gupkg 1.1.29 and older refuse this key
 record_manifest = true        # no effect any more: App.files is always written
 
 [adopt]
@@ -131,7 +132,7 @@ overrides it for one call. Where a root's shortcuts go is `integration.start_men
 gupkg --root C:\Games settings set integration.start_menu "%APPDATA%\Microsoft\Windows\Start Menu\Games"
 ```
 
-Machine state that is not configuration (the last registry sync) lives in `state.toml` beside the
+Machine state that is not configuration (the last pull of each remote source) lives in `state.toml` beside the
 settings. gupkg owns no file outside its roots: no `AppData`, no `ProgramData`, and the Windows registry is only ever
 written to (an environment value, `PATH`), never read to learn anything.
 
@@ -158,12 +159,12 @@ in the [README](../README.md#on-disk-layout)). An elevated gupkg started from an
 never reads anything under the system root except the gupkg program it runs: "code may be shared, data never".
 
 A root kept elsewhere is its own scope: `gupkg --root D:\tools\opt ...` (a user root; a system root must be admin-only). A root on a
-stick with `integrate = "none"` in its own `.gupkg\settings.toml` touches neither the registry nor the Start Menu, and is how a
+stick with `integrate = "none"` in its own `.gupkg\settings.toml` touches neither the Windows registry nor the Start Menu, and is how a
 portable setup is carried. The user's manager does not list another root's packages.
-## Checksum policy
+## Download checksum policy
 
 A hash belongs to one version. For the version \(V\) about to be downloaded, the known hashes are the checksum the tracker
-discovered for \(V\), the registry's pin of \(V\) and the `sha256` of a local version directory \(V\); a hash of another version
+discovered for \(V\), the one in the recipe that a remote source has of \(V\), and the `sha256` of a local version directory \(V\); a hash of another version
 is never used. When two known hashes disagree, or the download matches none, nothing is installed: exit code 3, error code
 `checksum-changed` ("the vendor changed the file of version \(V\) without changing its version"). When there is no known hash, the
 setting `checksum.missing` decides, the same for `gupkg`, `gupkg-tui` and `gupkg-manager`: `install` (the default; installed and
@@ -174,27 +175,26 @@ one call (`skipped-cli`; the manager relays `--skip-checksum=user-approved` afte
 `--settings` is refused, so only the system root's own settings count. `verify` and `list --details` flag installs that were not
 verified.
 
-## Sources and registries
+## Sources
 
-`gupkg source add NAME FROM` adds a repository or a folder with packed versions to one ordered list (README, "Sources"); `source status` shows what is
+`gupkg source add NAME FROM` adds a local folder or a remote address to one ordered list (README, "Sources"); `source status` shows what is
 connected and what is wrong. A system root takes versions only from a folder that standard users cannot change; a drive without permissions (exFAT)
-cannot be one. What follows is about the repositories, which older versions call registries.
+cannot be one. What follows is about the remote sources. gupkg 1.1.29 and older call them registries; `gupkg registry ...` and `[[registry]]` in the settings still work.
 
-`[[registry]]` entries name one or more registries (the official one and, for example, a private share);
-`gupkg registry add NAME SOURCE` and `remove NAME` edit them. `gupkg registry sync` downloads each into
-`<root>\.gupkg\registry\<name>` (cache survives self-updates; a failed sync leaves the previous validated tree). A source is
+`gupkg source pull [NAME]` refreshes the cache of each remote source, `<root>\.gupkg\registry\<name>`. The cache
+survives self-updates, and a failed pull leaves it as it was. The address is
 a Git URL (cloned shallow over HTTPS, no hooks, only when `git.exe` lives in an admin-only folder), the repository's archive
-URL, or a ZIP on a share. Registry data is untrusted metadata: manifests are validated, never executed, and one invalid package
-is reported and skipped. `registry status` and `registry list` read only the cache, `search` takes `--offline`, and
-`name` or `registry/name` selects an entry (the first registry that has a name wins, otherwise use the prefix `registry/`).
-The registry is a book of recipes: a local package takes its recipe (the tracker that `update` runs) from the registry entry of
-the same name, and the registry's pinned versions vouch for the hashes of those versions (see the checksum policy). For a
-package without a recipe, the pinned versions are what `update` takes. `update` and
-`install` synchronise the registries once per run; offline, the last synchronised copy is used with a warning. A recipe edited in
-the package's own `_check_updates` folder is kept and used instead. `gupkg link NAME [registry/name]` takes the recipe from another
-entry and `--unlink` from none; these are command-line commands only.
+URL, or a ZIP on a share as a `file://` address (without `://` it is a local source). What comes from there is untrusted: manifests are validated, never executed, and one invalid package
+is reported and skipped. `source status` and `source list` read only the cache, `search` takes `--offline`, and
+`name` or `source/name` selects a package (the first source that has the name wins).
+A remote source is a book of recipes: a package in the root takes its recipe (the tracker that `update` runs) from the source's package of
+the same name, and the versions that the source lists vouch for the download checksums of those versions. For a
+package without a recipe, those versions are what `update` takes. `update` and
+`install` pull once per run; offline, the cache is used with a warning. A recipe edited in
+the package's own `_check_updates` folder is kept and used instead. `gupkg link NAME [source/name]` takes the recipe from another
+package of a source and `--unlink` from none; these are command-line commands only.
 
-A registry package install is verified against its **fingerprint** (`_registry.toml`) when it is installed without a download;
+A version folder that is installed without a download is compared with the **fingerprint** that the source publishes (`_registry.toml`);
 `gupkg verify` reports a mismatch.
 
 ### The registry tool
@@ -246,13 +246,13 @@ updated.
 
 `gupkg verify [TARGET...]` (every package of the root when no target is named) reports a package that drifted from its install
 record (a missing shortcut, shim or `PATH` entry), an effect that its version declares but that could not be applied, updated
-or removed (also after you edit `pkg.toml`), an `App` whose files differ from its file log `App.files`, a version that
-differs from its registry fingerprint, and installs that nothing verified. It reads only the files whose size or time changed;
+or removed (also after you edit `pkg.toml`), an `App` whose files differ from its file list `App.files`, a version that
+differs from its fingerprint in the source, and installs that nothing verified. It reads only the files whose size or time changed;
 `--files` reads all. `verify --fix` re-applies the integration, rebuilds a missing `App`, and restores changed files when `App.7z` is still
-there. For other changed files the message names the commands to choose from. When a version differs from the registry only in files that do not concern the program (launchers of an older gupkg, or a `pkg.toml`
-without the hash or a correction that the registry has now), it is healthy: `verify` notes it, and `verify --fix` takes the registry's files,
+there. For other changed files the message names the commands to choose from. When a version differs from the source only in files that do not concern the program (launchers of an older gupkg, or a `pkg.toml`
+without the hash or a correction that the source has now), it is healthy: `verify` notes it, and `verify --fix` takes the files of the source,
 applies what they declare and keeps the old ones in `.gupkg\replaced`. A `pkg.toml` that you edited is never replaced, and one that this gupkg
-cannot read is a problem, which `--fix` repairs in the same way when the registry has the version. So `gupkg verify --fix` without a name brings
+cannot read is a problem, which `--fix` repairs in the same way when the source has the version. So `gupkg verify --fix` without a name brings
 every package that an older gupkg installed up to date. `gupkg-manager verify <names>|--all [--fix]` does the same from the manager. `gupkg list --broken --details` and `gupkg info NAME` show the
 same facts. `gupkg self status` checks gupkg's own tree against its `MANIFEST.sha256`.
 
@@ -268,8 +268,8 @@ write a log is one warning and never fails the operation.
 ## Sandbox runs
 
 `gupkg --sandbox DIR COMMAND ...` runs the real command line against a pretend machine kept in `DIR`: environment values,
-`PATH`, shortcuts and elevation are recorded in `DIR` (`system.json` and `.lnk.json` records) instead of the registry and the
-Start Menu, while files and downloads are real. Packages, the registry cache and the logs go into the sandbox's own root,
+`PATH`, shortcuts and elevation are recorded in `DIR` (`system.json` and `.lnk.json` records) instead of the Windows registry and the
+Start Menu, while files and downloads are real. Packages, the caches and the logs go into the sandbox's own root,
 `DIR\root\user` (`DIR\root\system` in system mode), so a rehearsal of an install, an update or an uninstall leaves your real
 roots alone:
 
@@ -305,19 +305,21 @@ other install state are not release content). `self update` runs gupkg's own tra
 before anything is unpacked, a row without a digest is refused, the unpacked tree is checked against its own `MANIFEST.sha256`
 and the recorded commit, nothing of the old runtime is carried over, and a failed check leaves the active version unchanged.
 A release of a newer **major** version than the running gupkg is never installed this way: the tracker names the bootstrap.
-Because gupkg is an ordinary package, rollback is `gupkg switch gupkg <version>`.
+Because gupkg is an ordinary package, rollback is `gupkg switch gupkg <version>`. Version 1.1.29 and older refuse a settings file with
+`keep_sources`; the switch then names the line to delete, and is done all the same.
 
 A missing or damaged runtime is an installation error with one fix: run `gupkg-bootstrap.cmd` again (`-Source` with a ZIP and
-`-Sha256` for a vetted copy, `-Force` to replace the folder). gupkg never downloads or repairs its runtime at run time, and
+`-Sha256` for a vetted copy). In a user root it never replaces a version folder that differs: move the damaged
+`<root>\gupkg\<version>` out of the root first. gupkg never downloads or repairs its runtime at run time, and
 never installs a dependency.
 
 ## Routine recovery
 
 When a call fails, preserve the evidence before changing anything:
 
-1. `gupkg verify` and `gupkg registry status`; keep `gupkg list --details --json`.
+1. `gupkg verify` and `gupkg source status`; keep `gupkg list --details --json`.
 2. `gupkg logs NAME --path` and read the newest log; the receipt (`<name>\<version>\App.info`) describes the App only and holds no log.
-3. For a registry problem retry `gupkg registry sync`; a failed sync keeps the previous validated cache, and `--offline` uses it.
+3. For a problem with a remote source retry `gupkg source pull`; a failed pull leaves the cache as it was, and `--offline` uses it.
 4. For a package problem fix `pkg.toml`, run `gupkg pkg check <path>`, then `gupkg install NAME`.
 5. For gupkg itself run `gupkg self status`, then re-run the bootstrap if files differ.
 
@@ -422,8 +424,8 @@ If a step fails:
 Before a release `release` runs the tests itself. The Windows-only checks (UAC, the Start Menu, the `PATH` broadcast, a real GitHub
 release) are the numbered entries of [`tests/manual_smoke.md`](../tests/manual_smoke.md).
 
-## The registry repository
+## The repository of recipes
 
 The packages live in their own repository, `gupkg-registry`, checked out beside this one (ignored here). Changing a package needs
-no gupkg release: commit and push there, and the next `gupkg registry sync` picks it up. Its CI runs `gupkg pkg check <path> --json`
+no gupkg release: commit and push there, and the next `gupkg source pull` picks it up. Its CI runs `gupkg pkg check <path> --json`
 and the registry tool's `validate`. Top-level folders starting with `_` or `.` are repository furniture, never packages.

@@ -15,7 +15,9 @@ release object; ``extract_archive(ctx, archive, destination, **options)`` and
 removes wrapper folders; ``find_digest(text, name)`` looks up a digest in a sums file; ``seven_zip(ctx,
 *arguments)`` runs the bundled 7-Zip; ``run_prepare(ctx, steps)`` runs declarative
 ``[[prepare]]`` steps built from ``PrepareRemove``, ``PrepareRename``, ``PrepareCopy`` and
-``PrepareWrite``. ``HookContext``, ``TrackResult`` and ``DiscoveredChecksum`` are the types a
+``PrepareWrite``. The context itself has ``ctx.files``, the files of ``[[source.extra]]`` by name, and
+``ctx.unpack(file, folder)``, which unpacks one of them into ``App``, and ``ctx.environment(...)``, the variables for a
+program that the hook starts. ``HookContext``, ``TrackResult`` and ``DiscoveredChecksum`` are the types a
 hook receives and returns.
 
 Implementation Approach

@@ -35,6 +35,8 @@ import stat
 from collections.abc import Iterable
 from pathlib import Path
 
+from ..system.hardlink import delete_name
+
 # Windows device names; a file called ``con.txt`` is still the console device.
 RESERVED_DEVICE_NAMES = frozenset(
     {"con", "prn", "aux", "nul", "conin$", "conout$"}
@@ -50,6 +52,7 @@ _MAX_PATH_TEXT = 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 # Characters Windows refuses in a file name (and control characters and separators).
 _FORBIDDEN_IN_FILE_NAME = re.compile(r'[<>:"|?*\x00-\x1f\\/]')
+_LONGEST_FILE_NAME, _EXTENSION = 120, re.compile(r"(\.tar)?\.[^. ]{1,16}$", re.IGNORECASE)
 
 
 class UnsafePath(ValueError):
@@ -267,7 +270,8 @@ def safe_file_name(name: str, default: str = "download") -> str:
     -------
     str
         A single file name without separators, ``:`` or other characters Windows
-        refuses, never a reserved device name, never ending in a dot or space.
+        refuses, never a reserved device name, never ending in a dot or space, and of
+        at most 120 characters. A longer one loses the end of its stem and keeps its extension.
 
     Examples
     --------
@@ -293,14 +297,19 @@ def safe_file_name(name: str, default: str = "download") -> str:
         return default
     if cleaned.split(".")[0].rstrip().casefold() in RESERVED_DEVICE_NAMES:
         cleaned = "_" + cleaned
-    return cleaned[:120]
+    if len(cleaned) > _LONGEST_FILE_NAME:
+        end = _EXTENSION.search(cleaned)
+        extension = end[0] if end else ""
+        cleaned = cleaned[: _LONGEST_FILE_NAME - len(extension)].rstrip(". ") + extension
+    return cleaned
 
 
 def remove_tree(path: Path) -> None:
     """Delete *path* and everything below it without following any link.
 
     A link or junction is removed itself and its target is left alone. Read-only
-    files are made writable first. A missing path is not an error.
+    files are deleted too. Of a file with several names (hard links) only this one goes, and the
+    file stays as it is. A missing path is not an error.
 
     Parameters
     ----------
@@ -315,12 +324,11 @@ def remove_tree(path: Path) -> None:
         except OSError:
             os.unlink(target)
         return
-    # A missing path is done; a plain file only needs its read-only flag cleared.
+    # A missing path is done.
     if not target.exists():
         return
     if target.is_file():
-        os.chmod(target, stat.S_IWRITE)
-        target.unlink()
+        _delete_file(target)
         return
 
     # Error handler for ``shutil.rmtree`` that copes with read-only entries and links.
@@ -333,9 +341,28 @@ def remove_tree(path: Path) -> None:
             except OSError:
                 os.unlink(failed)
             return
+        if Path(failed).is_file():
+            _delete_file(Path(failed))
+            return
         os.chmod(failed, stat.S_IWRITE)
         function(failed)
 
     # ``shutil.rmtree`` does not recurse into junctions on Windows; the handler
     # covers read-only entries and links met on the way.
     shutil.rmtree(target, onexc=_clear_and_retry)
+
+
+def _delete_file(path: Path) -> None:
+    """Delete a file, also a read-only one. The mark belongs to the file and not to its name, so it stays when the file has another name."""
+    try:
+        os.unlink(path)
+        return
+    except PermissionError:
+        facts = os.lstat(path)
+        if not facts.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+            raise
+    if facts.st_nlink == 1:
+        os.chmod(path, stat.S_IWRITE)
+        os.unlink(path)
+        return
+    delete_name(path)

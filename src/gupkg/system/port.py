@@ -996,6 +996,41 @@ def safe_process_environment(
     return kept
 
 
+# The variables that Windows uses to find the folders of the user and of all users. They hold no secrets.
+_FOLDER_VARIABLES = (
+    "SystemDrive", "ProgramData", "ALLUSERSPROFILE", "PUBLIC", "ProgramFiles", "ProgramFiles(x86)", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+)
+
+
+def program_environment(system: "System", mode: Mode, temp: Path) -> dict[str, str]:
+    """Return the minimal environment, and the variables without which Windows cannot tell a program where the usual folders are.
+
+    Parameters
+    ----------
+    system : System
+        Machine boundary used to judge folders.
+    mode : Mode
+        ``Mode.SYSTEM`` passes on nothing that a standard user can influence.
+    temp : Path
+        The folder that ``TEMP`` and ``TMP`` name.
+
+    Returns
+    -------
+    dict of str to str
+        The variables of the child process.
+    """
+    folders = {name: value for name in _FOLDER_VARIABLES if (value := os.environ.get(name))}
+    if mode is Mode.SYSTEM:
+        # A standard user can influence the variables of the process, so they follow from the trusted Windows folder.
+        root = trusted_system_root(system)
+        drive = root.drive if root is not None else ""
+        folders = {
+            "SystemDrive": drive, "ProgramData": f"{drive}\\ProgramData", "ALLUSERSPROFILE": f"{drive}\\ProgramData",
+            "PUBLIC": f"{drive}\\Users\\Public", "ProgramFiles": f"{drive}\\Program Files", "ProgramFiles(x86)": f"{drive}\\Program Files (x86)",
+        } if drive else {}
+    return safe_process_environment({**folders, "TEMP": str(temp), "TMP": str(temp)}, system=system, mode=mode)
+
+
 def trusted_path_entries(system: System) -> list[str]:
     """Return the folders of the process ``PATH`` that only administrators can change, in order.
 

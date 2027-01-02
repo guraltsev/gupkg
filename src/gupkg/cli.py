@@ -40,31 +40,32 @@ from ._version import __version__
 from .authoring import AuthoringError
 from .catalog.catalog import Catalog, CatalogError, ListFilter, parse_selector
 from .catalog.local import GROUP_MARKER, above_groups, canonical_path, root_of_path
-from .catalog.registry import cache_state, load_registry, registry_cache_dir, sync_registry
+from .catalog.registry import cache_state, registry_cache_dir, sync_registry
 from .catalog.stores import connect_stores, read_index, write_index
 from .engine import lifecycle
 from .engine.context import Engine, stop_marker
 from .engine.errors import describe
 from .engine.fingerprint import LINK_MARK
 from .engine.filelog import compare_app, read_log, settled_log, skipped_paths
+from .engine.packed import PackError
 from .engine.packtrial import TRIAL_SECONDS
 from .engine.receipts import read_receipt, receipt_checksum
-from .engine.sourcing import require_outside_roots
+from .engine.sourcefolder import require_outside_roots
 from .model.checksum import ChecksumInvalid, parse_skip_flag
 from .model.plan import EXIT_FAILED, EXIT_INPUT, EXIT_OK, EXIT_USER, OVERWRITE_KINDS, BatchResult, Request, parse_overwrite
 from .model.scope import ModeRefused, Scope, source_folder
 from .model.state import PackageView
-from .model.settings import LAYER_ROOT, SCHEMA_SOURCES, RegistryEntry, Settings, SettingsError, relative_folder
-from .model.version import command_name, compare_versions
-from .packing import PackError, pack_version
+from .model.settings import KEEP_NONE, KEEP_ROOT, LAYER_ROOT, SCHEMA_SOURCES, RegistryEntry, Settings, SettingsError, relative_folder
+from .model.version import command_name, compare_versions, is_own_version, is_version_name
 from .pinning import PinError, pin_hash
 from .pkgcheck import check_directory
 from .report import results
-from .report.console import ConsoleReporter, format_bytes
+from .report.console import ConsoleReporter
 from .report.documents import ListDocument
-from .report.events import Prompt, Step, Warning, emit, use_reporter
+from .report.events import Prompt, Step, Warning, emit
 from .report.logfile import list_run_logs, running_gupkg_logs_base, validate_log_file_name
 from .report.session import RunSession
+from .report.summary import packages_text, summary_lines
 from .selfmgmt.location import RunningGupkg, locate_running_gupkg
 from .selfmgmt.status import self_status
 from .scope import build_scope, build_scope_and_layers, default_folders
@@ -90,8 +91,8 @@ _REMOVED_COMMANDS = {
     "check": "`gupkg check` was renamed: use `gupkg verify [NAME] [--fix]`",
 }
 _REMOVED_OPTIONS = {
-    "--check-registry": "--check-registry was removed: `gupkg update` always asks the vendor with the registry's recipe",
-    "--check-upstream": "--check-upstream was removed: `gupkg update` always asks the vendor with the registry's recipe",
+    "--check-registry": "--check-registry was removed: `gupkg update` always asks the vendor with the recipe of the source",
+    "--check-upstream": "--check-upstream was removed: `gupkg update` always asks the vendor with the recipe of the source",
     "--no-download": "--no-download was removed: `gupkg update NAME --check-only` reports without writing, "
                      "`--download-only` prepares without switching",
 }
@@ -237,7 +238,7 @@ def _configure_streams() -> None:
 def _needs_scope(args: argparse.Namespace) -> bool:
     """Return whether the command works on a root: ``pkg new|check|export|bundle`` and ``self status`` need none, so they build no scope."""
     if args.command == "pkg":
-        return args.pkg_command in ("pin", "adopt", "pack", "accept", "persist", "log") or bool(getattr(args, "install", False))
+        return args.pkg_command in ("pin", "adopt", "pack", "backup", "persist", "log") or bool(getattr(args, "install", False))
     return not (args.command == "self" and args.self_command == "status")
 
 
@@ -250,29 +251,29 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
         return _usage_error(tokens, str(error))
     if getattr(args, "discard_edits", False) and not args.refresh_definition:
         return _usage_error(tokens, "--discard-edits needs --refresh-definition")
+    if getattr(args, "ignore_saved", False) and not args.refresh:
+        return _usage_error(tokens, "--ignore-saved needs --refresh")
     if getattr(args, "refresh_definition", False) and args.plan:
         return _usage_error(tokens, "--refresh-definition has no --plan; `gupkg update NAME` says whether there is a correction")
     # A target never names a mode (``system:name``, ``user:name``): the mode of a run is the mode of its token.
     targets = list(getattr(args, "targets", None) or ([args.target] if getattr(args, "target", None) else []))
-    into_store = False
     if args.command == "pkg" and args.pkg_command == "pack":
-        # With -o one argument may be a version directory (an adopted game, as in gupkg 1.1.21); all others are packages of the root.
+        # With -o, gupkg 1.1.29 and older took a version directory, by default the current folder; whoever still types that learns the new form.
         folders = [name for name in args.names if name in (".", "..") or any(char in name for char in "\\:") or name.startswith(("./", "../"))]
-        into_store = args.output is not None and not args.all and (bool(folders) or not args.names)
-        if into_store and len(args.names) > 1:
-            return _usage_error(tokens, "pkg pack -o takes names, or one version directory")
-        if not into_store and bool(args.names) == args.all:
+        if args.output is not None and not args.all and (folders or not args.names):
+            return _usage_error(tokens, _instead_of_pack_folder(folders[0] if folders else ".", args))
+        if bool(args.names) == args.all:
             return _usage_error(tokens, "pkg pack needs the name of a package, or --all")
-        if args.as_version is not None and (args.output is None or into_store or len(args.names) != 1):
-            return _usage_error(tokens, "--as takes one NAME@VERSION and -o")
-        if args.test and (into_store or args.all or args.level is not None or args.as_version is not None):
+        if args.as_version is not None and (len(args.names) != 1 or "@" not in args.names[0]):
+            return _usage_error(tokens, "--as takes one NAME@VERSION")
+        if args.test and (args.all or args.level is not None or args.as_version is not None):
             return _usage_error(tokens, "pkg pack --test takes names of packages; it tries every level and packs nothing")
-        if args.check and (args.output is None or into_store or args.test):
+        if args.check and (args.output is None or args.test):
             return _usage_error(tokens, "--check takes names of packages and -o: it reads the copies in a source")
         if args.seconds is not None and not args.test:
             return _usage_error(tokens, "--seconds needs --test")
-        args.directory, args.into_store = args.names[0] if args.names else ".", into_store
-        targets = [] if into_store else list(args.names)
+    if args.command == "pkg" and args.pkg_command in ("pack", "backup"):
+        targets = list(args.names)
     for target in targets:
         try:
             parse_selector(target)
@@ -285,11 +286,10 @@ def _run(args: argparse.Namespace, tokens: list[str], machine: System, env: Mapp
             machine = FakeSystem.sandbox(args.sandbox, machine)
         scope, layers = None, ()
 
-        # `pkg adopt` and `pkg pack` work on the root the version directory stands in, unless --root says otherwise: adopt installs
-        # there, and both read that root's settings and registries. Grouping folders between the root and the package are passed over.
-        if args.command == "pkg" and (args.pkg_command == "adopt" or into_store) and args.root is None:
-            folder = Path(os.path.abspath(args.directory))
-            args.root = above_groups(folder.parent) if not into_store else root_of_path(folder) or folder.parent.parent
+        # `pkg adopt` works on the root the version directory stands in, unless --root says otherwise: it installs there, and reads that
+        # root's settings. Grouping folders between the root and the package are passed over.
+        if args.command == "pkg" and args.pkg_command == "adopt" and args.root is None:
+            args.root = above_groups(Path(os.path.abspath(args.directory)).parent)
         # Commands that work on a root get their scope and the settings layers behind it.
         if _needs_scope(args):
             scope, layers = build_scope_and_layers(
@@ -443,10 +443,10 @@ def _lifecycle(run: _Run, command: str, targets: list[str], make: Callable[[str]
         return EXIT_OK
 
     # Probe the stores once for the whole call; the commands that never unpack do not wait for a slow drive.
-    if command in ("install", "update", "switch", "verify", "cleanup", "pkg pack"):
+    if command in ("install", "update", "switch", "verify", "cleanup", "pkg pack", "pkg backup"):
         run.scope = connect_stores(run.scope)
 
-    # --from: a repository is asked through its recipe, by the name repository/package; a folder has its packed versions.
+    # --from: a remote source is asked through its recipe, by the name source/package; a local one has version folders.
     only = getattr(args, "only_source", None)
     if only is not None:
         entry = next((item for item in run.scope.settings.configured if item.name.casefold() == only.casefold()), None)
@@ -471,7 +471,10 @@ def _lifecycle(run: _Run, command: str, targets: list[str], make: Callable[[str]
                 if sweep:
                     document["root_cleanup"] = {run.scope.mode.value: lifecycle.plan_cleanup_root(engine, run.scope, run.scope.settings)}
                 # The plan is the answer, so it is shown before the closing line (a step of the run, so the log keeps it).
-                emit(Step("\n".join(results.format_plan(entry) for entry in document["plans"])))
+                # What a cleanup of the whole root leaves alone is one line.
+                alone = [entry["result"] for entry in document["plans"] if entry.get("result", {}).get("status") == "active-unknown"]
+                texts = [results.format_plan(entry) for entry in document["plans"] if entry.get("result") not in alone]
+                emit(Step("\n".join([*texts, *(summary_lines(alone) if alone else [])])))
                 for planned in document.get("root_cleanup", {}).values():
                     emit(Step(results.format_root_cleanup(run.scope.root, planned)))
                 session.finish("", document["exit_code"], document)
@@ -503,8 +506,8 @@ def _execute(
         if not _ask(question):
             return _declined(command, "Declined. Nothing was changed.")
 
-    # update and install read recipes and pins from the registry: it is synchronised once per run, so they are not old ones.
-    # A call that names only folders reads no registry entry.
+    # update and install read recipes and pins from the caches: the remote sources are pulled once per run, so they are not old ones.
+    # A call that names only folders reads no cache.
     if command in ("update", "install") and any(parse_selector(item).kind != "path" for item in targets):
         _refresh_registries(run)
 
@@ -522,7 +525,7 @@ def _execute(
 
 
 def _refresh_registries(run: _Run) -> None:
-    """Synchronise the registries of the run's root once; one that cannot be reached is warned about and its cached copy is used."""
+    """Pull the remote sources of the run's root once; one that cannot be reached is warned about and its cache is used."""
     for registry in run.scope.settings.registries:
         try:
             outcome = sync_registry(registry_cache_dir(run.scope.root, registry.name), run.scope, name=registry.name, source=registry.source)
@@ -530,7 +533,7 @@ def _refresh_registries(run: _Run) -> None:
         except OSError as error:
             problem = str(error)
         if problem is not None:
-            emit(Warning(f"registry {registry.name} could not be synchronised, so its last synchronised copy is used: {problem}"))
+            emit(Warning(f"source {registry.name} could not be pulled, so its cache is used: {problem}"))
 
     # Note what the folders hold, for the day when their drive is unplugged. A user who may not write there does without.
     with suppress(OSError):
@@ -548,7 +551,7 @@ def _requests(args: argparse.Namespace, command: str) -> Callable[[str], Request
     # One request shape per command, each carrying only the options that command has.
     if command == "install":
         return lambda target: Request(
-            "install", target, refresh=args.refresh, overwrite=args.overwrite, refresh_definition=args.refresh_definition,
+            "install", target, refresh=args.refresh, ignore_saved=args.ignore_saved, overwrite=args.overwrite, refresh_definition=args.refresh_definition,
             discard_edits=args.discard_edits,
         )
     if command == "update":
@@ -720,27 +723,27 @@ def _cmd_info(run: _Run) -> int:
 
 
 def _cmd_search(run: _Run) -> int:
-    """Find registry packages by name (refreshing a registry that was never synchronised unless ``--offline``)."""
+    """Find packages of the sources by name (pulling a remote source that was never pulled unless ``--offline``)."""
     args = run.args
     if not args.offline:
         _sync_missing(run, run.scope.settings, run.scope)
-    # Keep only packages that a registry offers, then flatten each into a row.
+    # Keep only packages that a remote source offers, then flatten each into a row.
     catalog = _catalog(run)
     views = [
         view for view in catalog.list(ListFilter(query=args.query, registry=args.registry, include_available=True)).views
         if view.registry is not None
     ]
     rows = [
-        {**package_data(view), "registry": view.registry.registry, "registry_version": view.registry.versions[-1].name if view.registry.versions else None}
+        {**package_data(view), "registry": view.registry.registry, "registry_version": _newest([item.name for item in view.registry.versions])}
         for view in views
     ]
 
-    # Packed versions in folders, as they were when the folders were last read.
+    # Versions in local sources, as they were when these were last read.
     held = {} if args.registry else read_index(run.scope)
     here = {view.name.casefold(): view for view in catalog.list(ListFilter(query=args.query)).views}
     rows += [
         {**package_data(here.get(name.casefold(), PackageView(name, None, None))), "registry": source,
-         "registry_version": max(versions, key=cmp_to_key(compare_versions), default=None)}
+         "registry_version": _newest(versions)}
         for source, packages in held.items() for name, versions in packages.items() if args.query.casefold() in name.casefold()
     ]
     # JSON gets the rows; the text form aligns the columns.
@@ -753,18 +756,23 @@ def _cmd_search(run: _Run) -> int:
     return EXIT_OK
 
 
+def _newest(versions: Sequence[str]) -> str | None:
+    """Return the version that an install takes; one of the user's own, which is taken only when it is named, only if there is no other."""
+    return max([item for item in versions if not is_own_version(item)] or versions, key=cmp_to_key(compare_versions), default=None)
+
+
 def _sync_missing(run: _Run, settings: Settings, context: Scope) -> None:
-    """Synchronise the registries that were never synchronised into the root of *context*, so a first search finds something."""
+    """Pull the remote sources that were never pulled into the root of *context*, so a first search finds something."""
     for registry in settings.registries:
         cache = registry_cache_dir(context.root, registry.name)
         try:
             known = cache_state(cache, run.scope).tree_dir is not None
-        except Exception:  # noqa: BLE001 - an untrusted cache is reported by the sync below
+        except Exception:  # noqa: BLE001 - an untrusted cache is reported by the pull below
             known = False
         if not known:
             outcome = sync_registry(cache, run.scope, name=registry.name, source=registry.source)
             if not outcome.ok:
-                print(f"warning: registry {registry.name} could not be refreshed: {outcome.error}", file=sys.stderr)
+                print(f"warning: source {registry.name} could not be pulled: {outcome.error}", file=sys.stderr)
 
 
 def _cmd_logs(run: _Run) -> int:
@@ -813,19 +821,19 @@ def _cmd_shell(run: _Run) -> int:
 
 
 # ---------------------------------------------------------------------------
-# registry, settings
+# registry, source, settings
 # ---------------------------------------------------------------------------
 
 
 def _cmd_registry(run: _Run) -> int:
-    """Run ``registry sync|status|list|add|remove`` against the cache and the settings of the run's root."""
+    """Run ``registry pull|status|list|add|remove`` against the cache and the settings of the run's root."""
     args = run.args
     settings, context = run.scope.settings, run.scope
     action = args.registry_command
 
-    # Sync and edits have their own handlers; status and list are rendered here.
-    if action == "sync":
-        return _registry_sync(run, settings, context)
+    # Pull and edits have their own handlers; status and list are rendered here.
+    if action in ("pull", "sync"):
+        return _pull(run, settings, context, action)
     if action == "add" or action == "remove":
         return _registry_edit(run, settings, context)
     if action == "status":
@@ -834,42 +842,54 @@ def _cmd_registry(run: _Run) -> int:
     else:
         status = None
         rows = [{"name": registry.name, "source": registry.source} for registry in settings.registries]
-    # Machine form first; the text form prints each registry and, for ``status``, its cache state.
+    # Machine form first; the text form prints each source and, for ``status``, its cache state.
     if run.json:
         _document(run, status.to_data() if status is not None else results.envelope(f"registry {action}", ok=True, exit_code=EXIT_OK, mode=context.mode, registries=rows))
     else:
-        # Text form: one line per registry, plus the cache state for ``status``.
+        # Text form: one line per source, plus the cache state for ``status``.
         for row in rows:
             print(f"{row['name']}  {row['source']}")
             if action == "status":
-                print(f"    revision {row['revision'] or 'not synchronised'}, synchronised {row['synchronized_at'] or 'never'}, {row['packages']} packages")
+                print(f"    {_cache_words(row)}")
                 if row["last_failure"]:
                     print(f"    last failure: {row['last_failure']}")
                 for problem in row["problems"]:
                     print(f"    problem: {problem}")
         # An empty configuration gets an explicit message.
         if not rows:
-            print("No registries are configured.")
+            print("No remote sources are configured. Example: gupkg source add NAME ADDRESS")
     return EXIT_OK
 
 
-def _registry_sync(run: _Run, settings: Settings, context: Scope) -> int:
-    """Synchronise the named registries (all of them by default) into the root's cache, inside a session."""
+# What a pull did, in words, for each ``status`` of its result document.
+_PULL_WORDS = {"synced": "pulled", "current": "nothing new", "offline": "not asked, its cache is used", "read": "local, read directly"}
+
+
+def _cache_words(row: Mapping[str, Any]) -> str:
+    """Return what the cache of a remote source holds and how old it is, for ``status``."""
+    if not row.get("revision"):
+        return "not pulled yet: gupkg source pull"
+    return f"revision {row['revision']}, pulled {row['synchronized_at'] or 'at an unknown time'}, {packages_text(row['packages'])}"
+
+
+def _pull(run: _Run, settings: Settings, context: Scope, action: str) -> int:
+    """Refresh the caches of the named remote sources (all by default), inside a session; *action* is ``pull`` or its older name ``sync``."""
     args = run.args
-    command = f"{args.command} sync"
+    command = f"{args.command} {action}"
     asked = [item for item in settings.configured if not args.names or item.name.casefold() in {n.casefold() for n in args.names}]
     wanted, folders = [item for item in asked if not item.is_folder], [item.name for item in asked if item.is_folder]
-    unknown = {n.casefold() for n in args.names} - {item.name.casefold() for item in asked}
+    unknown = [name for name in args.names if name.casefold() not in {item.name.casefold() for item in asked}]
     if unknown:
-        return _fail(run, command, ModeRefused(f"no registry is configured with the name {', '.join(sorted(unknown))}"))
+        known = ", ".join(item.name for item in settings.configured) or "none"
+        return _fail(run, command, ModeRefused(f"there is no source '{', '.join(unknown)}'; configured: {known}"))
 
-    # Synchronise inside a session so the run is logged; one outcome row per registry.
-    session = _session(run, "registry-sync", None)
+    # Pull inside a session so the run is logged; one outcome row per source.
+    session = _session(run, "source pull", None)
     rows: list[dict[str, Any]] = []
     code = EXIT_OK
     with session:
         session.bind(context.root)
-        # A failure of one registry is reported and does not stop the others.
+        # A failure of one source is reported and does not stop the others.
         for registry in wanted:
             outcome = sync_registry(
                 registry_cache_dir(context.root, registry.name), run.scope, name=registry.name, source=registry.source,
@@ -882,24 +902,25 @@ def _registry_sync(run: _Run, settings: Settings, context: Scope) -> int:
             })
             # Report each outcome as it happens; a failure sets the exit code but does not stop the loop.
             if outcome.ok:
-                emit(Step(f"registry {registry.name}: {outcome.status} (revision {(outcome.revision or '')[:12]})", "ok"))
+                emit(Step(f"source {registry.name}: {_PULL_WORDS.get(outcome.status, outcome.status)} (revision {(outcome.revision or '')[:12]})", "ok"))
                 if outcome.problems:
-                    emit(Warning(f"registry {registry.name}: {len(outcome.problems)} packages with problems were skipped"))
+                    emit(Warning(f"source {registry.name}: skipped {packages_text(len(outcome.problems))} with problems"))
             else:
                 code = EXIT_FAILED
-                emit(Warning(f"registry {registry.name}: {outcome.error}"))
+                emit(Warning(f"source {registry.name} could not be pulled, so its cache stays as it was: {outcome.error}"))
 
-        # A folder has nothing to download: what it holds is noted. One that is not connected keeps its last notes.
+        # A local source is read directly: only what it holds is noted. One that is not connected keeps its last notes.
         if folders:
             context = run.scope = connect_stores(context)
             held = write_index(context)
             for name in folders:
                 rows.append({"name": name, "ok": name in held, "status": "read" if name in held else "not connected", "packages": len(held.get(name, {}))})
-                emit(Step(f"folder {name}: {len(held[name])} packages with packed versions", "ok") if name in held else Warning(f"folder {name} is not connected"))
+                emit(Step(f"source {name} is a local folder: it is read directly and needs no pull ({packages_text(len(held[name]))})", "ok") if name in held
+                     else Warning(f"source {name} is a local folder, which needs no pull, but it is not connected"))
 
-        # Close the session with a one-line summary per registry.
+        # Close the session with a one-line summary per source.
         document = results.envelope(command, ok=code == EXIT_OK, exit_code=code, mode=context.mode, registries=rows)
-        session.finish("\n".join(f"{row['name']}: {row['status'] or 'failed'}" for row in rows), code, document)
+        session.finish("\n".join(f"{row['name']}: {_PULL_WORDS.get(row['status'], row['status']) or 'failed'}" for row in rows), code, document)
     _document(run, document)
     return code
 
@@ -908,7 +929,7 @@ def _registry_edit(run: _Run, settings: Settings, context: Scope) -> int:
     """Add or remove a ``[[registry]]`` entry in the settings file of the chosen layer."""
     args = run.args
 
-    # Settings that have one list of sources already keep it: ``registry`` is then another spelling of ``source``.
+    # Settings that have one list of sources already keep it: ``registry`` is then an older spelling of ``source``.
     if settings.has_source_list:
         run.args = argparse.Namespace(**{**vars(args), "source_command": args.registry_command, "place": getattr(args, "source", None), "first": False})
         return _cmd_source(run)
@@ -930,13 +951,13 @@ def _registry_edit(run: _Run, settings: Settings, context: Scope) -> int:
 
 
 def _cmd_source(run: _Run) -> int:
-    """Run ``source add|set|move|rename|remove|list|sync|status``: one ordered list of repositories and folders."""
+    """Run ``source add|set|move|rename|remove|list|pull|status``: one ordered list of remote addresses and local folders."""
     args, scope = run.args, run.scope
     action, entries = args.source_command, list(scope.settings.configured)
 
     # Reading: the list in its order, with what is known about each source.
-    if action == "sync":
-        return _registry_sync(run, scope.settings, scope)
+    if action in ("pull", "sync"):
+        return _pull(run, scope.settings, scope, action)
     if action in ("list", "status"):
         scope = run.scope = connect_stores(scope)
         repositories = {item.name: item.to_data() for item in registry_status(scope).registries} if action == "status" else {}
@@ -951,9 +972,9 @@ def _cmd_source(run: _Run) -> int:
         for number, row in enumerate(rows, 1):
             print(f"{number}. {row['name']}  {row['from']}" + ("  (not connected)" if row.get("connected") is False else ""))
             if action == "status" and row["kind"] == "folder":
-                print(f"    {row['packages']} packages with packed versions when it was last read")
+                print(f"    local folder, {packages_text(row['packages'])} when it was last read")
             elif action == "status":
-                print(f"    revision {row.get('revision') or 'not synchronised'}, synchronised {row.get('synchronized_at') or 'never'}, {row.get('packages', 0)} packages")
+                print(f"    {_cache_words(row)}")
                 for problem in filter(None, (row.get("last_failure"), *row.get("problems", ()))):
                     print(f"    problem: {problem}")
         if not rows:
@@ -967,20 +988,30 @@ def _cmd_source(run: _Run) -> int:
         if (found is None) != (action == "add"):
             known = ", ".join(item.name for item in entries) or "none"
             raise SettingsError(f"source '{args.name}' is already configured" if found else f"there is no source '{args.name}'; configured: {known}")
-        index = entries.index(found) if found is not None else len(entries)
+        index, keep = entries.index(found) if found is not None else len(entries), None
+        is_kept_in = found is not None and scope.settings["install.keep_sources"].casefold() == found.name.casefold()
+        if (new := {"add": args.name, "rename": getattr(args, "new_name", "")}.get(action, "")).casefold() in (KEEP_NONE, KEEP_ROOT):
+            raise SettingsError(f"a source cannot be called {new}, because that is a value of install.keep_sources; choose another name")
         if action == "add":
             entries.insert(0 if args.first else index, _new_source(run, args.name, args.place))
         elif action == "set":
             entries[index] = _new_source(run, found.name, args.place)
+            if is_kept_in and not entries[index].is_folder:
+                raise SettingsError(f"downloads are kept in {found.name} (install.keep_sources), so it has to stay a local folder")
         elif action == "remove":
+            if is_kept_in:
+                raise SettingsError(
+                    f"downloads are kept in {found.name}. First choose another place: gupkg settings set install.keep_sources none (or root, or another source)")
             del entries[index]
         elif action == "rename":
-            # The name of a repository is in the install records of the packages that follow it.
+            # The name of a remote source is in the install records of the packages that follow it.
             if not found.is_folder:
-                raise SettingsError(f"{found.name} is a repository, and packages follow it by its name; add it under the new name and remove this one")
+                raise SettingsError(f"{found.name} is a remote source, and packages follow it by its name; add it under the new name and remove this one")
             if any(item.name.casefold() == args.new_name.casefold() for item in entries if item is not found):
                 raise SettingsError(f"source '{args.new_name}' is already configured")
-            entries[index] = replace(found, name=args.new_name)
+            if is_kept_in and (where := scope.settings.source_of("install.keep_sources")) != LAYER_ROOT:
+                raise SettingsError(f"install.keep_sources names {found.name} in the {where} settings (`gupkg settings path`); change it there first")
+            entries[index], keep = replace(found, name=args.new_name), args.new_name if is_kept_in else None
         else:
             entries.remove(found)
             before = next((item for item in entries if args.before is not None and item.name.casefold() == args.before.casefold()), None)
@@ -988,7 +1019,7 @@ def _cmd_source(run: _Run) -> int:
                 raise SettingsError(f"there is no source '{args.before}'")
             entries.insert(0 if args.first else entries.index(before) if before is not None else len(entries), found)
         layer, path = _layer_file(scope)
-        saved = settingsedit.edit_sources(path, layer, entries)
+        saved = settingsedit.edit_sources(path, layer, entries, keep)
 
         # What a folder holds is shown by `list` and `search` at once.
         changed = next((item for item in entries if item.name == getattr(args, "new_name", args.name) and item.is_folder), None)
@@ -997,8 +1028,8 @@ def _cmd_source(run: _Run) -> int:
             try:
                 write_index(connect_stores(replace(scope, stores=(folder,), offline_stores=(), store_names=((folder, changed.name),))))
             except OSError as error:
-                # The source is saved; only the notes of what it holds are missing until the next sync.
-                undone.append(f"WARNING: what {changed.name} holds could not be noted ({error}); run `gupkg source sync {changed.name}`")
+                # The source is saved; only the notes of what it holds are missing until the next pull.
+                undone.append(f"WARNING: what {changed.name} holds could not be noted ({error}); run `gupkg source pull {changed.name}`")
     except (settingsedit.SettingsEditError, SettingsError, PackError, OSError) as error:
         return _fail(run, f"source {action}", SettingsError(str(error)))
 
@@ -1055,10 +1086,31 @@ def _source_folder(run: _Run, named: str) -> Path:
     if known is not None:
         return known
     if any(item.name.casefold() == named.casefold() for item in scope.settings.registries):
-        raise PackError(f"{named} is a repository; only a folder source can keep packed versions")
+        raise PackError(f"{named} is a remote source, which has only recipes; versions are kept in a local source")
     if not any(char in named for char in "\\/:"):
         raise PackError(f"there is no source '{named}'. Add it with `gupkg source add {named} FOLDER`, or give a path")
     return Path(os.path.abspath(named))
+
+
+def _backup_folder(run: _Run, named: str | None) -> Path:
+    """Return the folder that ``pkg backup`` copies to: the source that ``--to`` or ``install.keep_sources`` names."""
+    scope = run.scope
+    if named is None and (named := scope.settings["install.keep_sources"]) in (KEEP_NONE, KEEP_ROOT):
+        raise PackError(f"install.keep_sources is {named}, so say which source gets the copy: --to SOURCE (`gupkg source list` shows them)")
+    folder = _source_folder(run, named)
+    if folder not in (*scope.stores, *scope.offline_stores):
+        raise PackError(f"{folder} is no source, so gupkg would not find the copy again; first run `gupkg source add NAME {folder}`")
+    return folder
+
+
+def _require_place_to_keep(run: _Run, value: str) -> None:
+    """Refuse a value of ``install.keep_sources`` that names no source, or a remote one, where nothing can be kept."""
+    entries = run.scope.settings.configured
+    found = next((item for item in entries if item.name.casefold() == value.casefold()), None)
+    if value.casefold() not in (KEEP_NONE, KEEP_ROOT) and (found is None or not found.is_folder):
+        folders = ", ".join(item.name for item in entries if item.is_folder) or "there is none yet: gupkg source add backup E:\\gupkg-backup"
+        problem = f"{found.name} is a remote source, which has only recipes" if found is not None else f"there is no source '{value}'"
+        raise SettingsError(f"{problem}; use {KEEP_NONE}, {KEEP_ROOT} or the name of a local source ({folders})")
 
 
 def _layer_file(context: Scope) -> tuple[str, Path]:
@@ -1094,17 +1146,24 @@ def _cmd_settings(run: _Run) -> int:
 
     # init and set write the run's root file: the user's from a normal shell, the system's from an administrator shell.
     layer, path = _layer_file(run.scope)
+    keeps = action == "set" and args.key == "install.keep_sources"
     try:
         if action == "init":
             settingsedit.init_settings(path, layer, str(run.scope.mode), force=args.force)
         else:
+            if keeps:
+                _require_place_to_keep(run, str(settingsedit.parse_value(args.value)))
             settingsedit.set_setting(path, layer, args.key, args.value)
-    except settingsedit.SettingsEditError as error:
+    except (settingsedit.SettingsEditError, SettingsError) as error:
         return _fail(run, f"settings {action}", SettingsError(str(error)))
 
-    # Say what was written.
-    _human(run, f"{action}: {path}" + ("" if action == "init" else f" ({args.key} set)"))
-    _document(run, results.envelope(f"settings {action}", ok=True, exit_code=EXIT_OK, file=str(path), layer=layer))
+    # Say what was written, and what an older gupkg makes of it.
+    notes = [
+        f"gupkg 1.1.29 and older refuse every command while this key is in the file. After going back to one of them, delete the line "
+        f"with keep_sources from {path}"
+    ] if keeps else []
+    _human(run, "\n".join((f"{action}: {path}" + ("" if action == "init" else f" ({args.key} set)"), *(f"WARNING: {note}" for note in notes))))
+    _document(run, results.envelope(f"settings {action}", ok=True, exit_code=EXIT_OK, file=str(path), layer=layer, **({"notes": notes} if notes else {})))
     return EXIT_OK
 
 
@@ -1114,7 +1173,7 @@ def _cmd_settings(run: _Run) -> int:
 
 
 def _cmd_pkg(run: _Run) -> int:
-    """Run the commands ``pkg new|adopt|check|pack|accept|persist|pin|launchers|bundle|export``."""
+    """Run the commands ``pkg new|adopt|check|pack|backup|persist|log|pin|launchers|bundle|export``, and say what ``pkg accept`` was replaced by."""
     args = run.args
     action = args.pkg_command
     command = f"pkg {action}"
@@ -1133,8 +1192,6 @@ def _cmd_pkg(run: _Run) -> int:
         if action == "adopt":
             return _pkg_adopt(run)
         if action == "pack":
-            if args.into_store:
-                return _pkg_pack(run)
             names = args.names or [view.name for view in _catalog(run).list(ListFilter()).views if view.local is not None and view.name.casefold() != "gupkg"]
             # A test packs nothing, so where the archive would go does not matter.
             if args.test:
@@ -1146,10 +1203,17 @@ def _cmd_pkg(run: _Run) -> int:
                 with suppress(OSError):
                     write_index(run.scope)
             return code
+        if action == "backup":
+            output = _backup_folder(run, args.to)
+            code = _lifecycle(run, command, args.names, lambda target: Request("backup", target, output=output, move=args.move))
+            if not args.plan:
+                with suppress(OSError):
+                    write_index(run.scope)
+            return code
         if action == "log":
             return _pkg_log(run)
         if action == "accept":
-            return _lifecycle(run, command, [args.target], lambda target: Request("accept", target))
+            raise AuthoringError(_instead_of_accept(args.target))
         if action == "persist":
             return _lifecycle(run, command, [args.target], lambda target: Request("persist", target, paths=tuple(args.paths)))
         if action == "pin":
@@ -1268,57 +1332,6 @@ def _pkg_adopt(run: _Run) -> int:
     return _lifecycle(run, "install", ["/".join(names)], lambda target: Request("install", target, overwrite=args.overwrite))
 
 
-def _pkg_pack(run: _Run) -> int:
-    """Pack the ``App`` of a shipped version into a 7z archive in the store and say how to install from it."""
-    folder = Path(os.path.abspath(run.args.directory))
-    name, version = folder.parent.name, folder.name
-
-    # A registry that publishes this version vouches for its own pkg.toml, so an install would refuse the packed one.
-    for registry in run.scope.settings.registries:
-        entry = load_registry(registry.name, registry_cache_dir(run.scope.root, registry.name), run.scope).entry(name)
-        if entry is not None and entry.version(version) is not None:
-            raise PackError(
-                f"registry {registry.name} publishes {name} {version}, so gupkg would refuse to install a packed copy with another source. "
-                "Rename the version folder first, for example with `.local.1` at the end."
-            )
-
-    scope, store = connect_stores(run.scope), Path(os.path.abspath(run.args.output))
-
-    # The work is shown like a run: steps, and a bar at a terminal.
-    with use_reporter(ConsoleReporter(sys.stderr if run.json else None, color=run.scope.settings["ui.color"])):
-        packed = pack_version(run.system, folder, store, scope=scope, level=run.args.level or DEFAULT_PACK_LEVEL)
-
-    # Say where the archive is and how to install it; what may be deleted is the user's decision.
-    root = root_of_path(folder) or folder.parent.parent
-    known = any(canonical_path(item) == canonical_path(store) for item in (*scope.stores, *scope.offline_stores))
-    _human(run, "\n".join((
-        f"packed {name} {version}: {format_bytes(packed.unpacked_size)} in {packed.files} files -> {format_bytes(packed.size)}",
-        f"  archive  {packed.archive}",
-        f"  sha256   {packed.sha256}",
-        *(() if known else (
-            f"{store} is not a store of this root yet. Add it, so that install and update search it:",
-            f"  {_store_command(scope, str(store))}",
-        )),
-        f"To free the space here, delete {folder / 'App'}. To get it back:",
-        f'  gupkg --root "{root}" install "{folder.parent.relative_to(root).as_posix()}@{version}"',
-        "Files that change in App from now on (saves, settings, mods) are not in the archive."
-        + (f" Unpacking needs up to {packed.dictionary_mb} MB of memory." if packed.dictionary_mb else ""),
-    )))
-    _document(run, results.envelope(
-        "pkg pack", ok=True, exit_code=EXIT_OK, package=name, version=version, archive=str(packed.archive), sha256=packed.sha256,
-        size=packed.size, unpacked_size=packed.unpacked_size, files=packed.files, stored=str(packed.stored),
-    ))
-    return EXIT_OK
-
-
-def _store_command(scope: Scope, store: str) -> str:
-    """Return the command that adds the folder *store* after the stores that are configured already."""
-    if scope.settings.has_source_list:
-        return f'gupkg --root "{scope.root}" source add games "{store}"'
-    paths = [*scope.settings["store.paths"], store]
-    return f'gupkg --root "{scope.root}" settings set store.paths "[{", ".join(f"'{path}'" for path in paths)}]"'
-
-
 def _sandbox_install(run: _Run, version_dir: Path) -> dict[str, Any]:
     """Install *version_dir* into a throw-away root on a pretend machine and return the result document of that install.
 
@@ -1356,8 +1369,38 @@ def _sandbox_install(run: _Run, version_dir: Path) -> dict[str, Any]:
     return results.result_document("install", batch)
 
 
+def _instead_of_accept(target: str) -> str:
+    """Return what to do instead of ``pkg accept``, which made changed files pass for those of the version that has the vendor's name."""
+    name, _, version = target.partition("@")
+    package, one = command_name(name), command_name(name, version or "VERSION")
+    own = "" if name.casefold() == "gupkg" else (
+        f"\n  to keep them for good:           gupkg pkg pack {one} --as {version or 'VERSION'}.local.N, with a number N that is free"
+    )
+    return (
+        "`gupkg pkg accept` does not exist any more, and nothing was changed: a version name now stands for one set of files. If files of App differ:\n"
+        f"  the program keeps data there:    gupkg pkg persist {package} PATH\n"
+        f"  they are damaged:                gupkg install {one} --refresh\n"
+        f"                                   (a version without an address needs its App.7z for that)\n"
+        f"  you changed them on purpose:     nothing is needed; the program works, and `gupkg cleanup` does not delete them{own}"
+    )
+
+
+def _instead_of_pack_folder(directory: str, args: argparse.Namespace) -> str:
+    """Return what to type instead of ``pkg pack VERSION-DIR -o STORE``, which wrote an archive in another layout."""
+    folder = Path(os.path.abspath(directory))
+    root = root_of_path(folder) or above_groups(folder.parent)
+    # Only a real version folder has a name to fill in; a name that was simply forgotten gets the general form.
+    name = command_name(folder.parent.relative_to(root).as_posix(), folder.name) if (folder / "pkg.toml").is_file() and is_version_name(folder.name) else "NAME@VERSION"
+    start = f'gupkg --root "{root}"' if name != "NAME@VERSION" else "gupkg"
+    output = f'"{args.output}"' if " " in args.output else args.output
+    return (
+        f"`gupkg pkg pack VERSION-DIR -o STORE` does not exist any more, and nothing was packed. Name the package instead: {start} pkg pack {name} -o {output}. "
+        "The copy is then a version folder in that source. Archives that the old command made can still be installed"
+    )
+
+
 def _pkg_log(run: _Run) -> int:
-    """Write the files of a version with their SHA-256, as its file log has them; refuse when ``App`` differs from it."""
+    """Write the files of a version with their SHA-256, as its file list has them; refuse when ``App`` differs from it."""
     # Find the version and its log.
     selection = _catalog(run).resolve(run.args.target)
     view = selection.view
@@ -1368,10 +1411,10 @@ def _pkg_log(run: _Run) -> int:
     skip = skipped_paths(state.manifest, view.local.kept)
     log, why = settled_log(view.path, state.name, skip) if state.populated else (read_log(state.path), "it has no files here")
     if log is None:
-        raise AuthoringError(f"{view.name} {state.name}: {why}; `gupkg pkg accept {command_name(view.name, state.name)}` makes one from its files")
+        raise AuthoringError(f"{view.name} {state.name}: {why}; `gupkg verify {command_name(view.name)}` says how to get one")
     differs = compare_app(state.path / "App", log, skip) if state.populated else None
     if differs:
-        raise AuthoringError(f"the App of {view.name} {state.name} differs from its file log ({differs}); see `gupkg verify {command_name(view.name)}`")
+        raise AuthoringError(f"the App of {view.name} {state.name} differs from its file list ({differs}); see `gupkg verify {command_name(view.name)}`")
 
     # Links have no content to check; an existing file is never overwritten.
     text = "".join(f"{item.sha256} *{path}\n" for path, item in log.items() if item.sha256 != LINK_MARK)
@@ -1404,7 +1447,7 @@ def _pkg_pin(run: _Run) -> int:
     receipt = read_receipt(view.local.path, version)
     record = receipt_checksum(receipt.data) if receipt.data is not None else None
     if record is None or record.observed_sha256 is None:
-        raise PinError(f"{view.name} {version} has no receipt with an observed hash (it was verified, or never installed without a checksum)")
+        raise PinError(f"{view.name} {version} has no receipt with an observed hash (it was verified, or never installed without a download checksum)")
 
     # An install that was verified against a hash that pkg.toml declares has nothing to pin.
     if record.verified:
@@ -1693,18 +1736,18 @@ commands, in the order of a task:
 maintenance:
   switch         activate another local version (rollback)
   uninstall      remove the integration (--purge deletes the package too)
-  verify         health check: drift, App fingerprint, registry fingerprint (--fix repairs)
+  verify         health check: drift, changed files of App, unverified installs (--fix repairs)
   cleanup        remove old Apps, receipts, work folders and logs
-  link           follow another registry entry, or none
+  link           take new versions from one source only, from all again, or from none
   logs           list, print or open the logs of a package
-  search         find registry packages
+  search         find packages in the sources
   shell          print the PATH line of an integrate = "none" root
-  source         list | status | sync | add | set | move | rename | remove: where packages come from, in order
-  registry       another spelling of source, for repositories
+  source         list | status | pull | add | set | move | rename | remove: where packages come from, in order
+  registry       older spelling of source, for the remote sources
   settings       show | path | init | set
 
 authoring:
-  pkg            new | adopt | check | pack | pin | launchers | bundle | export
+  pkg            new | adopt | check | pack | backup | persist | pin | log | launchers | bundle | export
 
 gupkg itself:
   self           status | repair | update
@@ -1716,6 +1759,11 @@ separate programs of this gupkg:
 Targets are names (firefox, firefox@135.0, main/firefox) or paths. Options go after the command.
 Exit status: 0 ok, 2 user or configuration error, 3 the operation failed, 4 internal error, 5 declined or input needed,
 6 the package needs a newer gupkg. Add --json for scripts. Run 'gupkg <command> --help' for the options of one command."""
+
+
+def _shown(text: str) -> dict[str, str]:
+    """Return the texts of an action of ``source`` or ``registry``; one without *text* is an older spelling, which the help does not list."""
+    return {"help": text, "description": text.capitalize() + "."} if text else {"description": "Older spelling of `pull`."}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1737,7 +1785,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sandbox", type=Path, metavar="DIR",
         help="run against a pretend machine kept in DIR: environment variables, PATH, shortcuts and elevation are recorded "
-             "in DIR instead of the registry and Start Menu; files and downloads are real, and packages go into DIR\\root unless "
+             "in DIR instead of the Windows registry and the Start Menu; files and downloads are real, and packages go into DIR\\root unless "
              "--root, --settings or a target's path names another root",
     )
     # Every command is a sub-parser; the grammar below is the single place where commands and options are declared.
@@ -1752,7 +1800,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = _add("install", "Install (or repair) packages: download App if missing, then create shortcuts, PATH entries and shims.",
               "gupkg install firefox")
     sub.add_argument("targets", nargs="+", metavar="TARGET")
-    sub.add_argument("--refresh", action="store_true", help="rebuild an App that can be rebuilt")
+    sub.add_argument("--refresh", action="store_true", help="make the App again: from src here or in a local source, else from its address or script")
+    sub.add_argument("--ignore-saved", action="store_true", help="with --refresh: use no src, only the address or the script")
     sub.add_argument("--refresh-definition", action="store_true",
                      help="take corrected shortcuts, PATH entries and shims for the active version from its source; nothing is downloaded")
     sub.add_argument("--discard-edits", action="store_true", help="with --refresh-definition: also when you edited pkg.toml (the old one is kept)")
@@ -1761,10 +1810,10 @@ def _build_parser() -> argparse.ArgumentParser:
     _overwrite_option(sub)
     _options(sub, mutating=True, plan=True, skip=True, events=True)
 
-    # Update asks the vendor (with the registry's recipe), downloads, verifies and switches; NAME@VERSION switches to a local one.
+    # Update asks the vendor (with the recipe of a source), downloads, verifies and switches; NAME@VERSION switches to a local one.
     sub = _add(
         "update",
-        "Ask each package's vendor for its newest version, with the registry's recipe (or the package's own copy of it), "
+        "Ask each package's vendor for its newest version, with the recipe of the source (or the package's own copy of it), "
         "download and verify it, and switch to it. The old version stays; `gupkg switch` goes back. NAME@VERSION switches "
         "to that local version without asking the vendor.",
         "gupkg update firefox --check-only",
@@ -1774,7 +1823,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--from", dest="only_source", metavar="SOURCE", help="take new versions from this source only, this once")
     sub.add_argument(
         "--refresh-recipe", action="store_true",
-        help="replace the package's own update recipe (_check_updates) with the followed registry's; "
+        help="replace the package's own update recipe (_check_updates) with the one of the source that it follows; "
              "the old one is saved in the package's .gupkg\\recipes folder",
     )
     _version_questions(sub)
@@ -1797,12 +1846,12 @@ def _build_parser() -> argparse.ArgumentParser:
     _options(sub, mutating=True, plan=True, events=True)
 
     # Verify is the health check; ``--fix`` is its only change.
-    sub = _add("verify", "Health check: drift, App and registry fingerprints, unverified installs. Changes nothing without --fix.",
+    sub = _add("verify", "Health check: drift, files of App that differ from the file list, unverified installs. Changes nothing without --fix.",
               "gupkg verify firefox --fix")
     sub.add_argument("targets", nargs="*", metavar="TARGET", help="packages to verify (default: every package)")
     sub.add_argument("--fix", action="store_true", help="re-apply the integration, rebuild a missing App and restore changed files from App.7z")
     sub.add_argument("--against", nargs="?", const="", metavar="FILE",
-                     help="compare App with a published list of files (App.files or sha256sum); without FILE with the one of a source")
+                     help="compare App with a file list that somebody gave you (App.files or sha256sum); without FILE with the one in a source")
     sub.add_argument("--files", action="store_true", help="read every file of App; otherwise only files whose size or time changed are read")
     _options(sub, mutating=True, events=True)
 
@@ -1810,7 +1859,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = _add("list", "List the packages of the run's root with their status; nothing is checked over the network.",
               "gupkg list --outdated --names")
     kinds = sub.add_mutually_exclusive_group()
-    for name, text in (("installed", "installed packages"), ("available", "registry packages that are not installed"),
+    for name, text in (("installed", "installed packages"), ("available", "packages of the sources that are not installed"),
                        ("outdated", "packages with a newer known version"), ("broken", "packages that need repair"),
                        ("local", "local packages that are not installed")):
         kinds.add_argument(f"--{name}", action="store_true", help=text)
@@ -1824,26 +1873,26 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_argument("targets", nargs="+", metavar="TARGET")
     _options(sub)
 
-    sub = _add("search", "Find registry packages by name.", "gupkg search editor")
+    sub = _add("search", "Find packages in the sources by name.", "gupkg search editor")
     sub.add_argument("query", nargs="?", default="")
-    sub.add_argument("--registry", metavar="NAME", help="only this registry")
-    sub.add_argument("--offline", action="store_true", help="read the cache only; never use the network")
+    sub.add_argument("--registry", metavar="NAME", help="only this remote source")
+    sub.add_argument("--offline", action="store_true", help="read the caches only; never use the network")
     _options(sub)
 
     # Maintenance commands: cleanup and link.
-    sub = _add("cleanup", "Remove old Apps, receipts, work folders, registry trees and logs; never runs by itself.",
+    sub = _add("cleanup", "Remove old Apps, receipts, work folders, old copies in the caches and logs; never runs by itself.",
               "gupkg cleanup --keep 1")
     sub.add_argument("targets", nargs="*", metavar="TARGET", help="packages to clean (default: every package of the root)")
     sub.add_argument("--keep", type=int, default=1, metavar="N", help="older Apps to keep (default: 1)")
     sub.add_argument("--bundled", action="store_true", help="also drop bundled gupkg copies where a launcher would find another gupkg (gupkg-location or PATH)")
     _options(sub, mutating=True, plan=True, events=True)
 
-    # Link chooses which registry entry a package follows.
-    sub = _add("link", "Take new versions only from one source (its name, or repository/name for an entry of another name). Without a source: "
+    # Link chooses the source that a package follows.
+    sub = _add("link", "Take new versions only from one source (its name, or SOURCE/NAME for a package that has another name there). Without a source: "
               "from all again. --unlink: follow no recipe but the package's own.", "gupkg link teardown games")
     sub.add_argument("target", metavar="TARGET")
     sub.add_argument("entry", nargs="?", metavar="SOURCE[/NAME]")
-    sub.add_argument("--unlink", action="store_true", help="follow no registry entry")
+    sub.add_argument("--unlink", action="store_true", help="follow no source")
     _options(sub, mutating=True, plan=True, events=True)
 
     # Logs and shell take a target or a root and print or open.
@@ -1860,47 +1909,48 @@ def _build_parser() -> argparse.ArgumentParser:
     _options(sub)
 
     # The registry command and its actions.
-    sub = _add("registry", "Synchronise, inspect and configure the registries.", "gupkg registry sync")
+    sub = _add("registry", "Older spelling of `gupkg source`, for the remote sources only.", "gupkg registry status")
     actions = sub.add_subparsers(dest="registry_command", required=True, metavar="<action>", parser_class=_Parser)
-    for name, text in (("sync", "download the registries"), ("status", "show each cache's revision"),
-                       ("list", "list the configured registries"), ("add", "add a registry"), ("remove", "remove a registry")):
-        # Each registry action is a leaf; only some take arguments.
-        leaf = actions.add_parser(name, help=text, description=text.capitalize() + ".", epilog=f"example:\n  gupkg registry {name}" + (" main" if name == "remove" else (" extra https://example.org/registry.zip" if name == "add" else "")))
-        if name == "sync":
+    for name, text in (("pull", "refresh the caches of the remote sources"), ("sync", ""), ("status", "show what each cache holds and how old it is"),
+                       ("list", "list the remote sources"), ("add", "add a remote source"), ("remove", "remove a remote source")):
+        # Each action is a leaf; only some take arguments. ``sync`` is the older name of ``pull`` and is not shown.
+        leaf = actions.add_parser(name, **_shown(text), epilog=f"example:\n  gupkg registry {name}" + (" main" if name == "remove" else (" extra https://example.org/registry.zip" if name == "add" else "")))
+        if name in ("pull", "sync"):
             leaf.add_argument("names", nargs="*", metavar="NAME")
-            leaf.add_argument("--offline", action="store_true", help="report the cache without any request")
+            leaf.add_argument("--offline", action="store_true", help="ask nobody; only report the caches")
         if name == "add":
             leaf.add_argument("name")
             leaf.add_argument("source")
         if name == "remove":
             leaf.add_argument("name")
-        _options(leaf, events=name == "sync")
+        _options(leaf, events=name in ("pull", "sync"))
 
     # The source command: every place that packages come from, in one list.
-    sub = _add("source", "The places that packages come from, in the order of their priority: repositories with update recipes, and folders with "
-               "packed versions.", "gupkg source add backup E:\\gupkg-backup")
+    sub = _add("source", "The places that packages come from, in the order of their priority: remote sources, which have recipes, and local folders, "
+               "which also keep files of versions. gupkg reads a remote source from its cache, and a pull refreshes that; a folder is read directly.", "gupkg source add backup E:\\gupkg-backup")
     actions = sub.add_subparsers(dest="source_command", required=True, metavar="<action>", parser_class=_Parser)
     for name, text, example in (
-        ("list", "list the sources in their order", ""), ("status", "show when each was read and what is wrong in it", ""),
-        ("sync", "read the sources now", ""), ("add", "add a repository or a folder", " backup E:\\gupkg-backup"),
+        ("list", "list the sources in their order", ""), ("status", "show what each source has, how old its cache is and what is wrong in it", ""),
+        ("pull", "refresh the caches of the remote sources, or of the one that you name", ""), ("sync", "", ""),
+        ("add", "add a remote address or a local folder", " backup E:\\gupkg-backup"),
         ("set", "change where a source is", " backup F:\\gupkg-backup"), ("move", "change the priority of a source (default: last)", " backup --first"),
-        ("rename", "rename a folder source", " backup games"), ("remove", "remove a source; its files stay", " backup"),
+        ("rename", "rename a local source", " backup games"), ("remove", "remove a source; its files stay", " backup"),
     ):
-        leaf = actions.add_parser(name, help=text, description=text.capitalize() + ".", epilog=f"example:\n  gupkg source {name}{example}")
-        if name == "sync":
+        leaf = actions.add_parser(name, **_shown(text), epilog=f"example:\n  gupkg source {name}{example}")
+        if name in ("pull", "sync"):
             leaf.add_argument("names", nargs="*", metavar="NAME")
-            leaf.add_argument("--offline", action="store_true", help="report the cache without any request")
+            leaf.add_argument("--offline", action="store_true", help="ask nobody; only report the caches")
         if name in ("add", "set", "move", "rename", "remove"):
             leaf.add_argument("name", metavar="NAME")
         if name in ("add", "set"):
-            leaf.add_argument("place", metavar="FROM", help="the address of a Git repository or ZIP archive, or a folder")
+            leaf.add_argument("place", metavar="FROM", help="the address of a Git repository or ZIP archive (a remote source), or a folder (a local one)")
         if name == "rename":
             leaf.add_argument("new_name", metavar="NEW-NAME")
         if name in ("add", "move"):
             leaf.add_argument("--first", action="store_true", help="make it the first one")
         if name == "move":
             leaf.add_argument("--before", metavar="OTHER", help="put it before this source")
-        _options(leaf, events=name == "sync")
+        _options(leaf, events=name in ("pull", "sync"))
 
     # The settings command and its actions.
     sub = _add("settings", "Show, locate, create and change settings files.", "gupkg settings show")
@@ -1952,30 +2002,44 @@ def _build_parser() -> argparse.ArgumentParser:
     leaf.add_argument("--no-install", action="store_true", help="write pkg.toml and the launchers only")
     _overwrite_option(leaf)
     _options(leaf, mutating=True)
-    # Pack compresses old versions where they are, or one shipped version into a store.
+    # Pack compresses versions where they are, or into a source.
     leaf = actions.add_parser(
-        "pack", help="keep old versions as App.7z, which `gupkg switch` unpacks again",
-        description="Compress the App of every old version of a package into App.7z in its folder src, then delete that App once the archive has "
-                    "been read back and compared. `gupkg switch NAME VERSION` unpacks it, without the vendor. The active version is not "
-                    "packed. With -o, compress the App of one shipped version (an adopted game) into a store instead: `gupkg install` and "
-                    "`gupkg update` find it in the folder sources (`gupkg source list`), and its App is not deleted. --level "
+        "pack", help="keep versions as App.7z, which `gupkg switch` unpacks again",
+        description="Compress the App of every old version of a package, or of the version that you name, into App.7z in its folder src, and read "
+                    "the archive back. Nothing is deleted: `gupkg cleanup NAME` then deletes the App of old versions that are packed, and "
+                    "`gupkg switch NAME VERSION` unpacks one again, without the vendor. A version from a vendor is packed only while its files "
+                    "are the installed ones. To pack files that you changed, give them a version of their own: NAME@VERSION --as VERSION.local.1. "
+                    "Such a version is used only when you name it. With -o, the archive goes to a source instead. --level "
                     "chooses between time and size: store (no compression), fast, normal (the default), high, and max, which can take hours "
                     "and about 21 GB of memory (less on a smaller machine). --test tries them all on a sample of the program, packs nothing, "
                     "and suggests one.",
-        epilog="example:\n  gupkg pkg pack gimp\n  gupkg pkg pack gimp@3.0\n  gupkg pkg pack --all\n  gupkg pkg pack gimp --test\n  gupkg pkg pack gimp --level max\n"
-               "  gupkg pkg pack C:\\Games\\Teardown\\v1.0 -o D:\\GameStore",
+        epilog="example:\n  gupkg pkg pack gimp\n  gupkg pkg pack gimp@3.0\n  gupkg pkg pack gimp@3.0 --as 3.0.local.1\n  gupkg pkg pack gimp -o backup\n"
+               "  gupkg pkg pack --all\n  gupkg pkg pack gimp --test\n  gupkg pkg pack gimp --level max",
     )
-    leaf.add_argument("names", nargs="*", metavar="NAME[@VERSION]", help="packages whose old versions are packed; with -o every version, or a version directory")
+    leaf.add_argument("names", nargs="*", metavar="NAME[@VERSION]", help="packages whose old versions are packed, or one version, also the active one; with -o every version")
     leaf.add_argument("--all", action="store_true", help="pack the old versions of every package of the root")
     leaf.add_argument("-o", "--output", metavar="SOURCE", help="copy to this source (its name) or folder instead; the root stays as it is")
     leaf.add_argument("--level", choices=tuple(PACK_LEVELS), help=f"how hard to compress, from the fastest to the smallest (default: {DEFAULT_PACK_LEVEL})")
     leaf.add_argument("--test", action="store_true", help="only try every level on a sample, and show size, time and a suggestion")
     leaf.add_argument("--seconds", type=_trial_seconds, metavar="N", help=f"with --test: the longest time for each level (default: {TRIAL_SECONDS})")
-    leaf.add_argument("--as", dest="as_version", metavar="VERSION", help="with -o: the version number of the copy, for files that you changed")
+    leaf.add_argument("--as", dest="as_version", metavar="VERSION", help="make a new version of the files as they are now, such as 3.0.local.1, here or with -o in the source")
     leaf.add_argument("--check", action="store_true", help="with -o: read a copy that is there already completely, and certify it")
     _options(leaf, mutating=True, events=True)
     leaf = actions.add_parser(
-        "log", help="write the list of a version's files with their SHA-256, to give out",
+        "backup", help="copy what App is made from, the files in src, to a source",
+        description="Copy the recipe of a version and everything in its folder src (downloads, installers, App.7z) to the same version folder of a "
+                    "local source. A download that is not in src is taken from the download cache or from the vendor, and has to have its "
+                    "recorded download checksum. Every copy is read back and compared, and nothing that is there is replaced. With --move the files are then "
+                    "deleted from src in the root, except for the active version; an old version without App needs the source from then on. The "
+                    "program itself is copied by `gupkg pkg pack NAME -o SOURCE`.",
+        epilog="example:\n  gupkg pkg backup gimp --to backup\n  gupkg pkg backup gimp@3.0 --to backup --move",
+    )
+    leaf.add_argument("names", nargs="+", metavar="NAME[@VERSION]", help="packages, or one version of each; without a version every one that has something here")
+    leaf.add_argument("--to", metavar="SOURCE", help="the source, by its name or folder (default: the one that the setting install.keep_sources names)")
+    leaf.add_argument("--move", action="store_true", help="delete the files from src in the root when all of them are in the source")
+    _options(leaf, mutating=True, plan=True, events=True)
+    leaf = actions.add_parser(
+        "log", help="write the file list of a version (the SHA-256 of every file of App), to give out",
         description="Write the SHA-256 of every file of App in the format of sha256sum. Others check their App with `gupkg verify NAME --against "
                     "FILE`. As <name>\\<version>\\App.files in a source it is found without naming it.",
         epilog="example:\n  gupkg pkg log teardown -o teardown.sha256",
@@ -1983,11 +2047,10 @@ def _build_parser() -> argparse.ArgumentParser:
     leaf.add_argument("target", metavar="NAME[@VERSION]", help="the package (default version: the active one)")
     leaf.add_argument("-o", "--output", metavar="FILE", help="write to this new file instead of the screen")
     _options(leaf)
-    # Accept and persist are the two answers to files of App that changed for a reason.
+    # The command is gone; it stays known, so that somebody who remembers it reads what to do instead.
     leaf = actions.add_parser(
-        "accept", help="take the files of App as they are now as the right ones",
-        description="Write the file log of a version again from its App, after a change on purpose such as a mod or a patch. `gupkg verify` "
-                    "compares with it from then on.",
+        "accept", help="removed: says what to do instead when files of App differ",
+        description="This command was removed. It changes nothing, and says what to do when files of App differ from the installed ones.",
         epilog="example:\n  gupkg pkg accept teardown",
     )
     leaf.add_argument("target", metavar="NAME[@VERSION]", help="the package (default version: the active one)")
@@ -2002,7 +2065,7 @@ def _build_parser() -> argparse.ArgumentParser:
     leaf.add_argument("paths", nargs="+", metavar="PATH", help="a file or folder, relative to App")
     _options(leaf, mutating=True, events=True)
     # Pin and bundle work with receipts and the running gupkg.
-    leaf = actions.add_parser("pin", help="pin the hash of an install without a checksum", description="Copy the hash of an install without a checksum into the version's pkg.toml.", epilog="example:\n  gupkg pkg pin mytool@1.0")
+    leaf = actions.add_parser("pin", help="write the download checksum of an unverified install into pkg.toml", description="Write the download checksum that gupkg noted at an unverified install into the version's pkg.toml.", epilog="example:\n  gupkg pkg pin mytool@1.0")
     leaf.add_argument("target", metavar="TARGET")
     _options(leaf, mutating=True)
     # Bundle copies the running gupkg into a version directory.

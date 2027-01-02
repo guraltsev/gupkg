@@ -194,7 +194,7 @@ def add_registry(path: Path, layer: str, name: str, source: str, inherited: tupl
     had_array = "registry" in data
     entries = list(data.get("registry", [{"name": item.name, "source": item.source} for item in inherited]))
     if any(str(item.get("name", "")).casefold() == name.casefold() for item in entries):
-        raise SettingsEditError(f"registry '{name}' is already configured")
+        raise SettingsEditError(f"source '{name}' is already configured")
     # Append the entry and write only if the schema accepts the result; a file without an array gets all the entries.
     new = {"name": name, "source": source}
     entries.append(new)
@@ -237,7 +237,7 @@ def remove_registry(path: Path, layer: str, name: str, inherited: tuple[Registry
     # Drop every entry of that name; nothing dropped means the name was never configured.
     kept = [item for item in entries if str(item.get("name", "")).casefold() != name.casefold()]
     if len(kept) == len(entries):
-        raise SettingsEditError(f"registry '{name}' is not configured")
+        raise SettingsEditError(f"there is no source '{name}'")
     data["registry"] = kept
     _validate(layer, data, path)
     # Delete the blocks of the file; an array that ends up empty (or was inherited) is written out, so it still wins.
@@ -248,7 +248,7 @@ def remove_registry(path: Path, layer: str, name: str, inherited: tuple[Registry
     return data
 
 
-def edit_sources(path: Path, layer: str, entries: Sequence[RegistryEntry]) -> Path | None:
+def edit_sources(path: Path, layer: str, entries: Sequence[RegistryEntry], keep_sources: str | None = None) -> Path | None:
     """Make *entries* the ``[[source]]`` array of the file at *path*, which becomes a file of schema 6.
 
     The rest of the file stays as it is. ``[[registry]]`` and ``[store] paths`` go, because the array holds both.
@@ -261,6 +261,8 @@ def edit_sources(path: Path, layer: str, entries: Sequence[RegistryEntry]) -> Pa
         The layer's name, for messages.
     entries : sequence of RegistryEntry
         All sources, in priority order.
+    keep_sources : str, optional
+        The new value of ``install.keep_sources``, which the file has already, when the source that it names was renamed.
 
     Returns
     -------
@@ -279,12 +281,16 @@ def edit_sources(path: Path, layer: str, entries: Sequence[RegistryEntry]) -> Pa
     data = {key: value for key, value in data.items() if key not in ("registry", "store", "source")}
     data["schema"] = SCHEMA_SOURCES
     data["source"] = [{"name": item.name, "from": item.source} for item in entries]
+    if keep_sources is not None:
+        data["install"] = {**data["install"], "keep_sources": keep_sources}
     _validate(layer, data, path)
 
     # The text: drop the old blocks and tables, name the schema, and add the array at the end.
     edited = _drop_tables(text, ("registry", "store", "source"))
     edited = re.sub(r"(?m)^(\s*schema\s*=\s*)\d+", rf"\g<1>{SCHEMA_SOURCES}", edited, count=1)
     edited = _append_registries(edited, data["source"], "source")
+    if keep_sources is not None:
+        edited = _set_key(edited, "install", "keep_sources", keep_sources)
 
     # Keep the old file under a name of its own, never over an earlier copy.
     saved = None

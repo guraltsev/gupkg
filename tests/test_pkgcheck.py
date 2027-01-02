@@ -5,7 +5,7 @@ it and otherwise fails with the exact text `App is missing and no way to recover
 `shipped`, download and script-populated versions are reported with their kind; a
 version directory with `[track]`, with a `pkg.local` module that defines `track`, or
 with a templated source URL fails with an error that names `_check_updates`; a version
-hook that imports `urllib` validates without a warning; a tracker is
+hook that imports `urllib` validates without a warning; an extra file that no step can use is an error; a tracker is
 checked without needing an `App`, and its `[source]` may not name a value its provider never produces.
 
 Real: ``gupkg.pkgcheck.check_directory`` on directories built under pytest's temporary
@@ -66,20 +66,21 @@ def test_missing_or_empty_app_without_a_populate_source_fails_with_the_exact_mes
     assert APP_MISSING_ERROR == "App is missing and no way to recover it."
 
 
-def test_shipped_version_with_an_app_is_valid(tmp_path: Path) -> None:
-    """A shipped version with its App present validates, and is reported as shipped."""
-    report = check_directory(make_dir(tmp_path, "1.0", "[source]\nshipped = true\n", app=True))
+@pytest.mark.parametrize("source", ["", "[source]\nshipped = true\n"], ids=["no-source", "old-key"])
+def test_version_without_an_upstream_is_valid_while_its_app_is_there(tmp_path: Path, source: str) -> None:
+    """A version that names nothing to make its App from validates with its App present, and is reported as one without an upstream."""
+    report = check_directory(make_dir(tmp_path, "1.0", source, app=True))
 
     assert report.ok and report.warnings == ()
-    assert report.app_kind == "shipped"
+    assert report.app_kind == "no upstream"
 
 
 def test_shipped_version_with_a_source_recovers_a_missing_app_with_a_warning(tmp_path: Path) -> None:
-    """A shipped version that also has a download URL is reported as shipped with a source, and a missing App only warns."""
+    """A version with a download URL and the old key is reported as protected by that key, and a missing App only warns."""
     report = check_directory(make_dir(tmp_path, "1.0", f"[source]\nshipped = true\n{URL}\n"))
 
     assert report.ok
-    assert report.app_kind == "shipped (source available)"
+    assert report.app_kind == "protected by shipped = true"
     assert any("recovered from its source" in warning for warning in report.warnings)
 
 
@@ -99,6 +100,25 @@ def test_populate_script_that_does_not_exist_is_an_error(tmp_path: Path) -> None
 
     assert any("pkg.local/populate.py is named in pkg.toml but does not exist" in e for e in report.errors)
     assert APP_MISSING_ERROR in report.errors
+
+
+@pytest.mark.parametrize(
+    ("step", "ok"),
+    [
+        pytest.param("", False, id="no-step"),
+        pytest.param('[[prepare]]\nremove = ["a.txt"]\n', False, id="a-step-without-code"),
+        pytest.param('[[prepare]]\nmodule = "pkg.local/step.py"\n', True, id="module"),
+    ],
+)
+def test_an_extra_file_that_no_step_can_use_is_an_error(tmp_path: Path, step: str, ok: bool) -> None:
+    """gupkg does nothing with such a file by itself; one that only a source can have is named when it is not here."""
+    extra = f'[[source.extra]]\nfile = "dlc1.exe"\nsha256 = "{"a" * 64}"\n'
+    hook = {"pkg.local/step.py": "PKG_MODULE_API = 2\ndef prepare(ctx):\n    pass\n"}
+
+    report = check_directory(make_dir(tmp_path, "1.0", f"[source]\n{URL}\n{extra}{step}", files=hook))
+
+    assert report.ok == ok and any("dlc1.exe" in text and "no step could use it" in text for text in report.errors) != ok
+    assert any("src\\dlc1.exe is not here" in text for text in report.warnings)
 
 
 def test_version_hook_that_imports_urllib_validates_without_a_warning(tmp_path: Path) -> None:

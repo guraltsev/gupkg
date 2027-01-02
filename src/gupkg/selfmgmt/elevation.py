@@ -1,6 +1,6 @@
 """Detect elevated runs and verify that the code they import is admin-only.
 
-This module is the one place outside ``system/windows.py`` that uses ``ctypes``:
+This module is the one place outside ``gupkg.system`` that uses ``ctypes``:
 it queries the process token and access-control lists. It must stay
 self-contained (no ``gupkg`` imports) because ``bootstrap.py`` loads it by file
 path before the package, and so before any other code, is importable; the trust

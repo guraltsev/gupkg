@@ -41,6 +41,7 @@ from pathlib import Path
 
 from ...system.port import System
 from ..safepath import UnsafePath, check_member_set, confine, is_reparse_point, safe_file_name
+from ..target import no_room
 from .sevenzip import EXTRACT_TIMEOUT, Listing, SevenZip, SevenZipError
 
 # Size of the blocks used when copying and decompressing.
@@ -367,6 +368,8 @@ def _extract_zip(archive: Path, destination: Path, budget: Budget) -> None:
     UnpackError
         If the archive has too many or too large members, a link, a special file, encryption,
         or a member that expands past its declared size.
+    TargetError
+        If the disk is too small for it.
     """
     # Judge the whole archive before writing: entry count, names and declared sizes.
     limits = budget.limits
@@ -378,6 +381,8 @@ def _extract_zip(archive: Path, destination: Path, budget: Budget) -> None:
         declared = sum(info.file_size for info in infos)
         if declared > budget.bytes_left or any(info.file_size > limits.max_file_bytes for info in infos):
             raise UnpackError("The archive declares more uncompressed data than the allowed size")
+        if declared > shutil.disk_usage(destination).free:
+            raise no_room(destination, str(archive), declared)
 
         # Refuse members that are not plain files or folders, and encrypted members.
         for info in infos:
@@ -550,7 +555,7 @@ def _extract_with_seven_zip(tool: SevenZip, archive: Path, destination: Path, bu
     _judge(listing, budget)
     needed, free = sum(entry.size for entry in listing.entries), shutil.disk_usage(destination).free
     if needed > free:
-        raise UnpackError(f"{archive.name} unpacks to {needed / 1024**3:.1f} GiB, but its disk has only {free / 1024**3:.1f} GiB free")
+        raise no_room(destination, str(archive), needed)
     _unpack_watched(tool, archive, destination, budget, forced)
 
 

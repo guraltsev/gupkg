@@ -3,7 +3,7 @@
 ``fetch_artifact`` is what the built-in download script calls: it applies the rule *before*
 a byte is requested, downloads through the shared client, compares the hash that was observed
 with the one the version declares, and returns the file with the ``ChecksumRecord`` the receipt
-stores. ``fetch_store_archive`` finds and verifies an archive in the stores. ``fetch_git`` does the same for a git source, whose commit is the anchor.
+stores. ``fetch_store_archive`` finds and verifies an archive in the stores, and ``take_file`` one file in a ``src``. ``fetch_git`` does the same for a git source, whose commit is the anchor.
 
 Usage and API
 -------------
@@ -12,8 +12,8 @@ Usage and API
 ``ChecksumInvalid`` (all ``ChecksumError``: exit code 3, a stable ``code``) or ``HttpError``.
 ``skip`` is the decision of ``--skip-checksum`` (``gupkg.model.checksum.parse_skip_flag``), never a
 setting: this module takes no settings and consults no environment, so a ``[manager]`` value
-cannot reach it. ``reverify(fetched)`` hashes the cached file again and must be called right
-before the file is unpacked or copied.
+cannot reach it. ``unchanged(*paths)`` keeps the file as it was verified until it is not needed any more; ``reverify(fetched)``
+hashes it again, for a caller that does not hold it.
 
 Implementation Approach
 -----------------------
@@ -22,25 +22,30 @@ is never started. When the skip applies, the client is told to require ``https:/
 address and every redirect hop, and the final address is judged again on its parsed form. The
 client computes the SHA-256 of the bytes it wrote to the cache; this module compares that digest
 (and not a digest taken from anywhere else) with the expected one, and records it as
-``observed_sha256``. The cache entry is renamed into place only after the client verified it;
-``reverify`` closes the gap between that moment and the use of the file. The skip is shown as a
+``observed_sha256``. The cache entry is renamed into place only after the client verified it.
+Nobody reads it a second time: a file may be as large as a game, and the folder of an elevated run
+is one that only administrators can change. The skip is shown as a
 warning event, which the engine reports in the Verify phase, and an elevated run shows it too.
 """
 
 from __future__ import annotations
 
+import _winapi
 import hashlib
 import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from ..model.checksum import (
     VERIFIED_FILES,
     ChecksumChanged,
     ChecksumMismatch,
     ChecksumRecord,
+    Verification,
+    allowed_by,
     check_before_download,
     git_gate,
     git_record,
@@ -51,6 +56,7 @@ from ..model.checksum import (
 from ..report.events import Progress, Step, Warning, emit
 from ..system.port import Mode, System
 from .http import Download, DownloadMismatch, HttpClient, file_digest
+from .target import no_room, writes_to
 from .unpack.gitsource import CommitMismatch, checkout_commit
 
 
@@ -64,13 +70,10 @@ class FetchedArtifact:
         The downloaded file.
     record : ChecksumRecord
         The checksum facts for the receipt.
-    origin : Path, optional
-        The file on a drive that it is, or was copied from.
     """
 
     download: Download
     record: ChecksumRecord
-    origin: Path | None = None
 
 
 def fetch_artifact(
@@ -148,7 +151,8 @@ class ArchiveNotFound(OSError):
 
 
 def fetch_store_archive(
-    url: str, found: Sequence[tuple[Path, str | None]], *, expected_sha256: str, sha256_from: str | None, copy_to: Path | None = None,
+    url: str, found: Sequence[tuple[Path, str | None]], *, expected_sha256: str, sha256_from: str | None,
+    hold: Callable[[Path], tuple[Path, Path | None]],
 ) -> FetchedArtifact:
     """Return the first archive that has the expected hash, with its receipt record; no store is ever changed.
 
@@ -164,9 +168,9 @@ def fetch_store_archive(
         The hash in the version's ``pkg.toml``.
     sha256_from : str or None
         The provenance of the hash, recorded in the receipt.
-    copy_to : Path, optional
-        Copy the archive to this file and verify and return the copy (an elevated run: a standard user could swap the original
-        between the check and the use). Without it the archive is used where it is.
+    hold : callable
+        Keeps a file from being changed until the caller does not need it any more. It gets each file before that is read, and returns
+        the path to read it from and, when it cannot be used where it is, the file to copy it to.
 
     Returns
     -------
@@ -187,7 +191,8 @@ def fetch_store_archive(
     observed = None
     for path, wanted in tries:
         try:
-            digest, size = _read_archive(path, copy_to)
+            real, copy_to = hold(path)
+            digest, size = hash_file(real, copy_to)
         except OSError as error:
             problems.append(f"{path} cannot be read: {error}")
             continue
@@ -203,13 +208,172 @@ def fetch_store_archive(
         if wanted != named:
             emit(Warning(f"{path} is another pack of this version than pkg.toml names; the definition beside it vouches for it"))
         verification = check_before_download(url, wanted, None)
-        return FetchedArtifact(Download(copy_to or path, size, digest, url, path.name), verify_observed(
-            verification, digest, url=url, final_url=path.as_uri(), size=size, sha256_from=sha256_from), path)
+        return FetchedArtifact(Download(copy_to or real, size, digest, url, path.name), verify_observed(
+            verification, digest, url=url, final_url=path.as_uri(), size=size, sha256_from=sha256_from))
 
     # Nothing usable: a wrong file is another failure than a missing one, because it may be a damaged disk.
     if observed is not None:
         raise ChecksumChanged("; ".join(problems) + ". Nothing was installed.", url, expected=named, observed=observed)
-    raise ArchiveNotFound("; ".join(problems) or "its archive is in no connected store")
+    raise ArchiveNotFound("; ".join(problems) or "its archive is in no connected source")
+
+
+def take_file(
+    path: Path, *, name: str, sha256: str, url: str | None, verification: Verification, sha256_from: str | None, copy_to: Path | None = None,
+    read_from: Path | None = None,
+) -> FetchedArtifact:
+    """Return a file of a vendor that somebody saved, after comparing all of it with its checksum; it is read once and not changed.
+
+    Parameters
+    ----------
+    path : Path
+        The file.
+    name : str
+        The name that its vendor gave it.
+    sha256 : str
+        What it must have: the checksum of the recipe, or of the note that was made when it was saved.
+    url : str, optional
+        The address in the recipe, for the receipt; the path of the file when the recipe has none.
+    verification : Verification
+        What ``check_before_download`` says about the recipe. Without a checksum there the file stays unverified.
+    sha256_from : str, optional
+        The provenance of the recipe's checksum, recorded in the receipt.
+    copy_to : Path, optional
+        Copy the file there on the way, and take the copy.
+    read_from : Path, optional
+        Another name of the same file, which is read and used instead; messages and the receipt say *path*.
+
+    Returns
+    -------
+    FetchedArtifact
+        The file (or its copy) and the checksum record.
+
+    Raises
+    ------
+    ChecksumMismatch
+        If it is another file.
+    OSError
+        If it cannot be read or copied.
+    """
+    used = read_from or path
+    digest, size = hash_file(used, copy_to)
+    if digest != sha256:
+        if copy_to is not None:
+            copy_to.unlink()
+        raise ChecksumMismatch(
+            f"{path} is not the file that is meant: its SHA-256 is {digest}, expected {sha256}", url or path.as_uri(), expected=sha256, observed=digest,
+        )
+    emit(Step(f"found {path}", "ok"))
+    record = ChecksumRecord(
+        verification.decision, url=url or path.as_uri(), final_url=path.as_uri(), observed_sha256=digest, size=size,
+        sha256_from=sha256_from if verification.expected is not None else None,
+    )
+    return FetchedArtifact(Download(copy_to or used, size, digest, path.as_uri(), name), record)
+
+
+def hash_file(path: Path, copy_to: Path | None = None, *, task: str | None = None) -> tuple[str, int]:
+    """Hash a file of any size with a progress bar, and write a copy of it on the way, so that it is read only once.
+
+    Parameters
+    ----------
+    path : Path
+        The file.
+    copy_to : Path, optional
+        The copy.
+    task : str, optional
+        What the progress bar says; the name of the file by default.
+
+    Returns
+    -------
+    tuple of str and int
+        The SHA-256 and the size.
+
+    Raises
+    ------
+    TargetError
+        If the copy does not fit on its disk or cannot be written.
+    OSError
+        If the file cannot be read.
+    """
+    # A copy that cannot fit is refused before hours of copying.
+    total = path.stat().st_size
+    if copy_to is not None:
+        free = shutil.disk_usage(copy_to.parent).free
+        if total > free:
+            raise no_room(copy_to.parent, f"a copy of {path}", total)
+
+    # Read once for both the hash and the copy; report at most five times a second and once at the end.
+    digest, done, last = hashlib.sha256(), 0, time.monotonic()
+    with writes_to(copy_to.parent) if copy_to is not None else nullcontext(), open(path, "rb") as source, open(copy_to or "nul", "wb") as target:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+            target.write(block)
+            done += len(block)
+            if done >= total or time.monotonic() - last >= 0.2:
+                last = time.monotonic()
+                emit(Progress(task or path.name, done, total))
+    return digest.hexdigest(), done
+
+
+@contextmanager
+def unchanged(*paths: Path) -> Iterator[tuple[int, ...]]:
+    """Keep everybody from writing to files while the block runs, so that what was hashed is what is used, without reading it twice.
+
+    Parameters
+    ----------
+    *paths : Path
+        The files. Others can go on reading them.
+
+    Yields
+    ------
+    tuple of int
+        The handles of the files, while Windows refuses to change, rename or delete these.
+
+    Raises
+    ------
+    OSError
+        If a file is not there, or a program has it open for writing, for example because it is still being copied.
+    """
+    share_read, handles = 1, []
+    try:
+        for path in paths:
+            try:
+                handles.append(_winapi.CreateFile(str(path), _winapi.GENERIC_READ, share_read, 0, _winapi.OPEN_EXISTING, 0, 0))
+            except OSError as error:
+                # The error of Windows does not say which file it is about.
+                raise OSError(error.errno, error.strerror, str(path), error.winerror) from error
+        yield tuple(handles)
+    finally:
+        for handle in handles:
+            _winapi.CloseHandle(handle)
+
+
+def fetch_held(held: ExitStack, fetch: Callable[[], FetchedArtifact]) -> FetchedArtifact:
+    """Download a file and keep everybody from changing it; fetch again when another run took it out of the download cache in between.
+
+    Parameters
+    ----------
+    held : ExitStack
+        Gets what releases the file.
+    fetch : callable
+        Returns the verified download, from the cache when it is there.
+
+    Returns
+    -------
+    FetchedArtifact
+        The download, which is there and stays as it is until *held* is closed.
+
+    Raises
+    ------
+    OSError
+        If the file is gone a second time, or a program has it open for writing.
+    """
+    try:
+        fetched = fetch()
+        held.enter_context(unchanged(fetched.download.path))
+    except FileNotFoundError:
+        fetched = fetch()
+        held.enter_context(unchanged(fetched.download.path))
+    return fetched
 
 
 def reverify(fetched: FetchedArtifact) -> None:
@@ -298,31 +462,9 @@ def fetch_git(
 # --- supporting helpers ---
 
 
-def _read_archive(path: Path, copy_to: Path | None) -> tuple[str, int]:
-    """Hash the archive *path* with a progress bar, writing it to *copy_to* on the way when given; return the digest and the size."""
-    # A copy that cannot fit is refused before hours of copying.
-    total = path.stat().st_size
-    if copy_to is not None:
-        free = shutil.disk_usage(copy_to.parent).free
-        if total > free:
-            raise OSError(f"it is copied to {copy_to.parent} first, which has {free / 1024**3:.1f} GiB free of the {total / 1024**3:.1f} GiB needed")
-
-    # Read once for both the hash and the copy; report at most five times a second and once at the end.
-    digest, done, last = hashlib.sha256(), 0, time.monotonic()
-    with open(path, "rb") as source, open(copy_to or "nul", "wb") as target:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-            target.write(block)
-            done += len(block)
-            if done >= total or time.monotonic() - last >= 0.2:
-                last = time.monotonic()
-                emit(Progress(path.name, done, total))
-    return digest.hexdigest(), done
-
-
 def _warn_skipped(url: str, decision: str, what: str) -> None:
     """Show that this download proceeds without verification, or that its files are compared once they are unpacked."""
     if decision == VERIFIED_FILES:
         emit(Step(f"{what} is checked by its files after unpacking", "info"))
         return
-    emit(Warning(f"{what} has no checksum and is not verified: continuing because the call allowed it ({decision})."))
+    emit(Warning(f"{what} has no download checksum and is not verified: continuing because {allowed_by(decision)}."))

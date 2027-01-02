@@ -20,9 +20,11 @@ Parsing is strict. Every table rejects unknown keys (outside ``_TOLERANT_TABLES`
 and every problem is collected before the error is raised. A version directory
 describes exactly one source of its own ``App`` and carries no update discovery:
 ``[track]`` and ``${version}`` style templates are valid only in a tracker.
-``[source]`` names how ``App`` is populated (``download_url``, a custom
-``script`` or neither) and ``shipped`` says whether gupkg may drop and rebuild
-it. The module is pure: it reads no files, so checks that need the directory
+``[source]`` names how ``App`` is populated. Without an address, a ``script``
+or a ``file`` the version has no upstream: it is the files in its ``App``. The
+old key ``shipped = true`` protects ``App`` from ``cleanup`` and ``--refresh``
+beside an upstream; without one it says nothing, and is not written again.
+The module is pure: it reads no files, so checks that need the directory
 (missing ``App``, hook files) live in ``gupkg.pkgcheck``.
 """
 
@@ -35,7 +37,7 @@ import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import PureWindowsPath
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
 import tomli_w
@@ -52,7 +54,7 @@ from .template import (
     render,
 )
 from .trackspec import TrackSpecError, check_header_map, parse_spec
-from .version import ARCHIVE_NAME, TRACKER_DIR_NAME, compare_versions, is_version_name
+from .version import ARCHIVE_NAME, CERTIFICATE_NAME, SAVED_NAME, TRACKER_DIR_NAME, compare_versions, is_version_name
 
 # The only ``format`` this gupkg reads.
 FORMAT = 2
@@ -300,14 +302,16 @@ _TOP_KEYS = (
 )
 # The address of an archive kept in a store (`gupkg pkg pack`): the rest is its path below the store.
 STORE_SCHEME = "store:"
-# A file in the ``src`` folder of the version, or a file in the folder source of that name. What follows the first separator is literal.
+# An older way to write ``file``, or a file in the local source of that name. What follows the first separator is literal.
 _PAYLOAD = re.compile(r"(?:\$Src|source:(?P<source>[^/\\]+))[/\\](?P<path>.+)", re.DOTALL)
 # What people may write for ``$Src/``.
 _NEARLY_SRC = re.compile(r"\$?\{?src\}?(?:[:/\\]|$)", re.IGNORECASE)
+# The files in ``src`` that gupkg writes itself, in small letters; no recipe and no note may name one of them.
+_RESERVED_IN_SRC = frozenset(name.casefold() for name in (ARCHIVE_NAME, CERTIFICATE_NAME, SAVED_NAME))
 # The keys of ``[source]``.
 _SOURCE_KEYS = (
-    "download_url", "script", "shipped", "sha256", "sha256_from", "kind", "strip", "subdir",
-    "require", "verify_manifest", "checksum", "installer", "git", "nested", "extract", "headers",
+    "download_url", "file", "script", "shipped", "sha256", "sha256_from", "kind", "strip", "subdir",
+    "require", "verify_manifest", "checksum", "installer", "git", "nested", "extract", "extra", "headers",
 )
 # The keys of ``[source.checksum]`` (besides ``optional``).
 _CHECKSUM_KEYS = ("sidecar", "sums_file", "entry", "json", "path", "page_match")
@@ -610,22 +614,43 @@ class ExtractRule:
 
 
 @dataclass(frozen=True)
+class ExtraFile:
+    """A further file that a step of the package uses, such as a DLC (``[[source.extra]]``).
+
+    Attributes
+    ----------
+    file : str
+        Its path below ``src``, with ``/``. The step finds it under this name, wherever it came from.
+    sha256 : str
+        Its download checksum.
+    download_url : str | None
+        Its address; ``None`` for a file that only the user has.
+    """
+
+    file: str
+    sha256: str
+    download_url: str | None = None
+
+
+@dataclass(frozen=True)
 class Source:
     """How this version's ``App`` is obtained (``[source]``).
 
-    ``shipped_declared`` is the key as written (``None`` when absent) and
-    ``shipped`` is the effective value.
+    ``shipped_declared`` is an old key as written and ``shipped`` is the effective value.
 
     Attributes
     ----------
     download_url : str | None
         The address the archive is downloaded from.
+    file : str | None
+        The path below ``src`` of the file that ``App`` is made from, with ``/``. It is taken before ``download_url``.
+        The older address ``$Src/FILE`` is read as this key.
     script : str | None
         The populate script in ``pkg.local`` (an alternative to a download).
     shipped_declared : bool | None
-        The ``shipped`` key as written, or ``None`` when absent.
+        The ``shipped`` key as written; ``None`` when absent, and for ``true`` without an upstream, which says nothing.
     sha256 : str | None
-        The declared SHA-256 of the download.
+        The download checksum: the declared SHA-256 of the download or of ``file``.
     sha256_from : str | None
         Where the declared hash came from, such as ``manual`` or ``vendor-sums``.
     kind : str | None
@@ -648,8 +673,12 @@ class Source:
         Inner archives to extract.
     extract : tuple[ExtractRule, ...]
         Glob-mapped partial extraction rules.
+    extra : tuple[ExtraFile, ...]
+        Further files for the steps of the package. gupkg gets and checks them, and does not unpack them.
     headers : Mapping[str, str]
         Extra HTTP headers for the download.
+    drive_files : tuple[str, ...]
+        Return the files of the recipe that only a drive of the user has.
     populate : str
         Return ``"download"``, ``"script"`` or ``"none"``: what populates ``App``.
     shipped : bool
@@ -661,6 +690,7 @@ class Source:
     """
 
     download_url: str | None = None
+    file: str | None = None
     script: str | None = None
     shipped_declared: bool | None = None
     sha256: str | None = None
@@ -675,6 +705,7 @@ class Source:
     git: GitSource | None = None
     nested: tuple[NestedArchive, ...] = ()
     extract: tuple[ExtractRule, ...] = ()
+    extra: tuple[ExtraFile, ...] = ()
     headers: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -685,8 +716,27 @@ class Source:
 
     @property
     def on_drive(self) -> bool:
-        """Return whether the address names a file on a drive of the user, which may be gone, rather than one that a vendor offers."""
-        return self.payload is not None or (self.download_url or "").lower().startswith(("file:", STORE_SCHEME))
+        """Return whether ``App`` can be made only with a file on a drive of the user, which may be gone: no vendor is named for it."""
+        return bool(self.drive_files)
+
+    @property
+    def main_on_drive(self) -> bool:
+        """Return whether the main file is one that only a drive of the user has; the files of ``[[source.extra]]`` do not count."""
+        return (self.file or self.download_url) in self.drive_files
+
+    @property
+    def vendor_files(self) -> tuple[str, ...]:
+        """Return the names of the files of the recipe that are at an address of their vendor."""
+        main = [(self.file or self.download_url.partition("?")[0].rstrip("/").rpartition("/")[2], self.download_url)] if self.download_url is not None else []
+        files = [*((name, url) for name, url in main if not self.main_on_drive), *((item.file, item.download_url) for item in self.extra if item.file not in self.drive_files)]
+        return tuple(name for name, _ in files)
+
+    @property
+    def drive_files(self) -> tuple[str, ...]:
+        """Return the files of the recipe that only a drive of the user has, by their names in ``src``, or by the address that names one elsewhere."""
+        files = [(self.file or self.download_url, self.download_url)] if self.file is not None or self.download_url is not None else []
+        files += [(item.file, item.download_url) for item in self.extra]
+        return tuple(file for file, url in files if url is None or url.lower().startswith(("file:", "source:", STORE_SCHEME)))
 
     @property
     def runs_installer(self) -> bool:
@@ -694,15 +744,15 @@ class Source:
         return self.installer is not None and not self.installer.extract
 
     @property
-    def payload(self) -> tuple[str | None, str] | None:
-        """Return the source (``None`` for ``$Src/``) and the path of the file that the address names, or ``None`` for any other address."""
+    def payload(self) -> tuple[str, str] | None:
+        """Return the source and the path in it that a ``source:NAME/PATH`` address names, or ``None`` for any other address."""
         match = _PAYLOAD.fullmatch(self.download_url or "")
-        return (match["source"], match["path"].replace("\\", "/")) if match is not None else None
+        return (match["source"], match["path"].replace("\\", "/")) if match is not None and match["source"] is not None else None
 
     @property
     def populate(self) -> str:
         """Return ``"download"``, ``"script"`` or ``"none"``: what populates ``App``."""
-        if self.download_url is not None:
+        if self.download_url is not None or self.file is not None:
             return "download"
         return "script" if self.script is not None else "none"
 
@@ -716,8 +766,10 @@ class Source:
     @property
     def app_kind(self) -> str:
         """Return the label of the ``App`` kind, as ``list --details`` shows it."""
+        if not self.recoverable:
+            return "no upstream"
         if self.shipped:
-            return "shipped (source available)" if self.populate != "none" else "shipped"
+            return "protected by shipped = true"
         return "script-populated" if self.populate == "script" else "downloaded"
 
     @property
@@ -1663,6 +1715,20 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
     if kind is not None and kind not in SOURCE_KINDS:
         collector.error("source.kind", f"must be one of {', '.join(SOURCE_KINDS)}")
         kind = None
+    # ``$Src/FILE`` is how gupkg 1.1.29 wrote ``file``: from here on there is one spelling.
+    file = collector.string(table, "file", "source")
+    old = _PAYLOAD.fullmatch(download_url) if download_url is not None and collector.kind is ManifestKind.VERSION else None
+    if old is not None and old["source"] is None:
+        if file is not None:
+            collector.error("source.download_url", "names a file in src, and so does file: remove this line")
+        else:
+            file = old["path"].replace("\\", "/")
+        download_url = None
+    if file is not None:
+        _check_file(collector, file, sha256, kind, script)
+        if download_url is not None and not re.match(r"(https?|file)://\S", download_url, re.IGNORECASE):
+            collector.error("source.file", "goes only with an http://, https:// or file:// download_url")
+
     # A pinned version's URL must be a concrete address; a tracker's holds templates
     # such as ${asset_url}, so it is checked only after rendering.
     if download_url is not None and collector.kind is ManifestKind.VERSION:
@@ -1679,10 +1745,10 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
             if sha256 is None:
                 collector.error("source.download_url", "a store: archive needs a sha256")
         elif not (web or remote):
-            collector.error("source.download_url", "must be an http://, https:// or file:// address, or name a file as $Src/FILE or source:NAME/FILE")
+            collector.error("source.download_url", "must be an http://, https:// or file:// address; a file in the src folder of this version is named with file")
     # A tracker writes many versions, and each has its own file on a drive.
     elif download_url is not None and (_PAYLOAD.fullmatch(download_url) or _NEARLY_SRC.match(download_url)):
-        collector.error("source.download_url", "a tracker cannot name a file of one version ($Src/ or source:)")
+        collector.error("source.download_url", "a tracker cannot name a file of one version")
     # Unpack options: how many wrapper levels to strip, which subtree to keep, and
     # which files must exist afterwards. Every path must stay inside App.
     strip = table.get("strip")
@@ -1713,6 +1779,8 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
                 headers = check_header_map(table["headers"], "source.headers")
             except ValueError as exc:
                 collector.error("source.headers", str(exc))
+    if old is not None and download_url is None:
+        headers = {}  # gupkg 1.1.29 accepted them for a file in src, although nothing is requested
 
     # Sub-tables and arrays of tables are parsed by their own functions.
     checksum = _parse_checksum(collector, table.get("checksum"))
@@ -1720,16 +1788,27 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
     git = _parse_git(collector, table.get("git"), kind)
     nested = _parse_nested(collector, table.get("nested"))
     extract = _parse_extract(collector, table.get("extract"))
+    extra = _parse_extra(collector, table.get("extra"))
+    if extra:
+        _check_extra(collector, extra, file, installer, kind, download_url)
+        if download_url is None and file is None and script is None:
+            collector.error("source.extra", "needs download_url, file or script: these files are for the steps that make App")
 
-    # Data files are read where they are, beside the installer, so they must be on this computer.
-    if installer is not None and installer.files and not _is_local_file(download_url or ""):
-        collector.error("source.installer.files", "needs a download_url that names a local installer beside these files: $Src/, source: or file://")
+    # Data files are read where they are, beside the installer, so they must be on this computer. An address offers one file only.
+    if installer is not None and installer.files:
+        if file is None and not _is_local_file(download_url or ""):
+            collector.error("source.installer.files", "needs file, which names an installer in src beside these files, and no download_url")
+        elif file is not None and download_url is not None:
+            collector.error("source.installer.files", "needs file without download_url, because an address offers one file only")
+        for name in installer.files if file is not None else ():
+            if problem := src_name_problem((PurePosixPath(file).parent / name.replace("\\", "/")).as_posix()):
+                collector.error("source.installer.files", problem)
 
     # A vendor installer replaces the unpack step, so the unpack options and every kind but ``exe`` would be ignored: refuse them.
     if installer is not None:
         # A store: file is always unpacked, so the installer would land in App without ever running.
         if (download_url or "").startswith(STORE_SCHEME):
-            collector.error("source.installer", "cannot run from a store: address, which names an archive; use $Src/FILE, source:NAME/FILE or a file:// address")
+            collector.error("source.installer", "cannot run from a store: address, which names an archive; name the installer in src with file")
         if kind not in (None, "exe"):
             collector.error("source.installer", f"runs the downloaded .exe itself, so kind must be \"exe\" or absent, not \"{kind}\"")
         for key, value in (("strip", strip), ("subdir", subdir), ("nested", nested or None), ("extract", extract or None),
@@ -1737,15 +1816,19 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
             if value is not None:
                 collector.error(f"source.{key}", "is an unpack option, and a version that runs a vendor installer does not unpack")
 
-    # One populate method per version; shipped needs no populate method.
+    # One populate method per version, or none.
     if download_url is not None and script is not None:
         collector.error("source", "has both download_url and script: a version has one populate method")
-    populated = download_url is not None or script is not None
+    populated = download_url is not None or file is not None or script is not None
     if shipped is False and not populated:
-        collector.error("source", "shipped = false needs a download_url or a script: nothing could ever populate App")
+        collector.error("source", "shipped = false needs a download_url, a file or a script: nothing could ever populate App")
+    if shipped and not populated:
+        shipped = None  # the key has no effect here: old files with it and new ones without it say the same
+    if headers and file is not None and download_url is None:
+        collector.error("source.headers", "needs download_url: nothing is requested for a file in src")
 
     # Only the built-in download script unpacks an artifact, so unpack options and a
-    # checksum make no sense without a download_url. Refuse them rather than ignore them.
+    # checksum make no sense without a file or a download_url. Refuse them rather than ignore them.
     if not populated or script is not None:
         unpack_only = {
             "kind": kind, "strip": strip, "subdir": subdir, "checksum": checksum, "installer": installer,
@@ -1754,12 +1837,12 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
         }
         for key, value in unpack_only.items():
             if value is not None:
-                collector.error(f"source.{key}", "needs download_url: only the built-in download script unpacks an artifact")
+                collector.error(f"source.{key}", "needs download_url or file: only the built-in download script unpacks an artifact")
     # The hash origin needs a hash, and ``git`` options belong to git sources only.
     if sha256_from is not None and sha256 is None:
         collector.error("source.sha256_from", "needs a sha256")
     if kind == "git":
-        if download_url is None:
+        if download_url is None and file is None:
             collector.error("source.kind", "'git' needs download_url (the repository URL)")
         if git is None or (git.ref is None and git.commit is None):
             collector.error("source.git", "a git source needs a ref or a commit")
@@ -1767,10 +1850,10 @@ def _parse_source(collector: _Collector, raw: Any) -> Source:
         collector.error("source.git", "is valid only with kind = \"git\"")
     # Assemble the typed source from the validated pieces.
     return Source(
-        download_url=download_url, script=script, shipped_declared=shipped, sha256=sha256,
+        download_url=download_url, file=file, script=script, shipped_declared=shipped, sha256=sha256,
         sha256_from=sha256_from, kind=kind, strip=strip, subdir=subdir, require=require,
         verify_manifest=verify_manifest, checksum=checksum, installer=installer, git=git,
-        nested=nested, extract=extract, headers=headers,
+        nested=nested, extract=extract, extra=extra, headers=headers,
     )
 
 
@@ -1807,31 +1890,107 @@ def _parse_checksum(collector: _Collector, raw: Any) -> Checksum | None:
     return Checksum(**values, optional=optional)
 
 
+def _parse_extra(collector: _Collector, raw: Any) -> tuple[ExtraFile, ...]:
+    """Parse ``[[source.extra]]``: the name and the checksum of each file, and its address if it has one."""
+    extra = []
+    for index, row in collector.rows(raw, "source.extra"):
+        where = f"source.extra[{index}]"
+        collector.keys(row, ("file", "sha256", "download_url"), where)
+        file, sha256, url = (collector.string(row, key, where) for key in ("file", "sha256", "download_url"))
+        if file is None or sha256 is None:
+            collector.error(where, "needs file, the name below src, and sha256, which says that it is still the same file")
+            continue
+        if not re.fullmatch(r"[0-9A-Fa-f]{64}", sha256):
+            collector.error(f"{where}.sha256", INVALID_SHA256_MESSAGE)
+        if url is not None and not re.match(r"(https?|file)://\S", url, re.IGNORECASE):
+            collector.error(f"{where}.download_url", "must be an http://, https:// or file:// address; a file in src needs only its name in file")
+        if problem := src_name_problem(file):
+            collector.error(f"{where}.file", problem)
+        extra.append(ExtraFile(file, sha256.lower(), url))
+    return tuple(extra)
+
+
+def _check_extra(
+    collector: _Collector, extra: Sequence[ExtraFile], file: str | None, installer: Installer | None, kind: str | None, download_url: str | None,
+) -> None:
+    """Check that the extra files go with the rest of ``[source]``, and that no two files of the recipe would lie at one place."""
+    if collector.kind is ManifestKind.TRACKER:
+        collector.error("source.extra", "a tracker cannot name files of one version")
+    if kind == "git":
+        collector.error("source.extra", 'does not go with kind = "git"')
+    if download_url is not None and download_url.startswith((STORE_SCHEME, "source:")):
+        collector.error("source.extra", 'does not go with a store: or source: address; put the main file into src and name it with file = "FILE"')
+
+    # Windows does not tell letter cases apart, and a name cannot be a file and a folder at once.
+    beside = installer.files if installer is not None and file is not None else ()
+    taken = [name.casefold() for name in (file, *((PurePosixPath(file).parent / name.replace("\\", "/")).as_posix() for name in beside)) if name is not None]
+    for item in extra:
+        name = item.file.casefold()
+        if name in taken:
+            collector.error("source.extra", f"{item.file} is named twice; each file needs a name of its own, also in another letter case")
+        elif other := next((known for known in taken if known.startswith(f"{name}/") or name.startswith(f"{known}/")), None):
+            collector.error("source.extra", f"{item.file} and {other} cannot both be there: one name would be a file and a folder")
+        taken.append(name)
+
+
 def _check_payload(collector: _Collector, address: str, sha256: str | None, kind: str | None) -> None:
-    """Check an address that names a file in ``src`` or in a source, or that was meant to."""
+    """Check an address that names a file in a source, or that was meant to name one there or in ``src``."""
     match = _PAYLOAD.fullmatch(address)
     if match is None:
         collector.error(
-            "source.download_url", f"{address} names no file: write $Src/FILE for one in the src folder of this version, or source:NAME/FILE"
+            "source.download_url", f'{address} names no file; for one in the src folder of this version write file = "FILE" instead of this line'
         )
         return
 
     # The path must mean the same file on any drive, and never one outside the folder.
-    path = match["path"].replace("\\", "/")
-    if not _is_plain_path(path):
+    if not _is_plain_path(match["path"].replace("\\", "/")):
         collector.error("source.download_url", f"{address} needs a plain path: no empty part, no .. and no character that Windows forbids")
-    if match["source"] is None and path.casefold() == ARCHIVE_NAME.casefold():
-        collector.error("source.download_url", f"gupkg finds src\\{ARCHIVE_NAME} by itself; remove this line")
     if sha256 is None:
         collector.error("source.download_url", "a file on a drive needs a sha256, which says that it is still the same file")
     if kind == "git":
         collector.error("source.kind", "'git' needs the address of a repository, not a file")
 
 
+def _check_file(collector: _Collector, file: str, sha256: str | None, kind: str | None, script: str | None) -> None:
+    """Check the name of a file in ``src``, and that the other keys go with it."""
+    if collector.kind is ManifestKind.TRACKER:
+        collector.error("source.file", "a tracker cannot name a file of one version")
+    if problem := src_name_problem(file):
+        collector.error("source.file", problem)
+    if sha256 is None:
+        collector.error("source.file", "needs a sha256, which says that it is still the same file")
+    if script is not None:
+        collector.error("source.file", "does not go with script: a version has one populate method")
+    if kind == "git":
+        collector.error("source.kind", "'git' needs the address of a repository, not a file")
+
+
+def src_name_problem(path: str) -> str | None:
+    """Return why a recipe, or a note in ``src``, may not name this file there.
+
+    Parameters
+    ----------
+    path : str
+        The path below ``src``, as it is written.
+
+    Returns
+    -------
+    str or None
+        The reason; ``None`` when it may.
+    """
+    if not _is_plain_path(path):
+        return f"{path!r} needs a plain path below src: / between folders, no empty part, no .. and no character that Windows forbids"
+    if problem := next((f"{path}: the segment {part!r} {text}" for part in path.split("/") if (text := name_part_problem(part))), None):
+        return problem
+    if path.casefold() in _RESERVED_IN_SRC:
+        return f"{path} in src is a file of gupkg, which finds it by itself; give yours another name"
+    return None
+
+
 def _is_plain_path(path: str) -> bool:
     """Return whether every part of a ``/`` separated path is a name that Windows keeps as it is."""
     return not any(
-        not part.strip(" .") or part != part.strip(" ") or part.endswith(".") or re.search(r'[\\:*?"<>|]', part) for part in path.split("/")
+        not part.strip(" .") or part != part.strip(" ") or part.endswith(".") or re.search(r'[\\:*?"<>|\x00-\x1f]', part) for part in path.split("/")
     )
 
 
@@ -2282,7 +2441,7 @@ def _parse_shims(collector: _Collector, raw: Any) -> tuple[Shim, ...]:
 
 
 def _drop_empty(data: dict[str, Any]) -> dict[str, Any]:
-    """Return *data* without ``None`` values and empty lists (TOML has no null)."""
+    """Return *data* without ``None`` values, empty lists and empty tables (TOML has no null)."""
     return {key: value for key, value in data.items() if value is not None and value != [] and value != {}}
 
 
@@ -2290,7 +2449,7 @@ def _source_to_data(source: Source) -> dict[str, Any]:
     """Return the ``[source]`` table of *source* in the documented key order."""
     # The plain keys first, in documentation order; unset ones are dropped at the end.
     data: dict[str, Any] = {
-        "download_url": source.download_url, "script": source.script, "sha256": source.sha256,
+        "download_url": source.download_url, "file": source.file, "script": source.script, "sha256": source.sha256,
         "sha256_from": source.sha256_from, "kind": source.kind, "strip": source.strip, "subdir": source.subdir,
         "shipped": source.shipped_declared, "require": list(source.require),
         "verify_manifest": source.verify_manifest,
@@ -2302,7 +2461,7 @@ def _source_to_data(source: Source) -> dict[str, Any]:
         )
     # Sub-tables and arrays of tables follow the plain keys.
     if source.installer is not None:
-        data["installer"] = {"run": list(source.installer.run), **_drop_empty({
+        data["installer"] = {**({"extract": True} if source.installer.extract else {"run": list(source.installer.run)}), **_drop_empty({
             "files": dict(source.installer.files), "timeout_minutes": source.installer.timeout_minutes, "cleanup": source.installer.cleanup,
         })}
     if source.git is not None:
@@ -2312,6 +2471,8 @@ def _source_to_data(source: Source) -> dict[str, Any]:
         data["nested"] = [{"path": n.path, "dest": n.dest, "replace": n.replace} for n in source.nested]
     if source.extract:
         data["extract"] = [{"src": e.src, "dest": e.dest} for e in source.extract]
+    if source.extra:
+        data["extra"] = [_drop_empty({"file": e.file, "sha256": e.sha256, "download_url": e.download_url}) for e in source.extra]
     if source.headers:
         data["headers"] = dict(source.headers)
     return _drop_empty(data)
@@ -2357,10 +2518,7 @@ def manifest_to_data(manifest: Manifest, *, explicit_modes: bool = False) -> dic
                  "repo": manifest.track.repo, "repo_url": manifest.track.repo_url}
         track.update(manifest.track.options)
         data["track"] = _drop_empty(track)
-    # A declared ``shipped`` keeps an otherwise empty ``[source]`` table.
-    source = _source_to_data(manifest.source)
-    if source or manifest.source.shipped_declared is not None:
-        data["source"] = source
+    data["source"] = _source_to_data(manifest.source)
     if manifest.prepare:
         data["prepare"] = [_prepare_to_data(step) for step in manifest.prepare]
     # A marker without content is written as a bare path.
@@ -2382,7 +2540,7 @@ def manifest_to_data(manifest: Manifest, *, explicit_modes: bool = False) -> dic
     data["env"] = [{"name": e.name, "value": e.value} for e in manifest.envs]
     data["path"] = [{"value": value} for value in manifest.paths]
     data["shim"] = [_shim_to_data(shim) for shim in manifest.shims]
-    return _drop_empty_keep_tables(data)
+    return _drop_empty(data)
 
 
 def _shim_to_data(shim: Shim) -> dict[str, Any]:
@@ -2396,12 +2554,6 @@ def _shim_to_data(shim: Shim) -> dict[str, Any]:
         "prefer_targets": list(shim.prefer_targets), "search_path": True if shim.search_path else None,
         "skip_app_execution_aliases": True if shim.skip_app_execution_aliases else None,
     })
-
-
-def _drop_empty_keep_tables(data: dict[str, Any]) -> dict[str, Any]:
-    """Drop ``None`` and empty lists at the top level, keeping a declared empty ``[source]``."""
-    return {key: value for key, value in data.items() if value is not None and value != []
-            and not (value == {} and key != "source")}
 
 
 def manifest_to_toml(manifest: Manifest, *, explicit_modes: bool = False) -> str:
@@ -2461,7 +2613,7 @@ def render_pinned(tracker: Manifest, result: TrackResult) -> Manifest:
     """Write the pinned version manifest that a tracker's discovery produced.
 
     Every template is expanded with the discovered version and captures, ``[track]``
-    is removed, ``shipped`` is written only when it is true (false is the default for a source that can populate), and ``sha256`` and ``sha256_from``
+    is removed, and ``sha256`` and ``sha256_from``
     are set only from a checksum the tracker *discovered*. The result is validated as
     an ordinary version-directory manifest.
 
@@ -2498,10 +2650,8 @@ def render_pinned(tracker: Manifest, result: TrackResult) -> Manifest:
     data.pop("track", None)
     data = _render_data(data, values)
 
-    # Adjust ``[source]`` for a version directory: record ``shipped``, drop tracker-only keys, add the discovered hash.
+    # Adjust ``[source]`` for a version directory: drop tracker-only keys, add the discovered hash.
     source = data.setdefault("source", {})
-    if tracker.source.shipped:  # false is the default of a source that can populate App: it is not written
-        source["shipped"] = True
     source.pop("checksum", None)  # tracker-only: a version carries the sha256 it was given (D10)
     checksum = result.checksum
     if checksum is not None:

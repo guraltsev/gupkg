@@ -27,8 +27,10 @@ import pytest
 
 from gupkg.engine.context import stop_marker
 from gupkg.engine.locks import Holder, PackageBusy, lock_holder, lock_path, package_lock, render_lock
+from gupkg.report.events import Step, Warning, use_reporter
 from gupkg.selfmgmt.elevation import UntrustedLocationError
 from tests.support.engine import World
+from tests.support.reporters import Collector
 
 pytestmark = pytest.mark.unit
 
@@ -97,7 +99,7 @@ def test_a_cleanup_sweep_leaves_a_busy_package_alone_without_failing(world_with_
 
     batch = world_with_tool_update.run("cleanup", "tool", "free", sweep=True)
 
-    assert [(item.package, item.status) for item in batch.results] == [("tool", "locked"), ("free", "cleaned")]
+    assert [(item.package, item.status) for item in batch.results] == [("tool", "locked"), ("free", "nothing-to-remove")]
     assert batch.ok and batch.exit_code == 0 and batch.results[0].details["locked"] is True
     assert batch.summary().splitlines()[:2] == ["Not done (1):", "  tool  left alone (in use)"] and "stopped" not in batch.summary()
 
@@ -155,19 +157,56 @@ def test_a_lock_that_cannot_be_judged_dead_is_respected(world_with_tool_update: 
 
 
 def test_cleanup_never_removes_a_work_folder_younger_than_a_day_even_when_unlocked(world_with_tool_update: World) -> None:
-    """The in-flight `populate-...` staging folder survives a cleanup; an old one goes."""
+    """The in-flight `populate-...` staging folder survives a cleanup; an old one goes; both are named with their size."""
     package = world_with_tool_update.user / "tool"
     young = package / ".gupkg" / "work" / "populate-young"
     young.mkdir(parents=True)
     (young / "half.bin").write_text("x", encoding="utf-8")
     old = package / ".gupkg" / "work" / "populate-old"
     old.mkdir(parents=True)
+    (old / "half.bin").write_bytes(b"x" * 2048)
     ancient = time.time() - 3 * 24 * 3600
     os.utime(old, (ancient, ancient))
 
-    result = world_with_tool_update.one("cleanup", "tool")
+    events = Collector()
+    with use_reporter(events):
+        result = world_with_tool_update.one("cleanup", "tool")
 
     assert result.ok and result.details["work"] == ["populate-old"] and young.is_dir() and not old.exists()
+    said = "\n".join(event.text for event in events.events if isinstance(event, Step))
+    assert result.details["kept_work"] == ["populate-young"] and f"{old} (2.0 KiB)" in said and f"kept the work folder {young} (1 B)" in said, said
+
+
+def test_a_work_folder_that_a_program_still_uses_is_not_reported_as_removed(world_with_tool_update: World) -> None:
+    """The cleanup goes on, names what stays and its size, and does not claim that it is gone."""
+    old = world_with_tool_update.user / "tool" / ".gupkg" / "work" / "populate-old"
+    old.mkdir(parents=True)
+    ancient = time.time() - 3 * 24 * 3600
+    with open(old / "half.bin", "wb") as file:
+        file.write(b"x" * 2048)
+        file.flush()
+        os.utime(old, (ancient, ancient))
+        result = world_with_tool_update.one("cleanup", "tool")
+
+    assert result.ok and result.status == "nothing-to-remove" and result.details["work"] == []
+    assert any(f"{old} (2.0 KiB)" in text for text in result.warnings), result.warnings
+
+
+@pytest.mark.parametrize("operation", ["install", "update", "repair"], ids=["install", "update", "repair"])
+def test_an_operation_names_the_work_folder_that_a_stopped_run_left(world_with_tool_update: World, operation: str) -> None:
+    """A run that was stopped may leave gigabytes, so the next one says where, how much, and what deletes it."""
+    old = world_with_tool_update.user / "tool" / ".gupkg" / "work" / "populate-old"
+    old.mkdir(parents=True)
+    (old / "half.bin").write_bytes(b"x" * 2048)
+    ancient = time.time() - 3 * 24 * 3600
+    os.utime(old, (ancient, ancient))
+
+    events = Collector()
+    with use_reporter(events):
+        result = world_with_tool_update.one(operation, "tool")
+
+    said = "\n".join(event.text for event in events.events if isinstance(event, Warning))
+    assert result.ok and old.is_dir() and said.count(f"the work folder {old} (2.0 KiB)") == 1 and "`gupkg cleanup tool` deletes it" in said, said
 
 
 def test_cleanup_of_a_locked_package_removes_nothing(world_with_tool_update: World) -> None:

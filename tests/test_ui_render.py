@@ -153,7 +153,7 @@ def test_the_outcome_of_a_batch_is_counted_in_plain_words() -> None:
         entry("e", status="skipped", ok=False, code=3, error=unverified), entry("f", status="skipped", code=5), entry("g", status="cancelled"),
     ]
 
-    assert count_words(entries) == "1 failed, 1 refused (no checksum), 1 skipped (stopped), 1 not confirmed, 2 updated, 1 up to date"
+    assert count_words(entries) == "1 failed, 1 refused (no download checksum), 1 skipped (stopped), 1 not confirmed, 2 updated, 1 up to date"
     assert count_words([]) == "nothing to do"
 
 

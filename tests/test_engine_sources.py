@@ -201,8 +201,8 @@ def test_repair_of_a_script_version_fails_when_its_script_is_gone(world: World) 
 # ---------------------------------------------------------------------------
 
 
-def test_cleanup_and_plain_uninstall_keep_a_shipped_app(world: World) -> None:
-    """cleanup (even --keep 0) and uninstall leave a shipped App alone."""
+def test_cleanup_and_plain_uninstall_keep_an_app_without_an_upstream(world: World) -> None:
+    """cleanup (even --keep 0) and uninstall leave an App alone that nothing can make again."""
     world.publish_shipped("tool", "1.0.0", tables=SHIM)
     world.one("install", "tool")
     world.publish_shipped("tool", "1.1.0", tables=SHIM)
@@ -212,7 +212,7 @@ def test_cleanup_and_plain_uninstall_keep_a_shipped_app(world: World) -> None:
     cleaned = world.one("cleanup", "tool", keep=0)
     world.one("uninstall", "tool")
 
-    assert cleaned.details["apps"] == [] and {"version": "1.0.0", "why": "shipped App is never dropped"} in cleaned.details["kept"]
+    assert cleaned.details["apps"] == [] and {"version": "1.0.0", "why": "no upstream: it cannot be made again"} in cleaned.details["kept"]
     assert (package / "1.0.0" / "App" / "app.exe").is_file() and (package / "1.1.0" / "App" / "app.exe").is_file()
 
 
